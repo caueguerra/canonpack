@@ -191,12 +191,16 @@ def main():
     ap.add_argument("--desync", type=Path, default=None, help="optional path to desync binary")
     ap.add_argument("--rtt-ms", type=float, default=0.0, help="optional simulated per-request WAN RTT in ms (e.g. 40)")
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--cache-dir", type=Path, default=None, help="optional directory to cache downloaded Arch packages")
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args()
 
     binp = args.bin.resolve()
     desync_bin = args.desync.resolve() if args.desync else (Path(shutil.which("desync")) if shutil.which("desync") else None)
     bsdtar = find_bsdtar()
+    cache_dir = args.cache_dir.resolve() if args.cache_dir else None
+    if cache_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="canonpack-repro-") as td:
         t = Path(td)
@@ -205,9 +209,13 @@ def main():
 
         def fetch(item):
             key, rel = item
-            pkg = t / f"{key}.pkg.tar.zst"
+            pkg = (cache_dir / f"{key}.pkg.tar.zst") if cache_dir else (t / f"{key}.pkg.tar.zst")
             url = f"https://archive.archlinux.org/packages/{rel}"
-            subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https", "-fLsS", "--retry", "2", "--max-time", "240", "-o", str(pkg), url], check=True)
+            if not pkg.exists() or pkg.stat().st_size == 0:
+                subprocess.run(
+                    ["curl", "--http1.1", "--proto", "=https", "--proto-redir", "=https", "-fLsS", "--retry", "4", "--retry-all-errors", "--max-time", "240", "-o", str(pkg), url],
+                    check=True,
+                )
             with pkg.open("rb") as f:
                 sha = hashlib.file_digest(f, "sha256").hexdigest()
             raw_tar = t / f"{key}.tar"

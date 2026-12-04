@@ -1,4 +1,4 @@
-# `CPX5` Wire Format Specification (`canonpack` v0.1.0)
+# `CPX5` Wire Format Specification (`canonpack` v0.1.1)
 
 All multi-byte integers are **little-endian**. All cryptographic hashes are **256-bit `BLAKE3`**. All compressed sections use standard **Zstandard** (`zstd`).
 
@@ -48,6 +48,7 @@ A `CPX5` file places all metadata, embedded dictionaries, block offsets, and its
 - `bit 2 (0x04)` — `FLAG_SIGNED`: 100-byte `SIG1` Ed25519 signature block immediately follows Block Table.
 - `bit 3 (0x08)` — `FLAG_ELF_CANON`: archive contains at least one `FILE_CANON_ELF` canonical binary entry.
 - `bit 4 (0x10)` — `FLAG_DICTS`: manifest tail includes embedded Zstd dictionaries and per-block `dict_id` map.
+- `bit 5 (0x20)` — `FLAG_STRIPE_PREFIX`: manifest tail includes `block_prefixes: BlockPrefixRef[n_blocks]` for zero-overhead Per-Stripe Predecessor Self-Dictionaries (`ZSTD_DCtx_refPrefix`).
 
 ---
 
@@ -86,6 +87,13 @@ entries     : ManifestEntry[n_entries]
   dicts       : (len: u32, bytes: [u8; len])[n_dicts]
   n_blk_dicts : u32            # MUST equal n_blocks
   block_dicts : u8[n_blk_dicts]# 0 = no dict; 1..=n_dicts = index into dicts[id-1]
+[if FLAG_STRIPE_PREFIX]:
+  n_blk_prefs : u32            # MUST equal n_blocks
+  block_prefs : BlockPrefixRef[n_blk_prefs]
+                               # Each 16 B: (entry_idx: u32, pref_off: u64, pref_len: u32)
+                               # entry_idx == 0xFFFFFFFF => no stripe prefix; otherwise
+                               # slice [pref_off .. pref_off+pref_len) of entry `entry_idx`'s
+                               # canonical body is attached via ZSTD_DCtx_refPrefix!
 ```
 
 ### 3.1 `ChunkMeta` (45 bytes)
@@ -125,10 +133,18 @@ Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice o
 
 Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `sideband` from `sideband_chunk_ids`, then applies the inverse transform selected by the first 4 bytes of `sideband`:
 
-- **x86-64 ELF64 (default, no `"ECA1"` prefix):**
+- **x86-64 ELF64 v2 (`sideband[0..4] == "ECX2"`, current default):**
+  - 72-byte header: `magic[4] = "ECX2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_jmp, n_jcc, n_abs, n_ptr]`
+  - Followed by 6 homogeneous streams:
+    - `call_targets: u32[n_call]` (`0xE8` CALL absolute target VA)
+    - `rip_targets: u32[n_rip]` (ModRM RIP-relative absolute target VA)
+    - `jmp_planes: [u8; 4 * n_jmp]` (`0xE9` JMP raw signed `rel32` → zigzag `u32` → 4 byte planes `[b0..][b1..][b2..][b3..]`)
+    - `jcc_planes: [u8; 4 * n_jcc]` (`0x0F 0x80..0x8F` Jcc raw signed `rel32` → zigzag `u32` → 4 byte planes)
+    - `abs32_origs: u32[n_abs]`, `ptr64_origs: u64[n_ptr]`.
+- **x86-64 ELF64 v1 (legacy v0.1.0 compatibility, no `"ECA1"`/`"ECX2"` prefix):**
   - 64-byte header: 8 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size, nr, na, np]`
   - Followed by `rel32_targets: u32[nr]`, `abs32_origs: u32[na]`, `ptr64_origs: u64[np]`.
-  - Sentinels: `ABS_SENTINEL32 = 0x00400001`, `ABS_SENTINEL64 = 0x0000000000400001`.
+  - Sentinels (v1 & v2): `ABS_SENTINEL32 = 0x00400001`, `ABS_SENTINEL64 = 0x0000000000400001`.
 - **ARM64 ELF64 / Mach-O 64-bit (`sideband[0..4] == "ECA1"`):**
   - 64-byte header: `magic[4] = "ECA1"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 4 × `u32` = `[n_bl, n_adrp, n_lo12, n_ptr]`
   - Followed by `bl_targets: u32[n_bl]`, `adrp_pages: u32[n_adrp]`, `lo12_imms: u16[n_lo12]`, `ptr64_origs: u64[n_ptr]`.

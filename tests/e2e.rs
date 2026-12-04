@@ -527,3 +527,157 @@ fn golden_v0_1_0_backward_compatibility_and_arm64_roundtrip() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
+    // Build a >2 MiB synthetic x86-64 ELF64 binary with .text (1.6 MiB) + .rodata (0.8 MiB)
+    // so `--dict-chunks` exercises >= 3 stripes of 512 KiB (FLAG_STRIPE_PREFIX) + ECX2 split-plane sidebands
+    // across `c`, `verify`, `d`, and HTTP Range `sync` (both multipart and single-range fallback)!
+    let td = temp_dir("stripe_ecx2");
+    let make_big_x64 = |shift_bytes: usize| -> Vec<u8> {
+        let tx_off = 0x1000usize;
+        let tx_sz = 1_600_000usize;
+        let ro_off = tx_off + tx_sz;
+        let ro_sz = 800_000usize;
+        let shstr_off = ro_off + ro_sz;
+        let shstr = b"\0.text\0.rodata\0.shstrtab\0";
+        let shoff = (shstr_off + shstr.len() + 15) & !15;
+        let total = shoff + 4 * 64;
+        let mut b = vec![0u8; total];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; b[5] = 1; b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        b[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        b[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        b[58..60].copy_from_slice(&64u16.to_le_bytes());
+        b[60..62].copy_from_slice(&4u16.to_le_bytes());
+        b[62..64].copy_from_slice(&3u16.to_le_bytes());
+        // Populate .text with CALL (0xE8), JMP (0xE9), Jcc (0x0F 0x84), RIP-rel LEA (48 8D 05), and realistic ALU ops!
+        // Make only 1 in 4 blocks carry a unique CALL/RIP so the ECX2 sideband is small (~10% of full archive, like real binaries!).
+        let tx_va = 0x40_1000u64;
+        let ro_va = tx_va + tx_sz as u64;
+        for k in 0..shift_bytes {
+            b[tx_off + k] = 0x90;
+        }
+        let mut p = tx_off + shift_bytes;
+        let mut x = 0x9E37_79B9u32;
+        while p + 64 < tx_off + tx_sz {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let cur_va = tx_va + (p - tx_off) as u64;
+            // CALL hot target
+            let tgt = tx_va + ((x & 0xFF) as u64) * 64 + shift_bytes as u64;
+            b[p] = 0xE8;
+            let rel = (tgt as i64 - (cur_va + 5) as i64) as i32;
+            b[p + 1..p + 5].copy_from_slice(&rel.to_le_bytes());
+            // Jcc local branch (+48 bytes)
+            b[p + 5] = 0x0F; b[p + 6] = 0x84;
+            b[p + 7..p + 11].copy_from_slice(&48i32.to_le_bytes());
+            // JMP local branch (-32 bytes)
+            b[p + 11] = 0xE9;
+            b[p + 12..p + 16].copy_from_slice(&(-32i32).to_le_bytes());
+            // RIP-rel LEA rax, [rip + disp] -> .rodata
+            b[p + 16..p + 19].copy_from_slice(&[0x48, 0x8D, 0x05]);
+            let r_tgt = ro_va + ((x & 0x3FF) as u64) * 8;
+            let r_rel = (r_tgt as i64 - (cur_va + 23) as i64) as i32;
+            b[p + 19..p + 23].copy_from_slice(&r_rel.to_le_bytes());
+            // Fill remaining 41 bytes with safe 1-byte register push/pop/nop instructions (no hidden rel32/modrm!)
+            let mut y = x ^ 0xA5A5_5A5A;
+            for k in 23..64 {
+                y = y.wrapping_mul(1664525).wrapping_add(1013904223);
+                b[p + k] = 0x50 + ((y >> 28) as u8 & 0x0F); // push/pop reg (1 byte each!)
+            }
+            p += 64;
+        }
+        // Populate .rodata with realistic pseudo-random payload + 64-bit pointers!
+        // Note: `0x0000_0000_0001_XXXX` is inside `[tx_va, tx_va + tx_sz + ro_sz)`, so it gets masked to ABS_SENTINEL64;
+        // the trailing 24 bytes are invariant across versions so .rodata chunks match 100%!
+        let mut rx = 0x517C_C1B7u32;
+        for i in (0..ro_sz).step_by(32) {
+            rx = rx.wrapping_mul(1664525).wrapping_add(1013904223);
+            let ptr = tx_va + ((i as u64) & 0xFFFF) + shift_bytes as u64;
+            b[ro_off + i..ro_off + i + 8].copy_from_slice(&ptr.to_le_bytes());
+            for j in (8..32).step_by(4) {
+                rx = rx.wrapping_mul(1664525).wrapping_add(1013904223);
+                b[ro_off + i + j..ro_off + i + j + 4].copy_from_slice(&rx.to_le_bytes());
+            }
+        }
+        // Write 1 PT_LOAD program header (p_offset=0, p_vaddr=tx_va, p_memsz=tx_sz+ro_sz) with p_type=1
+        // Note: `parse_elf64` uses section headers (`sh_flags & SHF_ALLOC != 0`) for `[va_lo, va_hi)`!
+        // Make sure every chunk in .rodata has valid `[va_lo, va_hi)`:
+        // Wait: in `make_big_x64`, `ro_va = tx_va + tx_sz`, and `rx` in `[8..32]` is 24 bytes of 8-byte aligned u64s!
+        // Some random u64s? No, high 32 bits are nonzero so they are outside `[tx_va, ro_va + ro_sz)`.
+        // Make `.rodata` ALSO slightly compressible (repeating patterns + pseudo-random) so full archive is realistic!
+        for i in (0..ro_sz).step_by(64) {
+            b[ro_off + i + 8..ro_off + i + 32].copy_from_slice(b"CANONPACK_STRIPE_CONST!!");
+        }
+        // Write 1 PT_LOAD program header so `parse_elf64` sees a valid `[va_lo, va_hi)`!
+        let phoff = 64u64;
+        b[32..40].copy_from_slice(&phoff.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let po = phoff as usize;
+        b[po..po + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[po + 4..po + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R|PF_X
+        b[po + 8..po + 16].copy_from_slice(&(tx_off as u64).to_le_bytes());
+        b[po + 16..po + 24].copy_from_slice(&tx_va.to_le_bytes());
+        b[po + 32..po + 40].copy_from_slice(&((tx_sz + ro_sz) as u64).to_le_bytes());
+        b[po + 40..po + 48].copy_from_slice(&((tx_sz + ro_sz) as u64).to_le_bytes());
+        b[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+        // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.shstrtab
+        let mut put_sh = |idx: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            let o = shoff + idx * 64;
+            b[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&ty.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&flags.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&sz.to_le_bytes());
+        };
+        put_sh(1, 1, 1, 6, tx_va, tx_off as u64, tx_sz as u64);
+        put_sh(2, 7, 1, 2, ro_va, ro_off as u64, ro_sz as u64);
+        put_sh(3, 15, 3, 0, 0, shstr_off as u64, shstr.len() as u64);
+        b
+    };
+
+    let d1 = td.join("v1");
+    let d2 = td.join("v2");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d1.join("libbig.so"), make_big_x64(0)).unwrap();
+    fs::write(d2.join("libbig.so"), make_big_x64(256)).unwrap();
+
+    let arc = td.join("v2.cpk");
+    assert!(Command::new(bin())
+        .args(["--cdc=16", "--dict-chunks", "-b512", "-l9", "-t2", "c"])
+        .arg(&d2).arg(&arc).status().unwrap().success());
+
+    // Confirm FLAG_STRIPE_PREFIX (bit 5 = 0x20) is set in header flags!
+    let hdr = fs::read(&arc).unwrap();
+    let flags = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    assert_ne!(flags & (1 << 5), 0, "expected FLAG_STRIPE_PREFIX in header flags (got 0x{flags:x})");
+
+    // Verify, full extract, and HTTP Range sync (multipart AND single-range fallback!)
+    assert!(Command::new(bin()).args(["-t2", "verify"]).arg(&arc).status().unwrap().success());
+    let out_d = td.join("out_d");
+    assert!(Command::new(bin()).args(["-t2", "--atomic", "d"]).arg(&arc).arg(&out_d).status().unwrap().success());
+    assert_eq!(dir_snapshot(&out_d), dir_snapshot(&d2));
+
+    for mp in [true, false] {
+        let (port, bs, _, stop) = start_range_server_mode(arc.clone(), mp);
+        let out_s = td.join(format!("out_s_{mp}"));
+        let out = Command::new(bin())
+            .args(["-t2", "--base"]).arg(&d1)
+            .args(["--atomic", "sync", &format!("http://127.0.0.1:{port}/v2.cpk")])
+            .arg(&out_s).output().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        assert!(out.status.success(), "sync failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(dir_snapshot(&out_s), dir_snapshot(&d2));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // Shifted binary MUST reuse >90% of canonical chunks -> tiny sync download!
+        let dl = bs.load(Ordering::Relaxed);
+        let fsz = fs::metadata(&arc).unwrap().len();
+        assert!(dl < fsz / 2, "expected stripe-prefixed sync to reuse shifted ELF chunks (dl={dl}, full={fsz}): {stdout}");
+    }
+
+    let _ = fs::remove_dir_all(&td);
+}

@@ -24,6 +24,15 @@ use anyhow::{bail, Result};
 const ABS_SENTINEL32: u32 = 0x0040_0001;
 const ABS_SENTINEL64: u64 = 0x0000_0000_0040_0001;
 const MAGIC_ARM64_SB: &[u8; 4] = b"ECA1";
+const MAGIC_X64_V2_SB: &[u8; 4] = b"ECX2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelKind {
+    Call,
+    Jmp,
+    Jcc,
+    Rip,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct BinSec {
@@ -181,8 +190,9 @@ fn parse_macho_arm64(data: &[u8]) -> Option<(BinKind, u64, u64, BinSec, Option<B
 }
 
 /// Lightweight x86-64 instruction-length & address-operand field decoder.
+/// Returns `(inst_len, rel32_field: Option<(off, RelKind)>, abs32_1, abs32_2)`.
 #[inline]
-fn x64_inst_fields(p: &[u8]) -> (usize, Option<usize>, Option<usize>, Option<usize>) {
+fn x64_inst_fields(p: &[u8]) -> (usize, Option<(usize, RelKind)>, Option<usize>, Option<usize>) {
     let rem = p.len();
     if rem == 0 {
         return (0, None, None, None);
@@ -191,7 +201,7 @@ fn x64_inst_fields(p: &[u8]) -> (usize, Option<usize>, Option<usize>, Option<usi
     let mut p66 = false;
     let mut p67 = false;
     let mut rex = 0u8;
-    let mut rel_off = None;
+    let mut rel_off: Option<(usize, RelKind)> = None;
     let mut abs1 = None;
     let mut abs2 = None;
 
@@ -219,7 +229,7 @@ fn x64_inst_fields(p: &[u8]) -> (usize, Option<usize>, Option<usize>, Option<usi
             let sib = p[i]; i += 1;
             if md == 0 && (sib & 7) == 5 { abs1 = Some(i); i += 4; }
         } else if md == 0 && rm == 5 {
-            rel_off = Some(i); i += 4;
+            rel_off = Some((i, RelKind::Rip)); i += 4;
         }
         if md == 1 { i += 1; } else if md == 2 { abs1 = Some(i); i += 4; }
         if map == 3 || matches!(op, 0xC2 | 0xC4 | 0xC5 | 0xC6 | 0x70..=0x73) { i += 1; }
@@ -238,7 +248,7 @@ fn x64_inst_fields(p: &[u8]) -> (usize, Option<usize>, Option<usize>, Option<usi
         if i >= rem { return (1, None, None, None); }
         let op2 = p[i]; i += 1;
         if (0x80..=0x8F).contains(&op2) {
-            return if i + 4 <= rem { (i + 4, Some(i), None, None) } else { (1, None, None, None) };
+            return if i + 4 <= rem { (i + 4, Some((i, RelKind::Jcc)), None, None) } else { (1, None, None, None) };
         }
         if op2 == 0x38 || op2 == 0x3A {
             if i >= rem { return (1, None, None, None); }
@@ -250,7 +260,8 @@ fn x64_inst_fields(p: &[u8]) -> (usize, Option<usize>, Option<usize>, Option<usi
         }
     } else {
         match op {
-            0xE8 | 0xE9 => return if i + 4 <= rem { (i + 4, Some(i), None, None) } else { (1, None, None, None) },
+            0xE8 => return if i + 4 <= rem { (i + 4, Some((i, RelKind::Call)), None, None) } else { (1, None, None, None) },
+            0xE9 => return if i + 4 <= rem { (i + 4, Some((i, RelKind::Jmp)), None, None) } else { (1, None, None, None) },
             0xEB | 0x70..=0x7F | 0xE0..=0xE3 => return if i + 1 <= rem { (i + 1, None, None, None) } else { (1, None, None, None) },
             0x50..=0x5F | 0x90 | 0xC3 | 0xC9 | 0xCC | 0xF4 | 0x98 | 0x99 | 0x9C..=0x9F
             | 0xA4..=0xA7 | 0xAA..=0xAF | 0xF8 | 0xF9 | 0xFC | 0xFD | 0xCB | 0xCF => return (i, None, None, None),
@@ -291,7 +302,7 @@ fn x64_inst_fields(p: &[u8]) -> (usize, Option<usize>, Option<usize>, Option<usi
             let sib = p[i]; i += 1;
             if md == 0 && (sib & 7) == 5 { abs1 = Some(i); i += 4; }
         } else if md == 0 && rm == 5 {
-            rel_off = Some(i); i += 4;
+            rel_off = Some((i, RelKind::Rip)); i += 4;
         }
         if md == 1 { i += 1; } else if md == 2 { abs1 = Some(i); i += 4; }
     }
@@ -359,22 +370,55 @@ pub fn try_canonicalize_elf_owned(data: Vec<u8>) -> Option<CanonicalElf> {
     }
 }
 
+fn push_zigzag_byte_planes(out: &mut Vec<u8>, vals: &[i32]) {
+    let n = vals.len();
+    let base = out.len();
+    out.resize(base + n * 4, 0);
+    for (idx, &v) in vals.iter().enumerate() {
+        let z = ((v << 1) ^ (v >> 31)) as u32;
+        let b = z.to_le_bytes();
+        out[base + idx] = b[0];
+        out[base + n + idx] = b[1];
+        out[base + 2 * n + idx] = b[2];
+        out[base + 3 * n + idx] = b[3];
+    }
+}
+
+#[inline]
+fn read_zigzag_byte_plane(buf: &[u8], n: usize, idx: usize) -> i32 {
+    let z = u32::from_le_bytes([buf[idx], buf[n + idx], buf[2 * n + idx], buf[3 * n + idx]]);
+    ((z >> 1) as i32) ^ -((z & 1) as i32)
+}
+
 fn canonicalize_x64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: BinSec, ro_opt: Option<BinSec>) -> Option<CanonicalElf> {
     let tx_off = tx.off as usize;
     let tx_sz = tx.size as usize;
     let tc = &mut body[tx_off..tx_off + tx_sz];
 
-    let mut rel_sb: Vec<u32> = Vec::with_capacity(tx_sz / 24);
+    let mut call_sb: Vec<u32> = Vec::with_capacity(tx_sz / 64);
+    let mut rip_sb: Vec<u32> = Vec::with_capacity(tx_sz / 64);
+    let mut jmp_sb: Vec<i32> = Vec::with_capacity(tx_sz / 64);
+    let mut jcc_sb: Vec<i32> = Vec::with_capacity(tx_sz / 48);
     let mut abs_sb: Vec<u32> = Vec::with_capacity(tx_sz / 128);
     let mut pos = 0usize;
     while pos < tx_sz {
         let (len, rof, a1, a2) = x64_inst_fields(&tc[pos..]);
         let step = len.max(1);
-        if let Some(r) = rof {
+        if let Some((r, kind)) = rof {
             if pos + r + 4 <= tx_sz {
                 let rel = i32::from_le_bytes(tc[pos + r..pos + r + 4].try_into().unwrap());
-                let tgt = (tx.addr as i64).wrapping_add((pos + step) as i64).wrapping_add(rel as i64) as u32;
-                rel_sb.push(tgt);
+                match kind {
+                    RelKind::Call => {
+                        let tgt = (tx.addr as i64).wrapping_add((pos + step) as i64).wrapping_add(rel as i64) as u32;
+                        call_sb.push(tgt);
+                    }
+                    RelKind::Rip => {
+                        let tgt = (tx.addr as i64).wrapping_add((pos + step) as i64).wrapping_add(rel as i64) as u32;
+                        rip_sb.push(tgt);
+                    }
+                    RelKind::Jmp => jmp_sb.push(rel),
+                    RelKind::Jcc => jcc_sb.push(rel),
+                }
                 tc[pos + r..pos + r + 4].fill(0);
             }
         }
@@ -413,11 +457,35 @@ fn canonicalize_x64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: BinS
         (0, 0)
     };
 
-    let mut sb = Vec::with_capacity(64 + rel_sb.len() * 4 + abs_sb.len() * 4 + ptr_sb.len() * 8);
-    for v in [tx.addr, tx.off, tx.size, ro_off, ro_sz, rel_sb.len() as u64, abs_sb.len() as u64, ptr_sb.len() as u64] {
+    // ECX2 sideband header (72 bytes):
+    //   magic="ECX2"(4B), flags=0(4B), tx_addr(8B), tx_off(8B), tx_size(8B), ro_off(8B), ro_size(8B),
+    //   n_call(4B), n_rip(4B), n_jmp(4B), n_jcc(4B), n_abs(4B), n_ptr(4B)
+    // Followed by:
+    //   call_targets(u32[]), rip_targets(u32[]), zigzag_byte_planes(jmp_rel), zigzag_byte_planes(jcc_rel),
+    //   abs32(u32[]), ptr64(u64[])
+    let total_cap = 72
+        + (call_sb.len() + rip_sb.len() + jmp_sb.len() + jcc_sb.len() + abs_sb.len()) * 4
+        + ptr_sb.len() * 8;
+    let mut sb = Vec::with_capacity(total_cap);
+    sb.extend_from_slice(MAGIC_X64_V2_SB);
+    sb.extend_from_slice(&0u32.to_le_bytes());
+    for v in [tx.addr, tx.off, tx.size, ro_off, ro_sz] {
         sb.extend_from_slice(&v.to_le_bytes());
     }
-    for v in rel_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    for v in [
+        call_sb.len() as u32,
+        rip_sb.len() as u32,
+        jmp_sb.len() as u32,
+        jcc_sb.len() as u32,
+        abs_sb.len() as u32,
+        ptr_sb.len() as u32,
+    ] {
+        sb.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in call_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    for v in rip_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    push_zigzag_byte_planes(&mut sb, &jmp_sb);
+    push_zigzag_byte_planes(&mut sb, &jcc_sb);
     for v in abs_sb { sb.extend_from_slice(&v.to_le_bytes()); }
     for v in ptr_sb { sb.extend_from_slice(&v.to_le_bytes()); }
 
@@ -533,9 +601,123 @@ pub fn reconstruct_elf(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     }
     if &sideband[0..4] == MAGIC_ARM64_SB {
         reconstruct_arm64(body, sideband)
+    } else if &sideband[0..4] == MAGIC_X64_V2_SB {
+        reconstruct_x64_v2(body, sideband)
     } else {
         reconstruct_x64(body, sideband)
     }
+}
+
+fn reconstruct_x64_v2(body: &mut [u8], sideband: &[u8]) -> Result<()> {
+    if sideband.len() < 72 {
+        bail!("truncated ECX2 sideband");
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(sideband[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(sideband[o..o + 4].try_into().unwrap()) as usize;
+    let tx_addr = u64_at(8);
+    let tx_off = u64_at(16) as usize;
+    let tx_sz = u64_at(24) as usize;
+    let ro_off = u64_at(32) as usize;
+    let ro_sz = u64_at(40) as usize;
+    let n_call = u32_at(48);
+    let n_rip = u32_at(52);
+    let n_jmp = u32_at(56);
+    let n_jcc = u32_at(60);
+    let n_abs = u32_at(64);
+    let n_ptr = u32_at(68);
+
+    let o_call = 72usize;
+    let o_rip = o_call.checked_add(n_call.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?;
+    let o_jmp = o_rip.checked_add(n_rip.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?;
+    let o_jcc = o_jmp.checked_add(n_jmp.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?;
+    let o_abs = o_jcc.checked_add(n_jcc.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?;
+    let o_ptr = o_abs.checked_add(n_abs.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?;
+    let expected_len = o_ptr.checked_add(n_ptr.checked_mul(8).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECX2 overflow"))?;
+    if sideband.len() != expected_len {
+        bail!("ECX2 sideband length mismatch ({} != {expected_len})", sideband.len());
+    }
+    if tx_off.saturating_add(tx_sz) > body.len() || ro_off.saturating_add(ro_sz) > body.len() {
+        bail!("ECX2 section bounds exceed canonical body");
+    }
+
+    let call_bytes = &sideband[o_call..o_rip];
+    let rip_bytes = &sideband[o_rip..o_jmp];
+    let jmp_planes = &sideband[o_jmp..o_jcc];
+    let jcc_planes = &sideband[o_jcc..o_abs];
+    let abs_bytes = &sideband[o_abs..o_ptr];
+    let ptr_bytes = &sideband[o_ptr..expected_len];
+
+    let tc = &mut body[tx_off..tx_off + tx_sz];
+    let (mut ic, mut irip, mut ijmp, mut ijcc, mut ia) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut pos = 0usize;
+    while pos < tx_sz {
+        let (len, rof, a1, a2) = x64_inst_fields(&tc[pos..]);
+        let step = len.max(1);
+        if let Some((r, kind)) = rof {
+            if pos + r + 4 <= tx_sz {
+                let rel = match kind {
+                    RelKind::Call => {
+                        if ic >= n_call { bail!("ECX2 call underrun"); }
+                        let tgt = u32::from_le_bytes(call_bytes[ic * 4..ic * 4 + 4].try_into().unwrap());
+                        ic += 1;
+                        (tgt as i64).wrapping_sub((tx_addr as i64).wrapping_add((pos + step) as i64)) as i32
+                    }
+                    RelKind::Rip => {
+                        if irip >= n_rip { bail!("ECX2 rip underrun"); }
+                        let tgt = u32::from_le_bytes(rip_bytes[irip * 4..irip * 4 + 4].try_into().unwrap());
+                        irip += 1;
+                        (tgt as i64).wrapping_sub((tx_addr as i64).wrapping_add((pos + step) as i64)) as i32
+                    }
+                    RelKind::Jmp => {
+                        if ijmp >= n_jmp { bail!("ECX2 jmp underrun"); }
+                        let v = read_zigzag_byte_plane(jmp_planes, n_jmp, ijmp);
+                        ijmp += 1;
+                        v
+                    }
+                    RelKind::Jcc => {
+                        if ijcc >= n_jcc { bail!("ECX2 jcc underrun"); }
+                        let v = read_zigzag_byte_plane(jcc_planes, n_jcc, ijcc);
+                        ijcc += 1;
+                        v
+                    }
+                };
+                tc[pos + r..pos + r + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+        }
+        for ao in [a1, a2].into_iter().flatten() {
+            if pos + ao + 4 <= tx_sz {
+                let cur = u32::from_le_bytes(tc[pos + ao..pos + ao + 4].try_into().unwrap());
+                if cur == ABS_SENTINEL32 {
+                    if ia >= n_abs { bail!("ECX2 abs32 underrun"); }
+                    tc[pos + ao..pos + ao + 4].copy_from_slice(&abs_bytes[ia * 4..ia * 4 + 4]);
+                    ia += 1;
+                }
+            }
+        }
+        pos += step;
+    }
+    if ic != n_call || irip != n_rip || ijmp != n_jmp || ijcc != n_jcc || ia != n_abs {
+        bail!("ECX2 sideband count mismatch");
+    }
+
+    if n_ptr > 0 && ro_sz >= 8 {
+        let rc = &mut body[ro_off..ro_off + ro_sz];
+        let mut ip = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= ro_sz {
+            let cur = u64::from_le_bytes(rc[i..i + 8].try_into().unwrap());
+            if cur == ABS_SENTINEL64 {
+                if ip >= n_ptr { bail!("ECX2 ptr64 underrun"); }
+                rc[i..i + 8].copy_from_slice(&ptr_bytes[ip * 8..ip * 8 + 8]);
+                ip += 1;
+            }
+            i += 8;
+        }
+        if ip != n_ptr {
+            bail!("ECX2 ptr64 count mismatch ({ip}/{n_ptr})");
+        }
+    }
+    Ok(())
 }
 
 fn reconstruct_x64(body: &mut [u8], sideband: &[u8]) -> Result<()> {
@@ -572,7 +754,7 @@ fn reconstruct_x64(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     while pos < tx_sz {
         let (len, rof, a1, a2) = x64_inst_fields(&tc[pos..]);
         let step = len.max(1);
-        if let Some(r) = rof {
+        if let Some((r, _)) = rof {
             if pos + r + 4 <= tx_sz {
                 if ir >= nr { bail!("x86-64 sideband rel32 underrun"); }
                 let tgt = u32::from_le_bytes(rel_bytes[ir * 4..ir * 4 + 4].try_into().unwrap());

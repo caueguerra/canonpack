@@ -33,6 +33,7 @@ pub const FLAG_CDC: u32 = 1 << 1;
 pub const FLAG_SIGNED: u32 = 1 << 2;
 pub const FLAG_ELF_CANON: u32 = 1 << 3;
 pub const FLAG_DICTS: u32 = 1 << 4;
+pub const FLAG_STRIPE_PREFIX: u32 = 1 << 5;
 
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
@@ -121,6 +122,10 @@ impl Header {
     pub fn has_dicts(&self) -> bool {
         (self.flags & FLAG_DICTS) != 0
     }
+
+    pub fn has_stripe_prefix(&self) -> bool {
+        (self.flags & FLAG_STRIPE_PREFIX) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +178,16 @@ pub struct ManifestEntry {
     pub body: EntryBody,
 }
 
+/// Predecessor-stripe prefix reference for a block (`FLAG_STRIPE_PREFIX`):
+/// Block `i` was compressed with `ZSTD_CDict` built from `canon_body[pref_off..pref_off+pref_len]`
+/// of manifest entry `entry_idx` (always strictly earlier chunks inside the same file!).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlockPrefixRef {
+    pub entry_idx: u32, // u32::MAX means no predecessor-stripe prefix
+    pub pref_off: u64,
+    pub pref_len: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Manifest {
     pub root_mode: u32,
@@ -181,6 +196,8 @@ pub struct Manifest {
     pub dicts: Vec<Vec<u8>>,
     /// Per-block dictionary ID (empty when `dicts` is empty -> 0 for all blocks).
     pub block_dicts: Vec<u8>,
+    /// Per-block predecessor-stripe prefix reference (empty unless `FLAG_STRIPE_PREFIX`).
+    pub block_prefixes: Vec<BlockPrefixRef>,
     pub chunks: Vec<ChunkMeta>,
     pub entries: Vec<ManifestEntry>,
 }
@@ -342,10 +359,25 @@ impl Manifest {
             out.extend_from_slice(&(self.block_dicts.len() as u32).to_le_bytes());
             out.extend_from_slice(&self.block_dicts);
         }
+        if !self.block_prefixes.is_empty() {
+            out.extend_from_slice(&(self.block_prefixes.len() as u32).to_le_bytes());
+            for bp in &self.block_prefixes {
+                out.extend_from_slice(&bp.entry_idx.to_le_bytes());
+                out.extend_from_slice(&bp.pref_off.to_le_bytes());
+                out.extend_from_slice(&bp.pref_len.to_le_bytes());
+            }
+        }
         out
     }
 
-    pub fn decode(data: &[u8], n_blocks: u32, n_deltas: u32, is_delta: bool, has_dicts: bool) -> Result<Self> {
+    pub fn decode(
+        data: &[u8],
+        n_blocks: u32,
+        n_deltas: u32,
+        is_delta: bool,
+        has_dicts: bool,
+        has_stripe_prefix: bool,
+    ) -> Result<Self> {
         let mut r = Reader::new(data);
         let root_mode = r.u32()?;
         let base_fp = r.hash32()?;
@@ -460,7 +492,24 @@ impl Manifest {
                 }
             }
         }
-        Ok(Self { root_mode, base_fp, dicts, block_dicts, chunks, entries })
+        let mut block_prefixes = Vec::new();
+        if has_stripe_prefix {
+            let nbp = r.u32()? as usize;
+            if nbp != n_blocks as usize {
+                bail!("block_prefixes length {nbp} != n_blocks {n_blocks}");
+            }
+            block_prefixes.reserve(nbp);
+            for _ in 0..nbp {
+                let entry_idx = r.u32()?;
+                let pref_off = r.u64()?;
+                let pref_len = r.u32()?;
+                if entry_idx != u32::MAX && (entry_idx as usize) >= entries.len() {
+                    bail!("invalid block prefix entry_idx {entry_idx}");
+                }
+                block_prefixes.push(BlockPrefixRef { entry_idx, pref_off, pref_len });
+            }
+        }
+        Ok(Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, chunks, entries })
     }
 }
 
