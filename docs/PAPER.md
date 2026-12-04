@@ -113,24 +113,28 @@ For workloads dominated by non-ELF serialized formats (e.g., Rust `.rmeta`/`.rli
 - **HTTP Range server:** Real threaded HTTP/1.1 `206 Partial Content` server on loopback counting every transferred byte and Range request (including manifest/header fetches).
 - **Timing & RSS:** 3 rotating warm-cache rounds per configuration (median wall time, peak RSS via `wait4`). Raw JSON logs and pinned upstream SHA-256/SHA-512 hashes live in `benchmarks/data/`.
 
-### 3.1 Real Stripped Arch Linux Packages (`.pkg.tar.zst`)
+### 3.1 Real Stripped Arch Linux Packages — Head-to-Head vs. `desync` (`casync`) & Skipped Versions
 
-We downloaded three consecutive package update pairs directly from `archive.archlinux.org`:
+We downloaded real consecutive **and skipped-version** Arch Linux x86-64 packages directly from `archive.archlinux.org` via our reproducible script (`benchmarks/repro.py`):
 - **`llvm-libs` `23.1.4-1 → 23.1.5-1`** (`172.9 MB` raw, 4 stripped PIE/SO x86-64 ELFs)
+- **`llvm-libs` `23.1.3-4 → 23.1.5-1` (SKIPPED `23.1.4`)**
 - **`nodejs` `26.8.1-2 → 26.8.2-1`** (`64.7 MB` raw, 1 stripped 63.3 MB PIE x86-64 ELF + 115 files)
 - **`rust` `1:1.99.0-3 → 1:1.99.1-1`** (`324.2 MB` raw, 10 stripped ELFs = `158.4 MB` + `112.9 MB` `.rmeta` + `35.2 MB` `.rlib` + `17.1 MB` `.a`)
 
-| Package | Official `.pkg.tar.zst` | Cached-tar `zstd -9 --patch-from` | Raw FastCDC HTTP Sync (1 file) | **`canonpack --dict-chunks` HTTP Sync (1 file)** | **`canonpack diff`/`apply` (zero cache)** |
+We compared directly against **`desync` v1.1.5** (the production Go implementation of `casync`, configured with 16 KiB average chunks `-m 4:16:64` and local seed index over HTTP), pairwise cached-tar `zstd -9 --long=29 --patch-from`, and official `.pkg.tar.zst`—at both `0 ms` loopback and `40 ms` simulated WAN RTT:
+
+| Package Transition | Official `.pkg.tar.zst` | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | **`canonpack --dict-chunks` Multi-Range HTTP Sync (1 file)** | **`canonpack diff`/`apply` (zero cache)** |
 |---|---:|---:|---:|---:|---:|
-| **`llvm-libs`** | 43.46 MB | 21.09 MB | 46.98 MB (+8.1%) | **13.78 MB** (**-68.3%**, 225 reqs, 1.15 s) | **11.00 MB** (**-74.7%**, 0.33 s, 20.2 MiB) |
-| **`nodejs`** | 17.08 MB | 5.02 MB | 15.20 MB (-11.0%) | **4.74 MB** (**-72.3%**, 36 reqs, 0.43 s) | **1.87 MB** (**-89.1%**, 0.14 s, 19.6 MiB) |
-| **`rust`** | 83.84 MB | 58.23 MB | 96.37 MB (+14.9%) | 85.61 MB (+2.1%, 376 reqs, 1.37 s) | **39.48 MB** (**-52.9%**, 0.29 s, 108.8 MiB) |
+| **`llvm-libs` `23.1.4 → 23.1.5`** | 43.46 MB | 57.21 MB *(6,780 reqs; 2.89 s / **75.7 s @ 40 ms**)* | 21.09 MB | **13.80 MB** (**-68.2%**, **8 reqs**; 1.29 s / **1.51 s @ 40 ms**) | **11.00 MB** (**-74.7%**, 0.35 s, 20.3 MiB) |
+| **`llvm-libs` `23.1.3 → 23.1.5` (SKIP)** | 43.46 MB | 57.40 MB *(6,815 reqs; 1.73 s / **75.9 s @ 40 ms**)* | 21.93 MB | **14.69 MB** (**-66.2%**, **9 reqs**; 1.33 s / **1.48 s @ 40 ms**) | **10.91 MB** (**-74.9%**, 0.34 s, 20.3 MiB) |
+| **`nodejs` `26.8.1 → 26.8.2`** | 17.08 MB | 18.70 MB *(2,299 reqs; 0.59 s / **25.7 s @ 40 ms**)* | 5.02 MB | **4.74 MB** (**-72.2%**, **4 reqs**; 0.47 s / **0.65 s @ 40 ms**) | **1.87 MB** (**-89.1%**, 0.15 s, 19.8 MiB) |
+| **`rust` `1.99.0 → 1.99.1`** | 83.84 MB | — *(raw CDC: 96.37 MB)* | 58.23 MB | 85.61 MB (+2.1%, 376 reqs) | **39.48 MB** (**-52.9%**, 0.29 s, 108.8 MiB) |
 
 **Key findings:**
-1. On **both `llvm-libs` and `nodejs`**, single-file `--dict-chunks` HTTP Range sync **beat pairwise cached-tar `zstd -9 --long=29 --patch-from`** (`13.78 MB` vs. `21.09 MB`, and `4.74 MB` vs. `5.02 MB`)—with zero server-side diff files and zero client archive cache.
-2. Stripped Linux distro packages strip `.symtab`, `.strtab`, and `.debug_*`, leaving almost pure `.text` + `.rodata`—which is why `--dict-chunks` achieved 3.2×–3.4× lower transfer than raw FastCDC (`46.98 → 13.78 MB` on `llvm-libs`; `15.20 → 4.74 MB` on `nodejs`).
-3. On **`rust`**, hex-hash filename normalization (`librustc_driver-<hex>.so`, `libcore-<hex>.rmeta`) cut explicit `diff` from `84.51 MB → 39.48 MB` (-52.9% vs. Arch, -32.2% vs. cached-tar `zstd --patch-from`).
-4. In-place streaming canonicalization reduced `llvm-libs` sync peak RSS from **378.8 MiB → 211.9 MiB** (identical 13.78 MB transfer).
+1. **4× less bandwidth and 40–50× faster over 40 ms WAN than `desync`:** On `llvm-libs` (both consecutive and skipped-version), `desync` transferred **57.2–57.4 MB across ~6,800 HTTP requests** (taking **75.7–75.9 s** at 40 ms RTT)—32% *more* than downloading Arch's full 43.46 MB tarball—because raw chunking cannot survive ELF address shifts. `canonpack --dict-chunks` transferred **13.80–14.69 MB in 8–9 multi-range HTTP requests** (**1.48–1.51 s** at 40 ms RTT), beating even pairwise cached-tar `zstd -9 --patch-from` (`21.09–21.93 MB`) by >7 MB with zero server-side diffs.
+2. **Multi-range batching impact over WAN:** On `llvm-libs` at 40 ms RTT, RFC 9110 `multipart/byteranges` cut HTTP requests from **228 → 8** and wall time **2.9×** (`4.33 s → 1.51 s`); on `nodejs`, requests dropped **37 → 4** and wall time **3.2×** (`2.10 s → 0.65 s`). On servers that reject multi-range (e.g. S3 returning `501`/`200`), `canonpack` automatically falls back to concurrent keep-alive single-range GETs.
+3. **Zero-cache explicit delta covers non-ELF metadata (`rust`):** Hex-hash filename normalization (`librustc_driver-<hex>.so`, `libcore-<hex>.rmeta`) cut `rust` explicit `diff` from `84.51 MB → 39.48 MB` (-52.9% vs. Arch, -32.2% vs. cached-tar `zstd --patch-from`).
+4. **In-place RSS reduction:** Streaming canonical base binaries one at a time reduced `llvm-libs` sync peak RSS from **378.8 MiB → 211–221 MiB**.
 
 ### 3.2 Modular Multi-File SDKs (`.NET 8.0.400 → 8.0.401 → 8.0.402`, 579.2 MB, 4,631 files)
 
@@ -182,7 +186,7 @@ Testing unstripped upstream releases and ARM64 binaries exposed important limits
 
 ## 6. Future Work
 
-1. **Bare-metal Linux x86-64 & cold-cache benchmarks** directly against `desync`, including skipped-version Arch package upgrades (e.g., `llvm-libs 23.1.3 → 23.1.5`).
+1. **Native bare-metal Linux x86-64 & cold-cache timings** using `benchmarks/repro.py` (CI already validates static Linux x86-64 musl correctness).
 2. **PE/COFF (Windows x86-64/ARM64) canonicalization** and optional `.eh_frame`/`.dynsym` canonicalization for unstripped ELF binaries.
 3. **Streaming `canonpack mount <url>` (FUSE / EROFS)** exploiting `CPX5`'s byte-0 manifest and independent blocks for sub-second cold-start execution from remote archives.
 4. **Hardlinks, `mtime`, and xattr metadata** for drop-in Linux package manager integration.
@@ -191,8 +195,9 @@ Testing unstripped upstream releases and ARM64 binaries exposed important limits
 
 ## 7. Reproducibility
 
-All code, tests, committed `v0.1.0` golden compatibility fixtures (`tests/golden/`), and raw benchmark JSON files (`benchmarks/data/`) are available at `https://github.com/caueguerra/canonpack`. Build and verify locally with:
+All code, tests, committed `v0.1.0` golden compatibility fixtures (`tests/golden/`), one-command Arch/`desync` benchmark harness (`benchmarks/repro.py`), and raw JSON outputs (`benchmarks/data/`) are available at `https://github.com/caueguerra/canonpack`. Build, verify, and reproduce locally with:
 
 ```sh
 cargo test --release --locked
+python3 benchmarks/repro.py --bin ./target/release/canonpack --rtt-ms 40
 ```

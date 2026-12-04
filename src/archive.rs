@@ -12,7 +12,7 @@ use crate::crypto_fs::{
 };
 use crate::elf_canon::{is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned};
 use crate::format::*;
-use crate::source::{coalesce_ranges, FileRangeSource, HttpRangeSource, RangeSource};
+use crate::source::{batch_spans, coalesce_ranges, FileRangeSource, HttpRangeSource, RangeSource};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -861,12 +861,27 @@ struct OpenedArchive {
 }
 
 fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Result<OpenedArchive> {
-    let hdr_bytes = src.read_range(0, HEADER_SIZE)?;
-    let hdr = Header::decode(&hdr_bytes)?;
+    // Speculative 1-RTT prefix fetch (64 KiB): covers Header + Manifest + Block Table + Signature
+    // in a SINGLE HTTP request for small/medium archives without over-reading payload bytes on
+    // archives where the manifest is <64 KiB; larger manifests fetch the exact remaining tail in 1 extra RTT.
+    const PREFETCH_LEN: usize = 64 * 1024;
+    let first = src.read_prefix(0, PREFETCH_LEN)?;
+    if first.len() < HEADER_SIZE {
+        bail!("truncated CPX5 header");
+    }
+    let hdr_bytes = &first[..HEADER_SIZE];
+    let hdr = Header::decode(hdr_bytes)?;
     let meta_len = (hdr.man_comp + hdr.dtab_comp + (hdr.n_blocks as u64) * 16) as usize;
     let sig_len = if hdr.is_signed() { SIG_BLOCK_LEN } else { 0 };
     let total_meta = meta_len + sig_len;
-    let buf = src.read_range(HEADER_SIZE as u64, total_meta)?;
+
+    let mut buf = Vec::with_capacity(total_meta);
+    let have = (first.len() - HEADER_SIZE).min(total_meta);
+    buf.extend_from_slice(&first[HEADER_SIZE..HEADER_SIZE + have]);
+    if have < total_meta {
+        let rest = src.read_range((HEADER_SIZE + have) as u64, total_meta - have)?;
+        buf.extend_from_slice(&rest);
+    }
     let meta_bytes = &buf[..meta_len];
 
     let mut sig_verified = false;
@@ -1546,40 +1561,47 @@ pub fn sync_from_source(
     let fetched_blocks = needed_list.len();
     let ddicts = prepare_ddicts(&arch.manifest);
     let spans = coalesce_ranges(&needed_list, if arch.hdr.has_dicts() { 8 * 1024 } else { 16 * 1024 }, 8 * 1024 * 1024);
+    // Batch up to 64 disjoint RangeSpans (or 4 MiB) per multi-range HTTP request!
+    // Servers that support RFC 9110 multipart/byteranges cut 225 requests down to ~4-6 requests;
+    // single-range-only servers (e.g. S3) transparently fall back to keep-alive concurrent single-range GETs.
+    let batches = batch_spans(&spans, 64, 4 * 1024 * 1024);
 
-    spans.par_iter().try_for_each(|sp| -> Result<()> {
-        let payload = src.read_range(sp.file_off, sp.total_len)?;
+    batches.par_iter().try_for_each(|batch| -> Result<()> {
+        let req_ranges: Vec<(u64, usize)> = batch.iter().map(|s| (s.file_off, s.total_len)).collect();
+        let payloads = src.read_ranges(&req_ranges)?;
         let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
-        for &(bid, rel_off, clen) in &sp.items {
-            let blk = arch.blocks[bid as usize];
-            let mut raw = zstd_decompress_block(
-                &payload[rel_off..rel_off + clen],
-                blk.raw_size as usize,
-                ddict_for_block(&arch.manifest, &ddicts, bid as usize),
-            )?;
-            for &cid in &needed_blocks_map[&bid] {
-                let cm = &arch.manifest.chunks[cid];
-                let s = cm.block_off as usize;
-                let slice = &mut raw[s..s + cm.len as usize];
-                if cm.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(slice, false);
-                }
-                if *blake3::hash(slice).as_bytes() != cm.blake3 {
-                    bail!("synced chunk {cid} BLAKE3 mismatch");
-                }
-                for w in &chunk_writes[cid] {
-                    if !is_multi[w.file_idx] && !w.is_sideband {
-                        write_single_file(&file_paths[w.file_idx], arch.manifest.entries[w.file_idx].mode, slice)?;
-                    } else {
-                        let key = (w.file_idx, w.is_sideband);
-                        let f = match multi_fds.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                let tp = if w.is_sideband { sideband_tmp_path(&file_paths[w.file_idx]) } else { file_paths[w.file_idx].clone() };
-                                v.insert(OpenOptions::new().write(true).open(tp)?)
-                            }
-                        };
-                        f.write_all_at(slice, w.file_off)?;
+        for (sp, payload) in batch.iter().zip(payloads.iter()) {
+            for &(bid, rel_off, clen) in &sp.items {
+                let blk = arch.blocks[bid as usize];
+                let mut raw = zstd_decompress_block(
+                    &payload[rel_off..rel_off + clen],
+                    blk.raw_size as usize,
+                    ddict_for_block(&arch.manifest, &ddicts, bid as usize),
+                )?;
+                for &cid in &needed_blocks_map[&bid] {
+                    let cm = &arch.manifest.chunks[cid];
+                    let s = cm.block_off as usize;
+                    let slice = &mut raw[s..s + cm.len as usize];
+                    if cm.xform == XFORM_X86_BCJ {
+                        x86_bcj_code(slice, false);
+                    }
+                    if *blake3::hash(slice).as_bytes() != cm.blake3 {
+                        bail!("synced chunk {cid} BLAKE3 mismatch");
+                    }
+                    for w in &chunk_writes[cid] {
+                        if !is_multi[w.file_idx] && !w.is_sideband {
+                            write_single_file(&file_paths[w.file_idx], arch.manifest.entries[w.file_idx].mode, slice)?;
+                        } else {
+                            let key = (w.file_idx, w.is_sideband);
+                            let f = match multi_fds.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(v) => {
+                                    let tp = if w.is_sideband { sideband_tmp_path(&file_paths[w.file_idx]) } else { file_paths[w.file_idx].clone() };
+                                    v.insert(OpenOptions::new().write(true).open(tp)?)
+                                }
+                            };
+                            f.write_all_at(slice, w.file_off)?;
+                        }
                     }
                 }
             }

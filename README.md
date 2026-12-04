@@ -13,17 +13,18 @@ By reversibly canonicalizing ELF64 (x86-64/ARM64) and Mach-O ARM64 code/pointers
 
 ## Headline Results
 
-### 1. Real Stripped Arch Linux Packages (`.pkg.tar.zst`, `archive.archlinux.org`)
+### 1. Real Stripped Arch Linux Packages — Head-to-Head vs. `desync` (`casync`) & `zstd --patch-from`
 
-Measured over a real HTTP/1.1 `206 Partial Content` Range server (Ed25519 signed + `--reflink --atomic`, 3 rounds each, exact SHA-256 + symlink + POSIX mode verified; full report in [`benchmarks/ARCH_PACKAGES.md`](benchmarks/ARCH_PACKAGES.md)):
+Reproducible in one command (`python3 benchmarks/repro.py --bin ./target/release/canonpack --desync desync --rtt-ms 40`). Includes consecutive updates **and a skipped-version upgrade** (`llvm-libs 23.1.3 → 23.1.5`, skipping `23.1.4`) over a real HTTP/1.1 Range server (40 ms simulated WAN RTT, Ed25519 signed + `--reflink --atomic`, exact SHA-256 + symlink + mode verified; full reports in [`benchmarks/ARCH_PACKAGES.md`](benchmarks/ARCH_PACKAGES.md) and `benchmarks/data/desync_head_to_head_*.json`):
 
-| Arch Package (Update) | Official `.pkg.tar.zst` | Pairwise cached-tar `zstd -9 --patch-from` | Raw FastCDC HTTP Range Sync (1 static file) | **`canonpack --dict-chunks` HTTP Range Sync (1 static file, ZERO server diffs)** | **`canonpack diff`/`apply` (zero cached tar)** |
+| Arch Package (Update) | Official `.pkg.tar.zst` | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | **`canonpack --dict-chunks` Multi-Range HTTP Sync (1 static file)** | **`canonpack diff`/`apply` (zero cache)** |
 |---|---:|---:|---:|---:|---:|
-| **`llvm-libs`** `23.1.4 → 23.1.5` *(173 MB raw, 4 stripped ELFs)* | 43.46 MB | 21.09 MB | 46.98 MB *(+8.1% worse)* | **13.78 MB** (**-68.3% vs Arch**, **-34.7% vs cached-tar patch**) | **11.00 MB** (**-74.7%**, `0.33 s`, `20 MiB`) |
-| **`nodejs`** `26.8.1 → 26.8.2` *(65 MB raw, 63 MB stripped ELF)* | 17.08 MB | 5.02 MB | 15.20 MB *(-11.0%)* | **4.74 MB** (**-72.3% vs Arch**, **-5.6% vs cached-tar patch**) | **1.87 MB** (**-89.1%**, `0.14 s`, `20 MiB`) |
-| **`rust`** `1.99.0 → 1.99.1` *(324 MB raw, ELFs + `.rmeta`/`.rlib`)* | 83.84 MB | 58.23 MB | 96.37 MB *(+14.9% worse)* | 85.61 MB *(+2.1%)* | **39.48 MB** (**-52.9% vs Arch**, **-32.2% vs cached-tar patch**, `0.29 s`) |
+| **`llvm-libs` `23.1.4 → 23.1.5`** *(173 MB raw, 4 stripped ELFs)* | 43.46 MB | 57.21 MB *(6,780 reqs, 75.7 s @ 40 ms)* | 21.09 MB | **13.80 MB** (**-68.2% vs Arch**, **4.1× less than `desync`**, **8 reqs**, **1.51 s @ 40 ms**) | **11.00 MB** (**-74.7%**, `0.34 s`, `20 MiB`) |
+| **`llvm-libs` `23.1.3 → 23.1.5` (SKIPPED `23.1.4`!)** | 43.46 MB | 57.40 MB *(6,815 reqs, 75.9 s @ 40 ms)* | 21.93 MB | **14.69 MB** (**-66.2% vs Arch**, **3.9× less than `desync`**, **9 reqs**, **1.48 s @ 40 ms**) | **10.91 MB** (**-74.9%**, `0.35 s`, `20 MiB`) |
+| **`nodejs` `26.8.1 → 26.8.2`** *(65 MB raw, 63 MB stripped ELF)* | 17.08 MB | 18.70 MB *(2,299 reqs, 25.7 s @ 40 ms)* | 5.02 MB | **4.74 MB** (**-72.2% vs Arch**, **3.9× less than `desync`**, **4 reqs**, **0.65 s @ 40 ms**) | **1.87 MB** (**-89.1%**, `0.15 s`, `20 MiB`) |
+| **`rust` `1.99.0 → 1.99.1`** *(324 MB raw, ELFs + `.rmeta`/`.rlib`)* | 83.84 MB | — *(raw CDC: 96.4 MB)* | 58.23 MB | 85.61 MB *(+2.1%; `.rmeta`/`.rlib` dominate)* | **39.48 MB** (**-52.9%**, **-32.2% vs cached-tar patch**, `0.29 s`) |
 
-On both `llvm-libs` and `nodejs`, **single-file HTTP Range sync beat pairwise cached-tar `zstd -9 --patch-from`** while requiring zero server-side diff matrix and zero client archive cache.
+RFC 9110 `multipart/byteranges` batching cut `llvm-libs` HTTP requests from **228 → 8** (`4.33 s → 1.51 s` at 40 ms WAN RTT), with automatic fallback to concurrent keep-alive single-range GETs on servers that reject multi-range (e.g., S3). On both `llvm-libs` (consecutive and skipped) and `nodejs`, **single-file HTTP Range sync beat both `desync` (~4× smaller, ~40–50× faster over 40 ms WAN) and pairwise cached-tar `zstd -9 --patch-from`**.
 
 ### 2. Modular Multi-File SDKs (`.NET 8.0.400 → 8.0.401 → 8.0.402`, 579.2 MB, 4,631 files)
 

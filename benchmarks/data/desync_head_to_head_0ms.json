@@ -1,0 +1,155 @@
+{
+  "host": {
+    "platform": "darwin",
+    "machine": "arm64",
+    "rtt_ms": 0.0
+  },
+  "packages": {
+    "llvm-libs-23.1.3": {
+      "url": "https://archive.archlinux.org/packages/l/llvm-libs/llvm-libs-23.1.3-4-x86_64.pkg.tar.zst",
+      "sha256": "8751a4da9ed384f3ef969be2067585f592edd29f4100bb3932b120aec2173774",
+      "pkg_zst_bytes": 43461249,
+      "raw_tar_bytes": 172912640
+    },
+    "llvm-libs-23.1.4": {
+      "url": "https://archive.archlinux.org/packages/l/llvm-libs/llvm-libs-23.1.4-1-x86_64.pkg.tar.zst",
+      "sha256": "033a4c9b70686f2dca142087961add7db81ae816d85eb060bee91d05461ec5bd",
+      "pkg_zst_bytes": 43457482,
+      "raw_tar_bytes": 172912640
+    },
+    "llvm-libs-23.1.5": {
+      "url": "https://archive.archlinux.org/packages/l/llvm-libs/llvm-libs-23.1.5-1-x86_64.pkg.tar.zst",
+      "sha256": "5c9613f1d807d4f5b0d9ae9d70163026732ce12934b9d891d28922036ccebdcb",
+      "pkg_zst_bytes": 43458836,
+      "raw_tar_bytes": 172922880
+    },
+    "nodejs-26.8.1": {
+      "url": "https://archive.archlinux.org/packages/n/nodejs/nodejs-26.8.1-2-x86_64.pkg.tar.zst",
+      "sha256": "84cfc05b98098698d5ebc5e016489c34d2a56b27ec86e1d4e5d0365ebfc55dad",
+      "pkg_zst_bytes": 17080530,
+      "raw_tar_bytes": 64839680
+    },
+    "nodejs-26.8.2": {
+      "url": "https://archive.archlinux.org/packages/n/nodejs/nodejs-26.8.2-1-x86_64.pkg.tar.zst",
+      "sha256": "484856409acf57e8a31e029ec9f7013140d96c8e739a14f4e382dd5d4e007622",
+      "pkg_zst_bytes": 17081101,
+      "raw_tar_bytes": 64839680
+    }
+  },
+  "transitions": {
+    "llvm-libs 23.1.4->23.1.5": {
+      "arch_pkg_bytes": 43458836,
+      "cached_tar_zstd9_patch_bytes": 21086858,
+      "methods": {
+        "desync_http_16K": {
+          "http_bytes": 57209206,
+          "http_reqs": 6780,
+          "saved_vs_arch_pct": -31.64,
+          "med_s": 2.8939,
+          "med_rss": 48.3
+        },
+        "canonpack_multi_range": {
+          "full_archive_bytes": 48564699,
+          "http_bytes": 13803669,
+          "http_reqs": 8,
+          "saved_vs_arch_pct": 68.24,
+          "med_s": 1.2868,
+          "med_rss": 220.6,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=13803669 B (13.80 MB) in 8 reqs | reused=5749/6242 chunks (143.71 MB raw, 1 reflinks) | fetched=481/6227 blocks"
+        },
+        "canonpack_single_range": {
+          "full_archive_bytes": 48564699,
+          "http_bytes": 13779131,
+          "http_reqs": 228,
+          "saved_vs_arch_pct": 68.29,
+          "med_s": 1.2532,
+          "med_rss": 215.6,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=13779131 B (13.78 MB) in 225 reqs | reused=5749/6242 chunks (143.71 MB raw, 1 reflinks) | fetched=481/6227 blocks"
+        },
+        "canonpack_diff_apply": {
+          "bytes": 11001186,
+          "diff_s": 1.5889,
+          "saved_vs_arch_pct": 74.69,
+          "med_s": 0.3464,
+          "med_rss": 20.3
+        }
+      }
+    },
+    "llvm-libs 23.1.3->23.1.5 SKIP": {
+      "arch_pkg_bytes": 43458836,
+      "cached_tar_zstd9_patch_bytes": 21931564,
+      "methods": {
+        "desync_http_16K": {
+          "http_bytes": 57402583,
+          "http_reqs": 6815,
+          "saved_vs_arch_pct": -32.08,
+          "med_s": 1.7309,
+          "med_rss": 48.7
+        },
+        "canonpack_multi_range": {
+          "full_archive_bytes": 48564699,
+          "http_bytes": 14690043,
+          "http_reqs": 9,
+          "saved_vs_arch_pct": 66.2,
+          "med_s": 1.3273,
+          "med_rss": 221.6,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=14690043 B (14.69 MB) in 9 reqs | reused=5643/6242 chunks (141.20 MB raw, 1 reflinks) | fetched=587/6227 blocks"
+        },
+        "canonpack_single_range": {
+          "full_archive_bytes": 48564699,
+          "http_bytes": 14661291,
+          "http_reqs": 266,
+          "saved_vs_arch_pct": 66.26,
+          "med_s": 1.5236,
+          "med_rss": 212.1,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=14661291 B (14.66 MB) in 263 reqs | reused=5643/6242 chunks (141.20 MB raw, 1 reflinks) | fetched=587/6227 blocks"
+        },
+        "canonpack_diff_apply": {
+          "bytes": 10905907,
+          "diff_s": 1.7064,
+          "saved_vs_arch_pct": 74.91,
+          "med_s": 0.3403,
+          "med_rss": 20.3
+        }
+      }
+    },
+    "nodejs 26.8.1->26.8.2": {
+      "arch_pkg_bytes": 17081101,
+      "cached_tar_zstd9_patch_bytes": 5022765,
+      "methods": {
+        "desync_http_16K": {
+          "http_bytes": 18700176,
+          "http_reqs": 2299,
+          "saved_vs_arch_pct": -9.48,
+          "med_s": 0.5901,
+          "med_rss": 43.1
+        },
+        "canonpack_multi_range": {
+          "full_archive_bytes": 20534685,
+          "http_bytes": 4742439,
+          "http_reqs": 4,
+          "saved_vs_arch_pct": 72.24,
+          "med_s": 0.4655,
+          "med_rss": 79.2,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=4742439 B (4.74 MB) in 4 reqs | reused=2542/2633 chunks (54.60 MB raw, 110 reflinks) | fetched=88/2486 blocks"
+        },
+        "canonpack_single_range": {
+          "full_archive_bytes": 20534685,
+          "http_bytes": 4738794,
+          "http_reqs": 37,
+          "saved_vs_arch_pct": 72.26,
+          "med_s": 0.4855,
+          "med_rss": 79.2,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=4738794 B (4.74 MB) in 36 reqs | reused=2542/2633 chunks (54.60 MB raw, 110 reflinks) | fetched=88/2486 blocks"
+        },
+        "canonpack_diff_apply": {
+          "bytes": 1870006,
+          "diff_s": 0.51,
+          "saved_vs_arch_pct": 89.05,
+          "med_s": 0.1482,
+          "med_rss": 19.8
+        }
+      }
+    }
+  }
+}

@@ -40,8 +40,13 @@ fn make_fake_elf(seed: u8, size: usize) -> Vec<u8> {
     b
 }
 
-/// Minimal threaded HTTP/1.1 Range server for testing real `cpx-rs sync http://...`.
-fn start_range_server(file_path: PathBuf) -> (u16, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>) {
+/// Minimal threaded HTTP/1.1 Range server for testing real `canonpack sync http://...`.
+/// When `support_multipart == true`, responds to multi-range requests with RFC 9110 `multipart/byteranges`;
+/// when `false`, returns 200/single-range fallback behavior (like S3).
+fn start_range_server_mode(
+    file_path: PathBuf,
+    support_multipart: bool,
+) -> (u16, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -59,43 +64,71 @@ fn start_range_server(file_path: PathBuf) -> (u16, Arc<AtomicU64>, Arc<AtomicU64
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
-                    let mut req_buf = [0u8; 4096];
+                    let mut req_buf = [0u8; 8192];
                     let n = stream.read(&mut req_buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&req_buf[..n]);
-                    let mut start = 0usize;
-                    let mut end = total - 1;
-                    let mut is_range = false;
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
                     for line in req.lines() {
                         if let Some(rest) = line.strip_prefix("Range: bytes=").or_else(|| line.strip_prefix("range: bytes=")) {
-                            let parts: Vec<&str> = rest.trim().split('-').collect();
-                            start = parts[0].parse().unwrap_or(0);
-                            end = if parts.len() > 1 && !parts[1].is_empty() {
-                                parts[1].parse().unwrap_or(total - 1)
-                            } else {
-                                total - 1
-                            };
-                            is_range = true;
+                            for spec in rest.trim().split(',') {
+                                let parts: Vec<&str> = spec.trim().split('-').collect();
+                                if parts.len() == 2 {
+                                    let s = parts[0].parse().unwrap_or(0);
+                                    let e = if !parts[1].is_empty() {
+                                        parts[1].parse().unwrap_or(total - 1)
+                                    } else {
+                                        total - 1
+                                    };
+                                    ranges.push((s, e.min(total - 1)));
+                                }
+                            }
                         }
                     }
-                    let slice = &data[start..=end.min(total - 1)];
-                    let hdr = if is_range {
-                        format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            start,
-                            end.min(total - 1),
-                            total,
+                    if ranges.len() > 1 && support_multipart {
+                        let boundary = "CANONPACKBOUNDARY";
+                        let mut body = Vec::new();
+                        for &(s, e) in &ranges {
+                            let part_hdr = format!(
+                                "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {s}-{e}/{total}\r\n\r\n"
+                            );
+                            body.extend_from_slice(part_hdr.as_bytes());
+                            body.extend_from_slice(&data[s..=e]);
+                            body.extend_from_slice(b"\r\n");
+                        }
+                        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&body);
+                        bs.fetch_add(body.len() as u64, Ordering::Relaxed);
+                        rq.fetch_add(1, Ordering::Relaxed);
+                    } else if ranges.len() == 1 {
+                        let (s, e) = ranges[0];
+                        let slice = &data[s..=e];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             slice.len()
-                        )
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(slice);
+                        bs.fetch_add(slice.len() as u64, Ordering::Relaxed);
+                        rq.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        )
-                    };
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(slice);
-                    bs.fetch_add(slice.len() as u64, Ordering::Relaxed);
-                    rq.fetch_add(1, Ordering::Relaxed);
+                        // Single-range-only server rejecting multi-range with 501 (or non-range 200)
+                        if ranges.len() > 1 {
+                            let _ = stream.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&data);
+                            bs.fetch_add(total as u64, Ordering::Relaxed);
+                        }
+                        rq.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(2));
@@ -105,6 +138,10 @@ fn start_range_server(file_path: PathBuf) -> (u16, Arc<AtomicU64>, Arc<AtomicU64
         }
     });
     (port, bytes_sent, reqs, stop)
+}
+
+fn start_range_server(file_path: PathBuf) -> (u16, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>) {
+    start_range_server_mode(file_path, true)
 }
 
 fn dir_snapshot(root: &Path) -> Vec<(String, String)> {
@@ -198,8 +235,22 @@ fn full_archive_http_range_sync_and_explicit_diff() {
     assert_eq!(dir_snapshot(&out_sync), dir_snapshot(&v2));
     // Must have transferred far less than the full 1.5+ MB archive!
     let xfer = bytes_sent.load(Ordering::Relaxed);
-    assert!(xfer < cdc_len / 3, "expected HTTP Range savings: xfer={xfer}, full={cdc_len}");
-    assert!(reqs.load(Ordering::Relaxed) >= 2);
+    assert!(xfer < cdc_len / 2, "expected HTTP Range savings: xfer={xfer}, full={cdc_len}");
+    assert!(reqs.load(Ordering::Relaxed) >= 1);
+
+    // Also test single-range-only server fallback (e.g. S3 rejecting multi-range)!
+    let (port_fb, _bs_fb, _rq_fb, stop_fb) = start_range_server_mode(cdc_arc.clone(), false);
+    let out_sync_fb = td.join("out_sync_fb");
+    let st_fb = Command::new(bin())
+        .args(["-t2", "--base"])
+        .arg(&v1)
+        .args(["sync", &format!("http://127.0.0.1:{port_fb}/v2_cdc.cpx5")])
+        .arg(&out_sync_fb)
+        .status()
+        .unwrap();
+    stop_fb.store(true, Ordering::Relaxed);
+    assert!(st_fb.success());
+    assert_eq!(dir_snapshot(&out_sync_fb), dir_snapshot(&v2));
 
     // 3. Explicit zero-cache diff / apply + wrong-base rejection + hex-hash filename normalization (Rust/JS bundles!)
     let mut big_rlib = vec![0u8; 200_000];

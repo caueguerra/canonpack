@@ -1,28 +1,50 @@
 //! Byte-range data sources for CPX5: supports local files AND remote HTTP/HTTPS URLs
-//! via `Range: bytes=start-end` requests with automatic range coalescing and transfer accounting.
+//! with keep-alive connection pooling, RFC 9110 `multipart/byteranges` batching (with automatic
+//! fallback to concurrent single-range keep-alive GETs for S3/CDNs that only accept single ranges),
+//! and range coalescing.
 
 use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub trait RangeSource: Sync {
     fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+
+    /// Read a prefix starting at `offset` up to `max_len` bytes (may return fewer bytes at EOF).
+    fn read_prefix(&self, offset: u64, max_len: usize) -> Result<Vec<u8>> {
+        self.read_range(offset, max_len)
+    }
+
+    /// Read multiple disjoint `(offset, len)` ranges, optionally batching them into a single
+    /// HTTP multi-range request (`Range: bytes=a-b, c-d, ...`).
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(off, len) in ranges {
+            out.push(self.read_range(off, len)?);
+        }
+        Ok(out)
+    }
+
     fn total_bytes_read(&self) -> u64;
     fn total_requests(&self) -> u64;
 }
 
 pub struct FileRangeSource {
     file: File,
+    file_len: u64,
     bytes: AtomicU64,
     reqs: AtomicU64,
 }
 
 impl FileRangeSource {
     pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let file_len = file.metadata()?.len();
         Ok(Self {
-            file: File::open(path).with_context(|| format!("open {}", path.display()))?,
+            file,
+            file_len,
             bytes: AtomicU64::new(0),
             reqs: AtomicU64::new(0),
         })
@@ -46,6 +68,10 @@ impl RangeSource for FileRangeSource {
         self.reqs.fetch_add(1, Ordering::Relaxed);
         Ok(buf)
     }
+    fn read_prefix(&self, offset: u64, max_len: usize) -> Result<Vec<u8>> {
+        let avail = self.file_len.saturating_sub(offset) as usize;
+        self.read_range(offset, max_len.min(avail))
+    }
     fn total_bytes_read(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -57,6 +83,7 @@ impl RangeSource for FileRangeSource {
 #[cfg(not(unix))]
 impl RangeSource for FileRangeSource {
     fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
         let mut f = self.file.try_clone()?;
         f.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; len];
@@ -64,6 +91,10 @@ impl RangeSource for FileRangeSource {
         self.bytes.fetch_add(len as u64, Ordering::Relaxed);
         self.reqs.fetch_add(1, Ordering::Relaxed);
         Ok(buf)
+    }
+    fn read_prefix(&self, offset: u64, max_len: usize) -> Result<Vec<u8>> {
+        let avail = self.file_len.saturating_sub(offset) as usize;
+        self.read_range(offset, max_len.min(avail))
     }
     fn total_bytes_read(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
@@ -78,6 +109,7 @@ pub struct HttpRangeSource {
     agent: ureq::Agent,
     bytes: AtomicU64,
     reqs: AtomicU64,
+    multi_range_ok: AtomicBool,
 }
 
 impl HttpRangeSource {
@@ -85,18 +117,19 @@ impl HttpRangeSource {
         let agent = ureq::AgentBuilder::new()
             .timeout_read(std::time::Duration::from_secs(60))
             .timeout_connect(std::time::Duration::from_secs(15))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
             .build();
         Self {
             url: url.to_owned(),
             agent,
             bytes: AtomicU64::new(0),
             reqs: AtomicU64::new(0),
+            multi_range_ok: AtomicBool::new(true),
         }
     }
-}
 
-impl RangeSource for HttpRangeSource {
-    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+    fn fetch_single(&self, offset: u64, len: usize, allow_short: bool) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -114,29 +147,196 @@ impl RangeSource for HttpRangeSource {
         }
         let mut buf = Vec::with_capacity(len);
         resp.into_reader().read_to_end(&mut buf)?;
+        self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        self.reqs.fetch_add(1, Ordering::Relaxed);
         if status == 200 {
-            // Server ignored Range header and sent full body; slice out the requested range
             let s = offset as usize;
-            if s + len > buf.len() {
+            if s > buf.len() || (!allow_short && s + len > buf.len()) {
                 bail!("HTTP 200 response shorter than requested range");
             }
-            self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-            self.reqs.fetch_add(1, Ordering::Relaxed);
-            return Ok(buf[s..s + len].to_vec());
+            let e = (s + len).min(buf.len());
+            return Ok(buf[s..e].to_vec());
         }
-        if buf.len() != len {
+        if !allow_short && buf.len() != len {
             bail!("HTTP 206 returned {} bytes, expected {len}", buf.len());
         }
-        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
-        self.reqs.fetch_add(1, Ordering::Relaxed);
         Ok(buf)
     }
+
+    fn try_fetch_multi(&self, ranges: &[(u64, usize)]) -> Result<Option<Vec<Vec<u8>>>> {
+        let mut hdr = String::from("bytes=");
+        for (idx, &(off, len)) in ranges.iter().enumerate() {
+            if idx > 0 {
+                hdr.push_str(", ");
+            }
+            let end = off + (len as u64) - 1;
+            hdr.push_str(&format!("{off}-{end}"));
+        }
+        let resp = match self.agent.get(&self.url).set("Range", &hdr).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(400 | 416 | 501, _)) => {
+                self.multi_range_ok.store(false, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(e) => return Err(e).with_context(|| format!("HTTP multi-range GET {}", self.url)),
+        };
+
+        let status = resp.status();
+        let ct = resp.header("Content-Type").unwrap_or("").to_owned();
+        if status != 206 {
+            // Some servers (e.g. S3) reply 200 OK to multi-range; don't read a huge 200 body blindly—
+            // disable multi-range and let caller fall back cleanly to single-range keep-alive!
+            self.multi_range_ok.store(false, Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        let boundary = match extract_boundary(&ct) {
+            Some(b) => b,
+            None => {
+                // Server ignored extra ranges or returned single-part 206; disable multi-range and fall back.
+                self.multi_range_ok.store(false, Ordering::Relaxed);
+                return Ok(None);
+            }
+        };
+
+        let mut body = Vec::new();
+        resp.into_reader().read_to_end(&mut body)?;
+        self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.reqs.fetch_add(1, Ordering::Relaxed);
+
+        let parts = parse_multipart_byteranges(&body, &boundary, ranges)?;
+        Ok(Some(parts))
+    }
+}
+
+impl RangeSource for HttpRangeSource {
+    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.fetch_single(offset, len, false)
+    }
+
+    fn read_prefix(&self, offset: u64, max_len: usize) -> Result<Vec<u8>> {
+        self.fetch_single(offset, max_len, true)
+    }
+
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ranges.len() == 1 {
+            return Ok(vec![self.fetch_single(ranges[0].0, ranges[0].1, false)?]);
+        }
+        if self.multi_range_ok.load(Ordering::Relaxed) {
+            if let Some(parts) = self.try_fetch_multi(ranges)? {
+                return Ok(parts);
+            }
+        }
+        // Fallback: sequential/keep-alive single-range GETs (called inside Rayon par_iter across batches!)
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(off, len) in ranges {
+            out.push(self.fetch_single(off, len, false)?);
+        }
+        Ok(out)
+    }
+
     fn total_bytes_read(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }
     fn total_requests(&self) -> u64 {
         self.reqs.load(Ordering::Relaxed)
     }
+}
+
+fn extract_boundary(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    if !lower.contains("multipart/byteranges") {
+        return None;
+    }
+    for part in content_type.split(';') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("boundary=").or_else(|| p.strip_prefix("BOUNDARY=")) {
+            let trimmed = rest.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_multipart_byteranges(body: &[u8], boundary: &str, expected: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+    let delim = format!("--{boundary}");
+    let delim_b = delim.as_bytes();
+    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(expected.len());
+    let mut pos = match find_bytes(body, delim_b) {
+        Some(p) => p,
+        None => bail!("multipart/byteranges missing initial boundary"),
+    };
+
+    for &(exp_off, exp_len) in expected {
+        if !body[pos..].starts_with(delim_b) {
+            bail!("multipart/byteranges boundary alignment error");
+        }
+        pos += delim_b.len();
+        if body[pos..].starts_with(b"--") {
+            bail!("multipart/byteranges ended early (got {} of {} parts)", parts.len(), expected.len());
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let (hdr_end, sep_len) = if let Some(p) = find_bytes(&body[pos..], b"\r\n\r\n") {
+            (pos + p, 4)
+        } else if let Some(p) = find_bytes(&body[pos..], b"\n\n") {
+            (pos + p, 2)
+        } else {
+            bail!("multipart/byteranges missing part header terminator");
+        };
+        let hdr_str = std::str::from_utf8(&body[pos..hdr_end]).context("non-UTF8 multipart header")?;
+        // Verify Content-Range matches expected (start, end)
+        let mut verified_range = false;
+        for line in hdr_str.lines() {
+            let l = line.trim();
+            if l.len() > 14 && l[..14].eq_ignore_ascii_case("content-range:") {
+                let rest = l[14..].trim();
+                if let Some(after_bytes) = rest.strip_prefix("bytes ") {
+                    if let Some((span_s, _total)) = after_bytes.split_once('/') {
+                        if let Some((s_str, e_str)) = span_s.split_once('-') {
+                            let s: u64 = s_str.trim().parse()?;
+                            let e: u64 = e_str.trim().parse()?;
+                            if s != exp_off || e != exp_off + (exp_len as u64) - 1 {
+                                bail!("multipart Content-Range {s}-{e} != expected {exp_off}-{}", exp_off + exp_len as u64 - 1);
+                            }
+                            verified_range = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !verified_range {
+            bail!("multipart/byteranges part missing Content-Range header");
+        }
+        let data_start = hdr_end + sep_len;
+        let data_end = data_start + exp_len;
+        if data_end > body.len() {
+            bail!("multipart/byteranges part truncated");
+        }
+        parts.push(body[data_start..data_end].to_vec());
+        pos = data_end;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+    }
+    Ok(parts)
 }
 
 /// Coalesce sorted block `(block_id, file_off, comp_size)` runs into contiguous HTTP Range spans
@@ -171,6 +371,26 @@ pub fn coalesce_ranges(blocks: &[(u32, u64, u64)], max_gap: u64, max_span: usize
             total_len: len_u,
             items: vec![(bid, 0, len_u)],
         });
+    }
+    out
+}
+
+/// Group coalesced `RangeSpan`s into multi-range HTTP batches (at most `max_ranges` per request and
+/// `max_bytes` total payload per batch) to slash WAN round-trips while keeping memory bounded.
+pub fn batch_spans<'a>(spans: &'a [RangeSpan], max_ranges: usize, max_bytes: usize) -> Vec<&'a [RangeSpan]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < spans.len() {
+        let start = i;
+        let mut sum = 0usize;
+        while i < spans.len() && (i - start) < max_ranges {
+            if i > start && sum + spans[i].total_len > max_bytes {
+                break;
+            }
+            sum += spans[i].total_len;
+            i += 1;
+        }
+        out.push(&spans[start..i]);
     }
     out
 }
