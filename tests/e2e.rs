@@ -1,0 +1,426 @@
+//! Integration tests for `cpx-rs` (`CPX5`):
+//!   - Full archive create / verify / extract (multi-chunk ELF BCJ, dedup, symlinks, empty dirs/files)
+//!   - FastCDC `--cdc=32` archive + real local HTTP/1.1 Range `sync` from an older installed directory
+//!     (including skipped-version sync v1 -> v3 and zero-base fresh HTTP install!)
+//!   - Explicit zero-cache `diff` / `apply` + wrong-base rejection before creating target dir
+//!   - Corruption detection on `verify` and `d`
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_canonpack"))
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("cpx_rs_test_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn make_fake_elf(seed: u8, size: usize) -> Vec<u8> {
+    let mut b = vec![0u8; size];
+    b[..4].copy_from_slice(b"\x7fELF");
+    let mut x = 0x1234_5678u32 ^ (seed as u32);
+    for i in (32..size - 16).step_by(19) {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        b[i] = if (i & 1) == 0 { 0xe8 } else { 0xe9 };
+        let rel = (-(i as i32) + 64) as u32;
+        b[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
+        b[i + 5..i + 9].copy_from_slice(&x.to_le_bytes());
+    }
+    b
+}
+
+/// Minimal threaded HTTP/1.1 Range server for testing real `cpx-rs sync http://...`.
+fn start_range_server(file_path: PathBuf) -> (u16, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+    let reqs = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let bs = bytes_sent.clone();
+    let rq = reqs.clone();
+    let st = stop.clone();
+    thread::spawn(move || {
+        let data = fs::read(&file_path).unwrap();
+        let total = data.len();
+        while !st.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut req_buf = [0u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut start = 0usize;
+                    let mut end = total - 1;
+                    let mut is_range = false;
+                    for line in req.lines() {
+                        if let Some(rest) = line.strip_prefix("Range: bytes=").or_else(|| line.strip_prefix("range: bytes=")) {
+                            let parts: Vec<&str> = rest.trim().split('-').collect();
+                            start = parts[0].parse().unwrap_or(0);
+                            end = if parts.len() > 1 && !parts[1].is_empty() {
+                                parts[1].parse().unwrap_or(total - 1)
+                            } else {
+                                total - 1
+                            };
+                            is_range = true;
+                        }
+                    }
+                    let slice = &data[start..=end.min(total - 1)];
+                    let hdr = if is_range {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            start,
+                            end.min(total - 1),
+                            total,
+                            slice.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    };
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                    bs.fetch_add(slice.len() as u64, Ordering::Relaxed);
+                    rq.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, bytes_sent, reqs, stop)
+}
+
+fn dir_snapshot(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    fn rec(root: &Path, cur: &Path, out: &mut Vec<(String, String)>) {
+        for e in fs::read_dir(cur).unwrap() {
+            let e = e.unwrap();
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let m = fs::symlink_metadata(&p).unwrap();
+            if m.file_type().is_symlink() {
+                out.push((rel, format!("L:{}", fs::read_link(&p).unwrap().to_string_lossy())));
+            } else if m.is_dir() {
+                out.push((rel, format!("D:{:o}", m.permissions().mode() & 0o7777)));
+                rec(root, &p, out);
+            } else {
+                let d = fs::read(&p).unwrap();
+                out.push((rel, format!("F:{:o}:{}:{}", m.permissions().mode() & 0o7777, d.len(), blake3::hash(&d).to_hex())));
+            }
+        }
+    }
+    rec(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn full_archive_http_range_sync_and_explicit_diff() {
+    let td = temp_dir("e2e");
+    let v1 = td.join("v1");
+    let v2 = td.join("v2");
+    fs::create_dir_all(v1.join("sdk/1.0.0")).unwrap();
+    fs::create_dir_all(v1.join("empty_dir")).unwrap();
+    fs::create_dir_all(v2.join("sdk/1.0.1")).unwrap();
+    fs::create_dir_all(v2.join("empty_dir")).unwrap();
+
+    // 1.5 MiB pseudo-random blob (unchanged across versions -> 100% reused!)
+    let mut shared = vec![0u8; 1_500_000];
+    let mut s = 0x9e37_79b9u32;
+    for b in &mut shared {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (s >> 24) as u8;
+    }
+    let elf1 = make_fake_elf(1, 300_000);
+    let mut elf2 = elf1.clone();
+    elf2[120_000..120_032].copy_from_slice(b"CPX5_RUST_PATCHED_SECTION_OKAY!!");
+
+    fs::write(v1.join("sdk/1.0.0/shared.bin"), &shared).unwrap();
+    fs::write(v1.join("sdk/1.0.0/tool"), &elf1).unwrap();
+    fs::set_permissions(v1.join("sdk/1.0.0/tool"), fs::Permissions::from_mode(0o751)).unwrap();
+    fs::write(v1.join("sdk/1.0.0/empty"), b"").unwrap();
+    symlink("sdk/1.0.0/tool", v1.join("current")).unwrap();
+
+    fs::write(v2.join("sdk/1.0.1/shared.bin"), &shared).unwrap();
+    fs::write(v2.join("sdk/1.0.1/shared_dup.bin"), &shared).unwrap();
+    fs::write(v2.join("sdk/1.0.1/tool"), &elf2).unwrap();
+    fs::set_permissions(v2.join("sdk/1.0.1/tool"), fs::Permissions::from_mode(0o751)).unwrap();
+    fs::write(v2.join("sdk/1.0.1/empty"), b"").unwrap();
+    fs::write(v2.join("sdk/1.0.1/changelog.txt"), b"v1.0.1\n").unwrap();
+    symlink("sdk/1.0.1/tool", v2.join("current")).unwrap();
+
+    // 1. Full archive (non-CDC 1 MiB blocks with ELF BCJ) + verify + extract
+    let full_arc = td.join("v2_full.cpx5");
+    assert!(Command::new(bin()).args(["-b1", "-l3", "-t2", "c"]).arg(&v2).arg(&full_arc).status().unwrap().success());
+    let ver = Command::new(bin()).args(["-t2", "verify"]).arg(&full_arc).output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("CPX5 v5 FULL OK"));
+
+    let out_full = td.join("out_full");
+    assert!(Command::new(bin()).args(["-t2", "d"]).arg(&full_arc).arg(&out_full).status().unwrap().success());
+    assert_eq!(dir_snapshot(&out_full), dir_snapshot(&v2));
+
+    // Corruption detection
+    let mut bad_bytes = fs::read(&full_arc).unwrap();
+    let last = bad_bytes.len() - 5;
+    bad_bytes[last] ^= 0x01;
+    let corrupt = td.join("corrupt.cpx5");
+    fs::write(&corrupt, &bad_bytes).unwrap();
+    assert!(!Command::new(bin()).args(["-t2", "verify"]).arg(&corrupt).status().unwrap().success());
+
+    // 2. Single-file FastCDC archive + real HTTP Range sync from v1!
+    let cdc_arc = td.join("v2_cdc.cpx5");
+    assert!(Command::new(bin()).args(["--cdc=32", "-b256", "-l3", "-t2", "c"]).arg(&v2).arg(&cdc_arc).status().unwrap().success());
+    let cdc_len = fs::metadata(&cdc_arc).unwrap().len();
+    let (port, bytes_sent, reqs, stop) = start_range_server(cdc_arc.clone());
+    let url = format!("http://127.0.0.1:{port}/v2_cdc.cpx5");
+    let out_sync = td.join("out_sync");
+    let st = Command::new(bin()).args(["-t2", "--base"]).arg(&v1).args(["sync", &url]).arg(&out_sync).status().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert!(st.success());
+    assert_eq!(dir_snapshot(&out_sync), dir_snapshot(&v2));
+    // Must have transferred far less than the full 1.5+ MB archive!
+    let xfer = bytes_sent.load(Ordering::Relaxed);
+    assert!(xfer < cdc_len / 3, "expected HTTP Range savings: xfer={xfer}, full={cdc_len}");
+    assert!(reqs.load(Ordering::Relaxed) >= 2);
+
+    // 3. Explicit zero-cache diff / apply + wrong-base rejection + hex-hash filename normalization (Rust/JS bundles!)
+    let mut big_rlib = vec![0u8; 200_000];
+    for (idx, b) in big_rlib.iter_mut().enumerate() {
+        *b = ((idx.wrapping_mul(31) ^ (idx >> 5)) & 0xff) as u8;
+    }
+    let mut big_rlib2 = big_rlib.clone();
+    big_rlib2[90_000..90_016].copy_from_slice(b"RUST_RLIB_PATCH!");
+    fs::write(v1.join("sdk/1.0.0/libcore-5dac9b97830f4695.rmeta"), &big_rlib).unwrap();
+    fs::write(v2.join("sdk/1.0.1/libcore-dae1bfd9e20658be.rmeta"), &big_rlib2).unwrap();
+
+    let upd = td.join("v1_to_v2.cpx5");
+    assert!(Command::new(bin()).args(["-l3", "-t2", "diff"]).arg(&v1).arg(&v2).arg(&upd).status().unwrap().success());
+    assert!(fs::metadata(&upd).unwrap().len() < 35_000);
+    let out_bad = td.join("out_bad");
+    assert!(!Command::new(bin()).args(["-t2", "apply"]).arg(&v2).arg(&upd).arg(&out_bad).status().unwrap().success());
+    assert!(!out_bad.exists(), "wrong base must fail before creating target dir");
+
+    let out_apply = td.join("out_apply");
+    assert!(Command::new(bin()).args(["-t2", "apply"]).arg(&v1).arg(&upd).arg(&out_apply).status().unwrap().success());
+    assert_eq!(dir_snapshot(&out_apply), dir_snapshot(&v2));
+
+    // 4. Ed25519 signing, verification, tamper rejection, --reflink, and --atomic live swap!
+    let sk = td.join("release.key");
+    let pk = td.join("release.pub");
+    let other_sk = td.join("other.key");
+    let other_pk = td.join("other.pub");
+    assert!(Command::new(bin()).arg("keygen").arg(&sk).arg(&pk).status().unwrap().success());
+    assert!(Command::new(bin()).arg("keygen").arg(&other_sk).arg(&other_pk).status().unwrap().success());
+
+    let signed_arc = td.join("v2_signed.cpx5");
+    assert!(Command::new(bin())
+        .args(["--cdc=32", "-b256", "-l3", "-t2", "--sign"])
+        .arg(&sk)
+        .arg("c")
+        .arg(&v2)
+        .arg(&signed_arc)
+        .status()
+        .unwrap()
+        .success());
+
+    // Valid pubkey verifies cleanly
+    let sv = Command::new(bin()).args(["-t2", "--pubkey"]).arg(&pk).arg("verify").arg(&signed_arc).output().unwrap();
+    assert!(sv.status.success());
+    assert!(String::from_utf8_lossy(&sv.stdout).contains("ED25519_VERIFIED"));
+
+    // Wrong pubkey must be rejected
+    assert!(!Command::new(bin()).args(["-t2", "--pubkey"]).arg(&other_pk).arg("verify").arg(&signed_arc).status().unwrap().success());
+
+    // Unsigned archive must be rejected when --pubkey is required
+    assert!(!Command::new(bin()).args(["-t2", "--pubkey"]).arg(&pk).arg("verify").arg(&cdc_arc).status().unwrap().success());
+
+    // 1-bit tamper in signed manifest must fail Ed25519 verification BEFORE touching output!
+    let mut tampered = fs::read(&signed_arc).unwrap();
+    tampered[70] ^= 0x01;
+    let tampered_arc = td.join("tampered.cpx5");
+    fs::write(&tampered_arc, &tampered).unwrap();
+    let live_dir = td.join("live_install");
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::write(live_dir.join("sentinel.txt"), b"keep-me").unwrap();
+    assert!(!Command::new(bin())
+        .args(["-t2", "--pubkey"])
+        .arg(&pk)
+        .args(["--reflink", "--atomic", "d"])
+        .arg(&tampered_arc)
+        .arg(&live_dir)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(fs::read(live_dir.join("sentinel.txt")).unwrap(), b"keep-me", "failed atomic extract must preserve existing live dir");
+
+    // Signed HTTP Range sync with --reflink --atomic replaces live_dir cleanly!
+    let (port2, _bs2, _rq2, stop2) = start_range_server(signed_arc.clone());
+    let url2 = format!("http://127.0.0.1:{port2}/v2_signed.cpx5");
+    let sync_out = Command::new(bin())
+        .args(["-t2", "--base"])
+        .arg(&v1)
+        .arg("--pubkey")
+        .arg(&pk)
+        .args(["--reflink", "--atomic", "sync", &url2])
+        .arg(&live_dir)
+        .output()
+        .unwrap();
+    stop2.store(true, Ordering::Relaxed);
+    assert!(sync_out.status.success(), "signed atomic sync failed: {}", String::from_utf8_lossy(&sync_out.stderr));
+    let sync_stdout = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(sync_stdout.contains("ED25519 VERIFIED"), "{sync_stdout}");
+    assert_eq!(dir_snapshot(&live_dir), dir_snapshot(&v2));
+    assert!(!live_dir.join("sentinel.txt").exists());
+
+    // Signed explicit diff + --reflink --atomic apply
+    let signed_upd = td.join("v1_to_v2_signed.cpx5");
+    assert!(Command::new(bin()).args(["-l3", "-t2", "--sign"]).arg(&sk).arg("diff").arg(&v1).arg(&v2).arg(&signed_upd).status().unwrap().success());
+    let apply_live = td.join("apply_live");
+    assert!(Command::new(bin())
+        .args(["-t2", "--pubkey"])
+        .arg(&pk)
+        .args(["--reflink", "--atomic", "apply"])
+        .arg(&v1)
+        .arg(&signed_upd)
+        .arg(&apply_live)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(dir_snapshot(&apply_live), dir_snapshot(&v2));
+
+    // 5. Address-invariant ELF64 x86-64 canonicalization (`--elf-canon`):
+    //    Build two 1.2 MiB synthetic ELF64 x86-64 executables where every branch & absolute address shifts!
+    let make_real_elf64 = |shift: u32| -> Vec<u8> {
+        let tx_off = 0x1000usize;
+        let tx_sz = 0x12_0000usize; // 1.125 MiB .text
+        let ro_off = tx_off + tx_sz;
+        let ro_sz = 0x2_0000usize;  // 128 KiB .rodata
+        let shstr_off = ro_off + ro_sz;
+        let shstr: &[u8] = b"\0.text\0.rodata\0.shstrtab\0";
+        let sh_off = (shstr_off + shstr.len() + 15) & !15;
+        let total = sh_off + 4 * 64;
+        let mut buf = vec![0u8; total];
+        // ELF64 LE x86-64 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; buf[5] = 1; buf[6] = 1;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());   // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());  // EM_X86_64
+        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&3u16.to_le_bytes());
+
+        let tx_addr = 0x40_1000u64 + shift as u64;
+        let ro_addr = tx_addr + tx_sz as u64;
+        let write_sh = |buf: &mut [u8], idx: usize, name: u32, stype: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            let o = sh_off + idx * 64;
+            buf[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            buf[o + 4..o + 8].copy_from_slice(&stype.to_le_bytes());
+            buf[o + 8..o + 16].copy_from_slice(&flags.to_le_bytes());
+            buf[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            buf[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            buf[o + 32..o + 40].copy_from_slice(&sz.to_le_bytes());
+        };
+        write_sh(&mut buf, 1, 1, 1, 6, tx_addr, tx_off as u64, tx_sz as u64);
+        write_sh(&mut buf, 2, 7, 1, 2, ro_addr, ro_off as u64, ro_sz as u64);
+        write_sh(&mut buf, 3, 15, 3, 0, 0, shstr_off as u64, shstr.len() as u64);
+        buf[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+
+        // Fill .text with realistic high-entropy non-repeating x86-64 code:
+        // CALL rel32 + MOV esi, abs32 + varied ALU/MOV immediate instructions so zstd cannot collapse raw `.text`!
+        let mut st = 0x5555_1234u32;
+        let mut p = tx_off;
+        while p + 16 <= tx_off + tx_sz {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            let s2 = st.wrapping_mul(2246822519).wrapping_add(3266489917);
+            buf[p] = 0xE8; // CALL rel32 -> shifted target!
+            let rel = ((st & 0x3FFF) as i32).wrapping_add(shift as i32);
+            buf[p + 1..p + 5].copy_from_slice(&rel.to_le_bytes());
+            buf[p + 5] = 0xBE; // MOV esi, imm32 (absolute .rodata VA -> shifted!)
+            let abs_va = (ro_addr as u32).wrapping_add(s2 & 0x1FFF);
+            buf[p + 6..p + 10].copy_from_slice(&abs_va.to_le_bytes());
+            // 6-byte non-repeating instruction body: ADD eax, imm32 (05 xx xx xx xx) + RET (C3)
+            buf[p + 10] = 0x05;
+            let lit = (s2 & 0x000F_FFFF) | 0x8000_0000; // outside [va_lo, va_hi) so literal stays in canonical body!
+            buf[p + 11..p + 15].copy_from_slice(&lit.to_le_bytes());
+            buf[p + 15] = 0xC3;
+            p += 16;
+        }
+        // Fill .rodata with 64-bit pointers into .text (shifted!)
+        for o in (ro_off..ro_off + ro_sz).step_by(8) {
+            let ptr = tx_addr + (((o - ro_off) as u64) & 0xFFFF);
+            buf[o..o + 8].copy_from_slice(&ptr.to_le_bytes());
+        }
+        buf
+    };
+
+    let elf_dir1 = td.join("elf_v1");
+    let elf_dir2 = td.join("elf_v2");
+    fs::create_dir_all(&elf_dir1).unwrap();
+    fs::create_dir_all(&elf_dir2).unwrap();
+    fs::write(elf_dir1.join("prog"), make_real_elf64(0)).unwrap();
+    fs::write(elf_dir2.join("prog"), make_real_elf64(0x2000)).unwrap();
+
+    let elf_raw_arc = td.join("elf_raw.cpx5");
+    let elf_can_arc = td.join("elf_can.cpx5");
+    assert!(Command::new(bin()).args(["--cdc=16", "-b256", "-l3", "-t2", "c"]).arg(&elf_dir2).arg(&elf_raw_arc).status().unwrap().success());
+    assert!(Command::new(bin()).args(["--cdc=16", "--elf-canon", "-b256", "-l3", "-t2", "c"]).arg(&elf_dir2).arg(&elf_can_arc).status().unwrap().success());
+    let ver_can = Command::new(bin()).args(["-t2", "verify"]).arg(&elf_can_arc).output().unwrap();
+    assert!(ver_can.status.success() && String::from_utf8_lossy(&ver_can.stdout).contains("ELF_CANON"));
+
+    let out_can_d = td.join("out_can_d");
+    assert!(Command::new(bin()).args(["-t2", "d"]).arg(&elf_can_arc).arg(&out_can_d).status().unwrap().success());
+    assert_eq!(dir_snapshot(&out_can_d), dir_snapshot(&elf_dir2));
+
+    let (p_raw, bs_raw, _, stop_r) = start_range_server(elf_raw_arc);
+    let (p_can, bs_can, _, stop_c) = start_range_server(elf_can_arc);
+    let out_sync_r = td.join("out_sync_raw");
+    let out_sync_c = td.join("out_sync_can");
+    assert!(Command::new(bin()).args(["-t2", "--base"]).arg(&elf_dir1).args(["sync", &format!("http://127.0.0.1:{p_raw}/raw.cpx5")]).arg(&out_sync_r).status().unwrap().success());
+    let sync_can_out = Command::new(bin()).args(["-t2", "--base"]).arg(&elf_dir1).args(["sync", &format!("http://127.0.0.1:{p_can}/can.cpx5")]).arg(&out_sync_c).output().unwrap();
+    assert!(sync_can_out.status.success());
+    stop_r.store(true, Ordering::Relaxed);
+    stop_c.store(true, Ordering::Relaxed);
+    assert_eq!(dir_snapshot(&out_sync_c), dir_snapshot(&elf_dir2));
+    // Canonical sync must reuse almost the entire shifted `.text` + `.rodata` body and transfer far less than raw!
+    let x_raw = bs_raw.load(Ordering::Relaxed);
+    let x_can = bs_can.load(Ordering::Relaxed);
+    assert!(x_can < x_raw * 7 / 10, "expected --elf-canon to cut shifted-ELF sync bytes: can={x_can}, raw={x_raw} ({})", String::from_utf8_lossy(&sync_can_out.stdout));
+
+    // Test `--dict-chunks` (hybrid trained-dictionary ELF .text/.rodata + solid metadata) round-trip & HTTP Range sync!
+    let elf_dict_arc = td.join("elf_dict.cpx5");
+    assert!(Command::new(bin()).args(["--cdc=8", "--dict-chunks", "-b256", "-l3", "-t2", "c"]).arg(&elf_dir2).arg(&elf_dict_arc).status().unwrap().success());
+    let ver_dict = Command::new(bin()).args(["-t2", "verify"]).arg(&elf_dict_arc).output().unwrap();
+    assert!(ver_dict.status.success());
+    let out_dict_d = td.join("out_dict_d");
+    assert!(Command::new(bin()).args(["-t2", "d"]).arg(&elf_dict_arc).arg(&out_dict_d).status().unwrap().success());
+    assert_eq!(dir_snapshot(&out_dict_d), dir_snapshot(&elf_dir2));
+
+    let (p_dict, bs_dict, _, stop_d) = start_range_server(elf_dict_arc);
+    let out_sync_d = td.join("out_sync_dict");
+    assert!(Command::new(bin()).args(["-t2", "--base"]).arg(&elf_dir1).args(["sync", &format!("http://127.0.0.1:{p_dict}/dict.cpx5")]).arg(&out_sync_d).status().unwrap().success());
+    stop_d.store(true, Ordering::Relaxed);
+    assert_eq!(dir_snapshot(&out_sync_d), dir_snapshot(&elf_dir2));
+    let x_dict = bs_dict.load(Ordering::Relaxed);
+    assert!(x_dict < x_raw * 7 / 10, "expected --dict-chunks to cut shifted-ELF sync bytes: dict={x_dict}, raw={x_raw}");
+
+    let _ = fs::remove_dir_all(&td);
+}

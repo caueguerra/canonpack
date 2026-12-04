@@ -1,0 +1,249 @@
+{
+  "first_install": {
+    "dotnet-8.0.400": {
+      "c_cpx4_b8_l19": {
+        "bytes": 135009958,
+        "restore": [
+          {
+            "s": 0.9261,
+            "rss_MiB": 100.9
+          },
+          {
+            "s": 0.8245,
+            "rss_MiB": 97.9
+          },
+          {
+            "s": 0.7993,
+            "rss_MiB": 90.2
+          }
+        ]
+      },
+      "rs_full_b8_l19": {
+        "bytes": 135324299,
+        "restore": [
+          {
+            "s": 3.9299,
+            "rss_MiB": 110.3
+          },
+          {
+            "s": 0.7761,
+            "rss_MiB": 115.6
+          },
+          {
+            "s": 0.7903,
+            "rss_MiB": 113.4
+          }
+        ]
+      },
+      "rs_cdc32_b1M_l19": {
+        "bytes": 151585411,
+        "restore": [
+          {
+            "s": 1.3664,
+            "rss_MiB": 19.5
+          },
+          {
+            "s": 1.2462,
+            "rss_MiB": 22.6
+          },
+          {
+            "s": 1.198,
+            "rss_MiB": 24.4
+          }
+        ]
+      }
+    },
+    "node-22.14.0": {
+      "c_cpx4_b8_l19": {
+        "bytes": 33296123,
+        "restore": [
+          {
+            "s": 1.2145,
+            "rss_MiB": 35.1
+          },
+          {
+            "s": 1.0881,
+            "rss_MiB": 34.7
+          },
+          {
+            "s": 1.1634,
+            "rss_MiB": 35.1
+          }
+        ]
+      },
+      "rs_full_b8_l19": {
+        "bytes": 33206682,
+        "restore": [
+          {
+            "s": 0.9711,
+            "rss_MiB": 69.2
+          },
+          {
+            "s": 0.7999,
+            "rss_MiB": 75.3
+          },
+          {
+            "s": 0.7703,
+            "rss_MiB": 69.3
+          }
+        ]
+      },
+      "rs_cdc32_b1M_l19": {
+        "bytes": 37403035,
+        "restore": [
+          {
+            "s": 0.7319,
+            "rss_MiB": 15.7
+          },
+          {
+            "s": 0.7356,
+            "rss_MiB": 20.7
+          },
+          {
+            "s": 0.7354,
+            "rss_MiB": 19.7
+          }
+        ]
+      }
+    }
+  },
+  "http_range_sync": {
+    "dotnet .400->.401": {
+      "full_archive_bytes": 151736272,
+      "http_bytes": 14338131,
+      "http_reqs": 19,
+      "pct_saved_vs_full": 90.55,
+      "runs": [
+        {
+          "s": 1.553,
+          "rss_MiB": 137.9
+        },
+        {
+          "s": 1.5848,
+          "rss_MiB": 131.4
+        },
+        {
+          "s": 1.6112,
+          "rss_MiB": 131.1
+        }
+      ],
+      "summary": "SYNC OK: downloaded=14338131 B (14.34 MB) in 19 reqs | reused=13683/14481 chunks (498.36 MB raw) | fetched=51/513 blocks"
+    },
+    "dotnet .401->.402": {
+      "full_archive_bytes": 151743038,
+      "http_bytes": 24174226,
+      "http_reqs": 24,
+      "pct_saved_vs_full": 84.07,
+      "runs": [
+        {
+          "s": 1.9099,
+          "rss_MiB": 151.8
+        },
+        {
+          "s": 1.9898,
+          "rss_MiB": 146.3
+        },
+        {
+          "s": 2.1678,
+          "rss_MiB": 141.4
+        }
+      ],
+      "summary": "SYNC OK: downloaded=24174226 B (24.17 MB) in 24 reqs | reused=12931/14495 chunks (469.31 MB raw) | fetched=84/513 blocks"
+    },
+    "dotnet .400->.402 SKIP": {
+      "full_archive_bytes": 151743038,
+      "http_bytes": 28860633,
+      "http_reqs": 25,
+      "pct_saved_vs_full": 80.98,
+      "runs": [
+        {
+          "s": 1.6191,
+          "rss_MiB": 147.6
+        },
+        {
+          "s": 1.5861,
+          "rss_MiB": 149.0
+        },
+        {
+          "s": 1.5748,
+          "rss_MiB": 132.4
+        }
+      ],
+      "summary": "SYNC OK: downloaded=28860633 B (28.86 MB) in 25 reqs | reused=12685/14495 chunks (459.00 MB raw) | fetched=99/513 blocks"
+    },
+    "node 22.14->22.15": {
+      "full_archive_bytes": 37645936,
+      "http_bytes": 27239750,
+      "http_reqs": 8,
+      "pct_saved_vs_full": 27.64,
+      "runs": [
+        {
+          "s": 1.3156,
+          "rss_MiB": 158.6
+        },
+        {
+          "s": 1.1407,
+          "rss_MiB": 162.0
+        },
+        {
+          "s": 1.1289,
+          "rss_MiB": 159.8
+        }
+      ],
+      "summary": "SYNC OK: downloaded=27239750 B (27.24 MB) in 8 reqs | reused=3359/5335 chunks (53.20 MB raw) | fetched=98/134 blocks"
+    }
+  },
+  "explicit_diff": {
+    "dotnet .400->.401": {
+      "bytes": 1608768,
+      "apply": [
+        {
+          "s": 1.0765,
+          "rss_MiB": 36.0
+        },
+        {
+          "s": 1.0212,
+          "rss_MiB": 39.8
+        },
+        {
+          "s": 1.0152,
+          "rss_MiB": 38.3
+        }
+      ]
+    },
+    "dotnet .401->.402": {
+      "bytes": 5364719,
+      "apply": [
+        {
+          "s": 1.2627,
+          "rss_MiB": 44.0
+        },
+        {
+          "s": 1.5442,
+          "rss_MiB": 60.8
+        },
+        {
+          "s": 1.2056,
+          "rss_MiB": 58.1
+        }
+      ]
+    },
+    "node 22.14->22.15": {
+      "bytes": 13175315,
+      "apply": [
+        {
+          "s": 1.0659,
+          "rss_MiB": 38.1
+        },
+        {
+          "s": 1.0639,
+          "rss_MiB": 37.4
+        },
+        {
+          "s": 1.0358,
+          "rss_MiB": 38.3
+        }
+      ]
+    }
+  }
+}
