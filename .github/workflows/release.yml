@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - name: canonpack-linux-x86_64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=static"
+            musl: true
+          - name: canonpack-linux-aarch64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=static"
+            musl: true
+          - name: canonpack-darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            rustflags: ""
+            musl: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build & test
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cargo test --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/canonpack dist/${{ matrix.name }}
+          (cd dist && sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

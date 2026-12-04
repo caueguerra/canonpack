@@ -28,7 +28,7 @@ fn usage(bin: &str) -> ! {
          \x20 -tN           worker threads (default 4)\n\
          \x20 -bN           block size in KiB if >= 64 (e.g. -b1024 = 1 MiB) or MiB if < 64 (e.g. -b8 = 8 MiB)\n\
          \x20 --cdc[=KB]    enable FastCDC content-defined chunking (default 32 KiB avg, 1 MiB blocks)\n\
-         \x20 --elf-canon   address-invariant ELF64 x86-64 canonicalization before chunking (100% bit-exact)\n\
+         \x20 --elf-canon   address-invariant ELF64 (x86-64/ARM64) & Mach-O ARM64 canonicalization before chunking (100% bit-exact)\n\
          \x20 --dict-chunks hybrid zone layout: trained per-section zstd dicts for ELF .text/.rodata + solid 8 MiB metadata\n\
          \x20 --base DIR    existing installed directory to reuse chunks from during `sync`\n\
          \x20 --sign KEY    sign archive header + manifest + block table with Ed25519 secret key\n\

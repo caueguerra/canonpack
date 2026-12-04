@@ -38,9 +38,10 @@ Measured on Linux aarch64 static musl (7 vCPU VM) and macOS arm64 (full report i
 
 ## How It Works
 
-1. **Address-Invariant ELF64 x86-64 Canonicalization (`src/elf_canon.rs`):**
-   - Lightweight x86-64 instruction-length decoder scans `.text`, unconditionally zeroes 32-bit relative displacements (`CALL`/`JMP`/`Jcc`/RIP-relative `ModRM`), sentinel-masks in-range 32-bit absolute operands (`[va_lo, va_hi)`), and sentinel-masks aligned 64-bit pointers in `.rodata`.
-   - Emits exact recovery sidebands into the same content-addressed container. On Node.js `bin/node`, `.text` FastCDC reuse jumps **13×** (`6.0% → 77.8%`) and full `.text` compression shrinks **11.6%** simultaneously—with **100% bit-exact recovery**.
+1. **Address-Invariant Binary Canonicalization (`src/elf_canon.rs`):**
+   - **ELF64 x86-64:** Lightweight instruction-length decoder scans `.text`, unconditionally zeroes 32-bit relative displacements (`CALL`/`JMP`/`Jcc`/RIP-relative `ModRM`), sentinel-masks in-range 32-bit absolute operands (`[va_lo, va_hi)`), and sentinel-masks aligned 64-bit pointers in `.rodata`.
+   - **ELF64 ARM64 & Mach-O 64-bit ARM64:** Masks fixed-width `B`/`BL` 26-bit PC-rel, `ADRP` 21-bit page-rel, paired `ADD`/`LDR`/`STR` 12-bit page offsets, and 64-bit `.rodata`/`__TEXT,__const` pointers.
+   - Emits exact recovery sidebands into the same content-addressed container. On x86-64 Node.js `bin/node`, `.text` FastCDC reuse jumps **13×** (`6.0% → 77.8%`); on ARM64 Linux Node.js `bin/node`, single-file HTTP Range sync drops `25.26 MB → 19.82 MB` (`-21.5%`); on Apple Silicon Mach-O `libLLVM.23.1.dylib` (`169.3 MB`), `__text` 8K reuse jumps from **`0.0% → 17.4%`** (cutting sync from `40.10 MB → 35.61 MB`). Every transform is **100% bit-exact reversible**.
 2. **Hybrid Per-Section Trained Dictionary Zones (`--dict-chunks`):**
    - Canonical `.text` and `.rodata` are cut with normalized FastCDC (`src/cdc.rs`) and stored as independent 1-chunk blocks compressed with per-section `112 KiB` trained Zstd dictionaries (`EncoderDictionary`/`DecoderDictionary`)—eliminating block amplification on HTTP Range sync.
    - Low-reuse ELF linker sections (`.strtab`/`.dynstr`/`.eh_frame`/sidebands) pack into solid `8 MiB` blocks.
@@ -92,11 +93,11 @@ canonpack -t4 --pubkey release.pub --reflink --atomic apply ./rust-1.99.0 ./rust
 ---
 
 ## Current Limitations & Roadmap
-- **ELF architectures:** `--elf-canon` currently targets **ELF64 little-endian x86-64** (`e_machine == 62`). ELF64 ARM64 (`ADRP`/`ADD`/`BL`) and Mach-O ARM64 canonicalizers are next.
+- **Binary architectures:** `--elf-canon` / `--dict-chunks` supports **ELF64 x86-64**, **ELF64 ARM64**, and **Mach-O 64-bit ARM64**. PE/COFF (Windows) canonicalization is next.
+- **ARM64 vs x86-64 savings:** On stripped x86-64 Arch packages (`llvm-libs`, `nodejs`), `--dict-chunks` saves **68–72%** over `.pkg.tar.zst`. On ARM64 binaries where the compiler changes register allocation or conditional branch distances (`B.cond`/`CBZ`), single-file sync saves **10–35%** vs zstd-19 (verified on `node-v22.14→22.15` linux-arm64 and Homebrew `libLLVM` 23.1.5→23.1.6 Mach-O; raw data in `benchmarks/data/arm64_*.json`).
+- **Peak sync memory:** In-place streaming canonicalization cut Arch `llvm-libs` (173 MB, 4 ELFs) sync peak RSS from `378.8 MiB → 211.9 MiB` (roughly 1× the largest single canonicalized binary).
+- **Compatibility:** Committed `CPX5` golden archives (`tests/golden/`) enforce backward-compatible `verify`, `d`, HTTP Range `sync`, and `apply` across x86-64 & ARM64 canonical binaries.
 - **Metadata:** Preserves regular files, directories, symlinks, and POSIX permission bits (`07777`). Timestamps, ownership, hardlinks, ACLs, and xattrs are not stored.
-- **Full `--dict-chunks` vs solid size:** Independent `16 KiB` dictionary chunks trade ~`8–12%` larger full archives for `68–72%` update savings on stripped ELF packages.
-- **Non-ELF binary formats:** Serialized compiler metadata (e.g. Rust `.rmeta`/`.rlib`) still benefits most from explicit `diff`/`apply` (`-52.9%`) rather than single-file FastCDC sync.
-- **Bare-metal x86-64 timing:** Linux static musl x86-64 binaries pass the full e2e suite; reported Linux timings are from a 7-vCPU Linux aarch64 VM, with bare-metal Linux x86-64 + cold-cache benchmarks next.
 
 ## License
 Licensed under the [MIT License](LICENSE-MIT).

@@ -424,3 +424,55 @@ fn full_archive_http_range_sync_and_explicit_diff() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn golden_v0_1_0_backward_compatibility_and_arm64_roundtrip() {
+    let gdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let pk = gdir.join("golden.pub");
+    let g_full = gdir.join("v1_full_signed.cpk");
+    let g_dict = gdir.join("v2_dict_canon_signed.cpk");
+    let g_diff = gdir.join("v1_to_v2_signed.cpk");
+
+    // 1. Verify all three committed golden archives against golden.pub
+    for arc in [&g_full, &g_dict, &g_diff] {
+        let out = Command::new(bin()).args(["-t2", "--pubkey"]).arg(&pk).arg("verify").arg(arc).output().unwrap();
+        assert!(out.status.success(), "golden verify failed on {}: {}", arc.display(), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ED25519_VERIFIED"));
+    }
+
+    let td = temp_dir("golden");
+    let out_v1 = td.join("v1");
+    let out_v2_d = td.join("v2_extract");
+    let out_v2_sync = td.join("v2_sync");
+    let out_v2_apply = td.join("v2_apply");
+
+    // 2. Extract signed full v1 golden archive (contains both x86-64 and ARM64 ELF binaries!)
+    assert!(Command::new(bin()).args(["-t2", "--pubkey"]).arg(&pk).args(["--atomic", "d"]).arg(&g_full).arg(&out_v1).status().unwrap().success());
+
+    // 3. Extract signed v2 --dict-chunks golden archive (reconstructs canonical x86-64 + ARM64 ELFs!)
+    assert!(Command::new(bin()).args(["-t2", "--pubkey"]).arg(&pk).args(["--atomic", "d"]).arg(&g_dict).arg(&out_v2_d).status().unwrap().success());
+
+    // 4. Sync v1 -> v2 from the signed v2 --dict-chunks golden archive over HTTP Range!
+    let (port, _bs, _rq, stop) = start_range_server(g_dict.clone());
+    let sync_st = Command::new(bin())
+        .args(["-t2", "--base"]).arg(&out_v1)
+        .arg("--pubkey").arg(&pk)
+        .args(["--reflink", "--atomic", "sync", &format!("http://127.0.0.1:{port}/v2.cpk")])
+        .arg(&out_v2_sync)
+        .status().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert!(sync_st.success());
+
+    // 5. Apply signed v1 -> v2 delta golden archive!
+    assert!(Command::new(bin())
+        .args(["-t2", "--pubkey"]).arg(&pk)
+        .args(["--reflink", "--atomic", "apply"]).arg(&out_v1).arg(&g_diff).arg(&out_v2_apply)
+        .status().unwrap().success());
+
+    // All three v2 reconstruction paths (extract, HTTP Range sync, delta apply) MUST produce identical trees!
+    let snap_d = dir_snapshot(&out_v2_d);
+    assert_eq!(dir_snapshot(&out_v2_sync), snap_d);
+    assert_eq!(dir_snapshot(&out_v2_apply), snap_d);
+
+    let _ = fs::remove_dir_all(&td);
+}

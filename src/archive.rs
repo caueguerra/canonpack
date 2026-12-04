@@ -10,7 +10,7 @@ use crate::cdc::{chunk_ranges, CdcConfig};
 use crate::crypto_fs::{
     load_signing_key, load_verifying_key, sign_block, signing_digest, try_reflink_file, verify_block, SIG_BLOCK_LEN,
 };
-use crate::elf_canon::{reconstruct_elf, try_canonicalize_elf};
+use crate::elf_canon::{is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned};
 use crate::format::*;
 use crate::source::{coalesce_ranges, FileRangeSource, HttpRangeSource, RangeSource};
 use anyhow::{bail, Context, Result};
@@ -41,7 +41,7 @@ fn classify_file(rel: &str, head: &[u8]) -> u8 {
     if head.len() >= 4 && &head[0..4] == b"PK\x03\x04" {
         return 4;
     }
-    if head.len() >= 4 && &head[0..4] == b"\x7fELF" {
+    if is_canonicalizable_magic(head) {
         return 2;
     }
     if head.len() >= 2 && &head[0..2] == b"MZ" {
@@ -393,7 +393,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             let cat = classify_file(&e.rel, &data[..data.len().min(16)]);
 
             if opts.elf_canon && cat == 2 {
-                if let Some(ce) = try_canonicalize_elf(&data) {
+                if let Some(ce) = try_canonicalize_elf_owned(data) {
                     let mut chs = Vec::new();
                     if use_cdc && opts.dict_chunks {
                         // Hybrid zone chunking:
@@ -481,6 +481,36 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                         sideband_chunks: sb_chs,
                     }));
                 }
+                // Not an eligible canonicalizable binary; re-read cheaply for normal chunking below.
+                let data = fs::read(&e.full)?;
+                let mut chs = Vec::new();
+                if !data.is_empty() {
+                    if use_cdc {
+                        for (off, len) in chunk_ranges(&data, cdc_cfg) {
+                            let ch_h = *blake3::hash(&data[off..off + len]).as_bytes();
+                            chs.push((off as u64, len as u32, ch_h, XFORM_RAW, 0, None));
+                        }
+                    } else {
+                        let xform = if cat == 2 && data.len() >= 4096 && &data[0..4] == b"\x7fELF" { XFORM_X86_BCJ } else { XFORM_RAW };
+                        let step = opts.block_bytes;
+                        let mut off = 0usize;
+                        while off < data.len() {
+                            let len = (data.len() - off).min(step);
+                            let ch_h = *blake3::hash(&data[off..off + len]).as_bytes();
+                            chs.push((off as u64, len as u32, ch_h, xform, 0, None));
+                            off += len;
+                        }
+                    }
+                }
+                return Ok(Some(FilePlan {
+                    blake3: file_hash,
+                    size: sz,
+                    cat,
+                    is_canon_elf: false,
+                    chunks: chs,
+                    sideband_size: 0,
+                    sideband_chunks: Vec::new(),
+                }));
             }
 
             let mut chs = Vec::new();
@@ -491,7 +521,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                         chs.push((off as u64, len as u32, ch_h, XFORM_RAW, 0, None));
                     }
                 } else {
-                    let xform = if cat == 2 && data.len() >= 4096 { XFORM_X86_BCJ } else { XFORM_RAW };
+                    let xform = if cat == 2 && data.len() >= 4096 && &data[0..4] == b"\x7fELF" { XFORM_X86_BCJ } else { XFORM_RAW };
                     let step = opts.block_bytes;
                     let mut off = 0usize;
                     while off < data.len() {
@@ -1045,6 +1075,8 @@ fn finalize_multi_and_dirs(
     is_multi: &[bool],
     dirs: &[(PathBuf, u32)],
 ) -> Result<()> {
+    // Process multi-chunk files in parallel, except FileCanonElf which runs sequentially
+    // so peak RSS stays bounded to 1 reconstructed binary at a time!
     manifest
         .entries
         .par_iter()
@@ -1053,29 +1085,32 @@ fn finalize_multi_and_dirs(
             if !is_multi[i] {
                 return Ok(());
             }
-            match &e.body {
-                EntryBody::FileChunks { size, blake3, .. } => {
-                    let (got_h, got_sz, _) = blake3_file_and_head(&file_paths[i])?;
-                    if got_sz != *size || got_h != *blake3 {
-                        bail!("integrity verification failed on {}", e.rel);
-                    }
-                    fs::set_permissions(&file_paths[i], fs::Permissions::from_mode(e.mode))?;
+            if let EntryBody::FileChunks { size, blake3, .. } = &e.body {
+                let (got_h, got_sz, _) = blake3_file_and_head(&file_paths[i])?;
+                if got_sz != *size || got_h != *blake3 {
+                    bail!("integrity verification failed on {}", e.rel);
                 }
-                EntryBody::FileCanonElf { size, blake3, .. } => {
-                    let sb_p = sideband_tmp_path(&file_paths[i]);
-                    let mut body = fs::read(&file_paths[i])?;
-                    let sb = fs::read(&sb_p)?;
-                    let _ = fs::remove_file(&sb_p);
-                    reconstruct_elf(&mut body, &sb)?;
-                    if body.len() as u64 != *size || *blake3::hash(&body).as_bytes() != *blake3 {
-                        bail!("canonical ELF reconstruction BLAKE3 mismatch on {}", e.rel);
-                    }
-                    write_single_file(&file_paths[i], e.mode, &body)?;
-                }
-                _ => {}
+                fs::set_permissions(&file_paths[i], fs::Permissions::from_mode(e.mode))?;
             }
             Ok(())
         })?;
+    for (i, e) in manifest.entries.iter().enumerate() {
+        if !is_multi[i] {
+            continue;
+        }
+        if let EntryBody::FileCanonElf { size, blake3, .. } = &e.body {
+            let sb_p = sideband_tmp_path(&file_paths[i]);
+            let sb = fs::read(&sb_p)?;
+            let _ = fs::remove_file(&sb_p);
+            let mut body = fs::read(&file_paths[i])?;
+            reconstruct_elf(&mut body, &sb)?;
+            drop(sb);
+            if body.len() as u64 != *size || *blake3::hash(&body).as_bytes() != *blake3 {
+                bail!("canonical binary reconstruction BLAKE3 mismatch on {}", e.rel);
+            }
+            write_single_file(&file_paths[i], e.mode, &body)?;
+        }
+    }
     for (d, m) in dirs.iter().rev() {
         fs::set_permissions(d, fs::Permissions::from_mode(*m))?;
     }
@@ -1250,75 +1285,72 @@ pub fn sync_from_source(
         bail!("sync expects a full CPX5 archive (use `apply` for explicit delta archives)");
     }
 
-    // Step 1: Index local installed `base_dir` (whole-file BLAKE3 + FastCDC chunks + canonical ELF chunks!)
+    // Step 1: Index local installed `base_dir` (whole-file BLAKE3 + FastCDC chunks + canonical ELF/Mach-O chunks!)
+    // Memory optimization: we NEVER hold full canonical binary buffers in RAM across indexing!
+    // Instead we store only lightweight `(PathBuf, offset, len)` metadata (~40 B/chunk) and materialize
+    // matched canonical binaries ONE AT A TIME on demand during Step 3!
     #[derive(Clone)]
     enum LocalChunkSrc {
         FileSlice(PathBuf, u64, u32),
-        CanonElfSlice(usize, usize, usize), // (canon_buf_idx, off, len)
+        CanonBinSlice(PathBuf, usize, usize), // (base_file_path, canon_off, len)
     }
     let mut local_files: HashMap<[u8; 32], PathBuf> = HashMap::new();
     let mut local_chunks: HashMap<[u8; 32], LocalChunkSrc> = HashMap::new();
-    let mut canon_base_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut base_canon_paths: Vec<PathBuf> = Vec::new();
     if let Some(base) = base_dir {
         if base.is_dir() {
             let (_, base_entries) = collect_tree(base)?;
             let use_cdc = arch.hdr.is_cdc();
             let use_canon = arch.hdr.is_elf_canon();
             let cdc_cfg = CdcConfig::from_avg_kb((arch.hdr.cdc_avg_kb as usize).max(4));
-            let indexed: Vec<([u8; 32], PathBuf, Vec<([u8; 32], u64, u32)>, Option<(Vec<u8>, Vec<([u8; 32], usize, usize)>)>)> = base_entries
+            let indexed: Vec<([u8; 32], PathBuf, bool, Vec<([u8; 32], u64, u32)>)> = base_entries
                 .par_iter()
                 .filter(|e| e.kind == ENT_FILE && e.size > 0)
                 .map(|e| -> Result<_> {
-                    let data = fs::read(&e.full)?;
-                    let fh = *blake3::hash(&data).as_bytes();
+                    let (fh, sz, head) = blake3_file_and_head(&e.full)?;
+                    let is_big_canon = use_canon && sz >= (1 << 20) && is_canonicalizable_magic(&head);
                     let mut list = Vec::new();
-                    list.push((fh, 0, data.len() as u32));
-                    if use_cdc && data.len() > cdc_cfg.min_size {
+                    list.push((fh, 0, sz as u32));
+                    if use_cdc && !is_big_canon && (sz as usize) > cdc_cfg.min_size {
+                        let data = fs::read(&e.full)?;
                         for (off, len) in chunk_ranges(&data, cdc_cfg) {
                             let ch = *blake3::hash(&data[off..off + len]).as_bytes();
                             list.push((ch, off as u64, len as u32));
                         }
                     }
-                    let mut canon_info = None;
-                    if use_canon && data.len() >= (1 << 20) && &data[0..4] == b"\x7fELF" {
-                        if let Some(ce) = try_canonicalize_elf(&data) {
-                            let mut clist = Vec::new();
-                            if use_cdc {
-                                // Index both section-aligned (.text/.rodata) AND whole-body FastCDC chunks
-                                // so `sync` matches regardless of whether the archive used hybrid dict-chunks or flat CDC!
-                                if arch.hdr.has_dicts() {
-                                    for (s, sz) in [(ce.tx_off, ce.tx_size), (ce.ro_off, ce.ro_size)] {
-                                        if sz > 0 {
-                                            for (ro, len) in chunk_ranges(&ce.body[s..s + sz], cdc_cfg) {
-                                                let off = s + ro;
-                                                let ch = *blake3::hash(&ce.body[off..off + len]).as_bytes();
-                                                clist.push((ch, off, len));
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for (off, len) in chunk_ranges(&ce.body, cdc_cfg) {
-                                        let ch = *blake3::hash(&ce.body[off..off + len]).as_bytes();
-                                        clist.push((ch, off, len));
-                                    }
-                                }
-                            }
-                            canon_info = Some((ce.body, clist));
-                        }
-                    }
-                    Ok((fh, e.full.clone(), list, canon_info))
+                    Ok((fh, e.full.clone(), is_big_canon, list))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for (fh, p, v, cinfo) in indexed {
+            for (fh, p, is_big_canon, v) in indexed {
                 local_files.entry(fh).or_insert_with(|| p.clone());
+                if is_big_canon {
+                    base_canon_paths.push(p.clone());
+                }
                 for (h, off, len) in v {
                     local_chunks.entry(h).or_insert_with(|| LocalChunkSrc::FileSlice(p.clone(), off, len));
                 }
-                if let Some((cbuf, clist)) = cinfo {
-                    let bidx = canon_base_bufs.len();
-                    canon_base_bufs.push(cbuf);
-                    for (h, off, len) in clist {
-                        local_chunks.entry(h).or_insert(LocalChunkSrc::CanonElfSlice(bidx, off, len));
+            }
+            // Sequentially canonicalize & index large ELF/Mach-O base binaries (in-place, 1 buffer in RAM!)
+            for p in base_canon_paths {
+                let data = fs::read(&p)?;
+                if let Some(ce) = try_canonicalize_elf_owned(data) {
+                    if use_cdc {
+                        if arch.hdr.has_dicts() {
+                            for (s, sz) in [(ce.tx_off, ce.tx_size), (ce.ro_off, ce.ro_size)] {
+                                if sz > 0 {
+                                    for (ro, len) in chunk_ranges(&ce.body[s..s + sz], cdc_cfg) {
+                                        let off = s + ro;
+                                        let ch = *blake3::hash(&ce.body[off..off + len]).as_bytes();
+                                        local_chunks.entry(ch).or_insert_with(|| LocalChunkSrc::CanonBinSlice(p.clone(), off, len));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (off, len) in chunk_ranges(&ce.body, cdc_cfg) {
+                                let ch = *blake3::hash(&ce.body[off..off + len]).as_bytes();
+                                local_chunks.entry(ch).or_insert_with(|| LocalChunkSrc::CanonBinSlice(p.clone(), off, len));
+                            }
+                        }
                     }
                 }
             }
@@ -1423,7 +1455,7 @@ pub fn sync_from_source(
     }
 
     let mut file_local_hits: HashMap<PathBuf, Vec<(usize, u64, u32)>> = HashMap::new();
-    let mut canon_local_hits: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut canon_hits_by_src: HashMap<PathBuf, Vec<(usize, usize, usize)>> = HashMap::new();
     let mut needed_blocks_map: HashMap<u32, Vec<usize>> = HashMap::new();
 
     for (cid, cm) in arch.manifest.chunks.iter().enumerate() {
@@ -1437,8 +1469,8 @@ pub fn sync_from_source(
                     if reused_chunks_set.insert(cid) { reused_raw_bytes += cm.len as u64; }
                     continue;
                 }
-                LocalChunkSrc::CanonElfSlice(bidx, loff, llen) if *llen == cm.len as usize => {
-                    canon_local_hits.push((cid, *bidx, *loff, *llen));
+                LocalChunkSrc::CanonBinSlice(lp, loff, llen) if *llen == cm.len as usize => {
+                    canon_hits_by_src.entry(lp.clone()).or_default().push((cid, *loff, *llen));
                     if reused_chunks_set.insert(cid) { reused_raw_bytes += cm.len as u64; }
                     continue;
                 }
@@ -1447,6 +1479,8 @@ pub fn sync_from_source(
         }
         needed_blocks_map.entry(cm.block_id).or_default().push(cid);
     }
+    drop(local_chunks);
+    drop(local_files);
 
     let hit_groups: Vec<(PathBuf, Vec<(usize, u64, u32)>)> = file_local_hits.into_iter().collect();
     hit_groups.par_iter().try_for_each(|(lp, items)| -> Result<()> {
@@ -1478,26 +1512,29 @@ pub fn sync_from_source(
         Ok(())
     })?;
 
-    // Write canonical ELF local chunk hits straight from in-memory canonical base buffers (parallel!)
-    if !canon_local_hits.is_empty() {
-        let mut hits_by_target: HashMap<usize, Vec<(u64, usize, usize, usize)>> = HashMap::new();
-        for (cid, bidx, loff, llen) in canon_local_hits {
+    // Stream canonical base binaries ONE AT A TIME IN-PLACE so peak RAM stays at 1x binary size (not 2x)!
+    for (base_path, items) in canon_hits_by_src {
+        let raw_base = fs::read(&base_path)?;
+        let ce = try_canonicalize_elf_owned(raw_base).context("re-canonicalize local base binary")?;
+        let mut target_fds: HashMap<usize, File> = HashMap::new();
+        for (cid, loff, llen) in items {
+            let slice = &ce.body[loff..loff + llen];
+            if *blake3::hash(slice).as_bytes() != arch.manifest.chunks[cid].blake3 {
+                bail!("local canonical base chunk changed during sync");
+            }
             for w in &chunk_writes[cid] {
                 if !w.is_sideband {
-                    hits_by_target.entry(w.file_idx).or_default().push((w.file_off, bidx, loff, llen));
+                    let f = match target_fds.entry(w.file_idx) {
+                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
+                        }
+                    };
+                    f.write_all_at(slice, w.file_off)?;
                 }
             }
         }
-        let target_groups: Vec<(usize, Vec<(u64, usize, usize, usize)>)> = hits_by_target.into_iter().collect();
-        target_groups.par_iter().try_for_each(|(fi, items)| -> Result<()> {
-            let f = OpenOptions::new().write(true).open(&file_paths[*fi])?;
-            for &(dst_off, bidx, loff, llen) in items {
-                f.write_all_at(&canon_base_bufs[bidx][loff..loff + llen], dst_off)?;
-            }
-            Ok(())
-        })?;
     }
-    drop(canon_base_bufs);
 
     let needed_list: Vec<(u32, u64, u64)> = needed_blocks_map
         .keys()
