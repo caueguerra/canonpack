@@ -3,4 +3,6 @@
 *.cpx5
 *.key
 *.pub
+!tests/golden/*.cpk
+!tests/golden/*.pub
 .DS_Store
