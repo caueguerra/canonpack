@@ -4,7 +4,10 @@
 
 `canonpack` is a single ~3 MB static Rust binary (`BLAKE3` + `zstd` + `Ed25519` + CoW reflinks) designed to solve a core failure mode of existing content-defined chunking distributors (`casync`, `desync`, OCI `zstd:chunked`): **when a compiled ELF binary changes by a few lines, thousands of relative branches and pointers shift, collapsing raw FastCDC chunk reuse to ~6%.**
 
-By reversibly canonicalizing ELF64 x86-64 code/pointers *before* chunking and pairing per-section trained Zstd dictionaries with a self-describing archive header, **one single static file on a plain HTTP/S3/CDN server** serves both fast multi-core first installs *and* version-independent incremental HTTP Range updates—with **zero server-side diff files**, **zero cached tarballs**, and **100% bit-exact recovery**.
+By reversibly canonicalizing ELF64 (x86-64/ARM64) and Mach-O ARM64 code/pointers *before* chunking and pairing per-section trained Zstd dictionaries with a self-describing archive header, **one single static file on a plain HTTP/S3/CDN server** serves both fast multi-core first installs *and* version-independent incremental HTTP Range updates—with **zero server-side diff files**, **zero cached tarballs**, and **100% bit-exact recovery**.
+
+- **Technical paper:** [`docs/PAPER.md`](docs/PAPER.md) — design, canonicalization algorithms, full evaluation, and honest failure modes.
+- **Wire format specification:** [`docs/FORMAT.md`](docs/FORMAT.md) — exact byte-level `CPX5` container, signature, and sideband spec.
 
 ---
 

@@ -1,0 +1,145 @@
+# `CPX5` Wire Format Specification (`canonpack` v0.1.0)
+
+All multi-byte integers are **little-endian**. All cryptographic hashes are **256-bit `BLAKE3`**. All compressed sections use standard **Zstandard** (`zstd`).
+
+---
+
+## 1. Container Layout
+
+A `CPX5` file places all metadata, embedded dictionaries, block offsets, and its optional Ed25519 signature contiguously at offset `0` so an HTTP client can read and authenticate the entire index in 1–2 Range requests:
+
+```text
++------------------------------------------------------------------+  offset 0
+| Header (64 bytes, fixed)                                         |
++------------------------------------------------------------------+  offset 64
+| Compressed Manifest (man_comp bytes, zstd)                       |
++------------------------------------------------------------------+  offset 64 + man_comp
+| Compressed Delta Table (dtab_comp bytes, zstd; 0 if n_deltas==0) |
++------------------------------------------------------------------+  offset btab_off
+| Block Table (n_blocks * 16 bytes)                                |
++------------------------------------------------------------------+  offset btab_off + 16*n_blocks
+| Ed25519 Signature Block (100 bytes; present iff FLAG_SIGNED)     |
++------------------------------------------------------------------+  offset data_off
+| Block Payloads [0 .. n_blocks)                                   |
++------------------------------------------------------------------+
+| Delta Payloads [0 .. n_deltas)                                   |
++------------------------------------------------------------------+  EOF
+```
+
+### 1.1 Fixed Header (64 bytes)
+
+| Offset | Size | Type | Field | Description |
+|---:|---:|---|---|---|
+| 0 | 4 | `[u8; 4]` | `magic` | ASCII `"CPX5"` (`0x43 0x50 0x58 0x35`) |
+| 4 | 4 | `u32` | `version` | Must be `5` |
+| 8 | 4 | `u32` | `flags` | Bitmask (see below) |
+| 12 | 4 | `u32` | `cdc_avg_kb` | FastCDC target average chunk size in KiB (`0` if `FLAG_CDC` unset) |
+| 16 | 4 | `u32` | `n_blocks` | Number of compressed blocks |
+| 20 | 4 | `u32` | `n_deltas` | Number of chunked file-delta items (`0` unless `FLAG_DELTA` set) |
+| 24 | 8 | `u64` | `man_raw` | Uncompressed manifest byte length |
+| 32 | 8 | `u64` | `man_comp` | Compressed manifest byte length |
+| 40 | 8 | `u64` | `dtab_raw` | Uncompressed delta table byte length |
+| 48 | 8 | `u64` | `dtab_comp` | Compressed delta table byte length |
+| 56 | 8 | `u64` | `btab_off` | Byte offset of Block Table (`64 + man_comp + dtab_comp`) |
+
+**Flags (`u32`):**
+- `bit 0 (0x01)` — `FLAG_DELTA`: archive is an explicit installed-tree delta (`diff`/`apply`).
+- `bit 1 (0x02)` — `FLAG_CDC`: chunks were produced by normalized FastCDC (`cdc_avg_kb`).
+- `bit 2 (0x04)` — `FLAG_SIGNED`: 100-byte `SIG1` Ed25519 signature block immediately follows Block Table.
+- `bit 3 (0x08)` — `FLAG_ELF_CANON`: archive contains at least one `FILE_CANON_ELF` canonical binary entry.
+- `bit 4 (0x10)` — `FLAG_DICTS`: manifest tail includes embedded Zstd dictionaries and per-block `dict_id` map.
+
+---
+
+## 2. Block Table & Ed25519 Signature Block
+
+### 2.1 Block Table (`n_blocks * 16` bytes)
+For each `i in 0..n_blocks`:
+- `raw_size: u64` — exact uncompressed byte length of block `i`
+- `comp_size: u64` — exact compressed byte length of block `i`
+
+Block `i`'s file offset is `data_off + sum(comp_size[0..i])`, where `data_off = btab_off + 16 * n_blocks + (FLAG_SIGNED ? 100 : 0)`.
+
+### 2.2 Signature Block (`SIG1`, 100 bytes when `FLAG_SIGNED` is set)
+- `sig_magic: [u8; 4]` = `"SIG1"`
+- `pubkey: [u8; 32]` — raw Ed25519 verifying key
+- `signature: [u8; 64]` — Ed25519 signature over the 32-byte digest:
+  ```text
+  BLAKE3("CPX5-ED25519-V1\0" || header[0..64] || man_comp || dtab_comp || block_table)
+  ```
+
+---
+
+## 3. Uncompressed Manifest Layout
+
+Strings are length-prefixed UTF-8: `len: u32`, followed by `len` bytes. Relative paths MUST NOT be empty, start with `/`, contain NUL, or contain empty, `.`, or `..` path components.
+
+```text
+root_mode   : u32              # POSIX permission bits (& 07777) for root output dir
+base_fp     : [u8; 32]         # Base-tree BLAKE3 fingerprint (all zeros if !FLAG_DELTA)
+n_chunks    : u32
+chunks      : ChunkMeta[n_chunks]
+n_entries   : u32
+entries     : ManifestEntry[n_entries]
+[if FLAG_DICTS]:
+  n_dicts     : u32
+  dicts       : (len: u32, bytes: [u8; len])[n_dicts]
+  n_blk_dicts : u32            # MUST equal n_blocks
+  block_dicts : u8[n_blk_dicts]# 0 = no dict; 1..=n_dicts = index into dicts[id-1]
+```
+
+### 3.1 `ChunkMeta` (45 bytes)
+- `blake3: [u8; 32]` — BLAKE3 digest of the **untransformed** chunk bytes (after inverse BCJ if `xform == 1`)
+- `len: u32` — uncompressed chunk byte length
+- `block_id: u32` — index into Block Table (`< n_blocks`)
+- `block_off: u32` — byte offset within uncompressed block `block_id`
+- `xform: u8` — `0 = XFORM_RAW`, `1 = XFORM_X86_BCJ` (7-Zip/XZ bijective E8/E9 filter)
+
+### 3.2 `ManifestEntry`
+- `kind: u8` (`0 = FILE`, `1 = DIR`, `2 = SYMLINK`)
+- `mode: u32` (POSIX permission bits `& 07777`)
+- `rel: String` (validated relative path)
+- Entry body by `kind`:
+  - `DIR`: no extra fields.
+  - `SYMLINK`: `target: String`.
+  - `FILE`: `fkind: u8`, `size: u64`, `blake3: [u8; 32]`, followed by:
+    - `0 (FILE_CHUNKS)`: `nc: u32`, `chunk_ids: u32[nc]`.
+    - `1 (FILE_BASE_COPY)` *(only if `FLAG_DELTA`)*: `base_rel: String`.
+    - `2 (FILE_CHUNK_DELTA)` *(only if `FLAG_DELTA`)*: `base_rel: String`, `base_size: u64`, `xform: u8`, `delta_id: u32`.
+    - `3 (FILE_CANON_ELF)`: `nc: u32`, `chunk_ids: u32[nc]`, `sideband_size: u64`, `nsb: u32`, `sideband_chunk_ids: u32[nsb]`.
+
+---
+
+## 4. Delta Table (`FLAG_DELTA` only)
+
+For each `d in 0..n_deltas`:
+- `n_chunks: u32` — number of `<= 8 MiB` prefix-delta chunks
+- `payload_len: u64` — total compressed payload bytes (`== sum(chunk_comp)`)
+- `pairs: (chunk_raw: u32, chunk_comp: u32)[n_chunks]`
+
+Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice of `base_rel` at offset `ci * 8 MiB` (clamped near EOF if `base_size` is smaller) via `ZSTD_CCtx_refPrefix` / `ZSTD_DCtx_refPrefix`.
+
+---
+
+## 5. Canonical Binary Sidebands (`FILE_CANON_ELF`)
+
+Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `sideband` from `sideband_chunk_ids`, then applies the inverse transform selected by the first 4 bytes of `sideband`:
+
+- **x86-64 ELF64 (default, no `"ECA1"` prefix):**
+  - 64-byte header: 8 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size, nr, na, np]`
+  - Followed by `rel32_targets: u32[nr]`, `abs32_origs: u32[na]`, `ptr64_origs: u64[np]`.
+  - Sentinels: `ABS_SENTINEL32 = 0x00400001`, `ABS_SENTINEL64 = 0x0000000000400001`.
+- **ARM64 ELF64 / Mach-O 64-bit (`sideband[0..4] == "ECA1"`):**
+  - 64-byte header: `magic[4] = "ECA1"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 4 × `u32` = `[n_bl, n_adrp, n_lo12, n_ptr]`
+  - Followed by `bl_targets: u32[n_bl]`, `adrp_pages: u32[n_adrp]`, `lo12_imms: u16[n_lo12]`, `ptr64_origs: u64[n_ptr]`.
+  - `ADRP` tracking window = 16 instructions per register (`0..=30`), invalidated if `Rd == Rn`.
+
+---
+
+## 6. Deterministic Base-Tree Fingerprint (`base_fp`)
+
+Used by `diff`/`apply` to bind a delta archive to an exact installed tree:
+`BLAKE3` over `root_mode: u32` followed by all entries sorted lexicographically by `rel`:
+- `kind: u8`, `eff_mode: u32` (`0` for symlinks for macOS/Linux portability, else `mode`), `rel_len: u32`, `rel` bytes
+- If `FILE`: `size: u64`, `blake3: [u8; 32]`
+- If `SYMLINK`: `target_len: u32`, `target` bytes
