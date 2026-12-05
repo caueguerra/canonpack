@@ -855,6 +855,119 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
     assert!(Command::new(bin()).args(["-t2", "--atomic", "apply"]).arg(&a1).arg(&arm_upd).arg(&arm_out_a).status().unwrap().success());
     assert_eq!(dir_snapshot(&arm_out_a), dir_snapshot(&a2));
 
+    // Also test Order-Invariant Function-Level Canonicalization (`--fn-order` / `OFS1`, FLAG_ORDER_INVARIANT)!
+    // Build a second version where the exact same 3,200 functions are COMPLETELY REVERSED in `.text`
+    // (100% function-order permutation — destroys linear FastCDC!), and verify OFS1 reuses >90% of `.text`!
+    let make_big_x64_ordered = |reverse_funcs: bool| -> Vec<u8> {
+        let tx_off = 0x1000usize;
+        let n_funcs = 3200usize;
+        let func_sz = 480usize;
+        let tx_sz = n_funcs * func_sz;
+        let ro_off = tx_off + tx_sz;
+        let ro_sz = 200_000usize;
+        let tx_va = 0x40_1000u64;
+        let ro_va = tx_va + tx_sz as u64;
+        let eh_off = ro_off + ro_sz;
+        let eh_va = ro_va + ro_sz as u64;
+        let mut eh = Vec::new();
+        let cie_body: [u8; 20] = [0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1B, 0x0C, 7, 8, 0x90, 1, 0, 0];
+        eh.extend_from_slice(&(cie_body.len() as u32).to_le_bytes());
+        eh.extend_from_slice(&cie_body);
+        for fi in 0..n_funcs as u32 {
+            let rec_pos = eh.len();
+            let cie_id = (rec_pos + 4) as u32;
+            let fde_pc = tx_va + (fi as u64) * (func_sz as u64);
+            let pc_field_va = eh_va + (rec_pos + 8) as u64;
+            let pc_rel = (fde_pc as i64 - pc_field_va as i64) as i32;
+            eh.extend_from_slice(&20u32.to_le_bytes());
+            eh.extend_from_slice(&cie_id.to_le_bytes());
+            eh.extend_from_slice(&pc_rel.to_le_bytes());
+            eh.extend_from_slice(&(func_sz as u32).to_le_bytes());
+            eh.extend_from_slice(&[0u8; 8]);
+        }
+        eh.extend_from_slice(&0u32.to_le_bytes());
+        let eh_sz = eh.len();
+        let shstr_off = eh_off + eh_sz;
+        let shstr = b"\0.text\0.rodata\0.eh_frame\0.shstrtab\0";
+        let shoff = (shstr_off + shstr.len() + 15) & !15;
+        let total = shoff + 5 * 64;
+        let mut b = vec![0u8; total];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; b[5] = 1; b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        b[58..60].copy_from_slice(&64u16.to_le_bytes());
+        b[60..62].copy_from_slice(&5u16.to_le_bytes());
+        b[62..64].copy_from_slice(&4u16.to_le_bytes());
+        b[eh_off..eh_off + eh_sz].copy_from_slice(&eh);
+        for slot in 0..n_funcs {
+            let logical_id = if reverse_funcs { n_funcs - 1 - slot } else { slot };
+            let fstart = tx_off + slot * func_sz;
+            let cur_va = tx_va + (slot * func_sz) as u64;
+            let mut x = 0x9E37_79B9u32.wrapping_mul((logical_id as u32).wrapping_add(1));
+            b[fstart] = 0xE8;
+            let tgt = tx_va + ((x & 0xFF) as u64) * 64;
+            let rel = (tgt as i64 - (cur_va + 5) as i64) as i32;
+            b[fstart + 1..fstart + 5].copy_from_slice(&rel.to_le_bytes());
+            for k in 5..func_sz {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                b[fstart + k] = 0x50 + ((x >> 28) as u8 & 0x0F);
+            }
+        }
+        b[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+        let mut put_sh = |idx: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            let o = shoff + idx * 64;
+            b[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&ty.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&flags.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&sz.to_le_bytes());
+        };
+        put_sh(1, 1, 1, 6, tx_va, tx_off as u64, tx_sz as u64);
+        put_sh(2, 7, 1, 2, ro_va, ro_off as u64, ro_sz as u64);
+        put_sh(3, 15, 1, 2, eh_va, eh_off as u64, eh_sz as u64);
+        put_sh(4, 25, 3, 0, 0, shstr_off as u64, shstr.len() as u64);
+        b
+    };
+
+    let o1 = td.join("oifs_v1");
+    let o2 = td.join("oifs_v2_reversed");
+    fs::create_dir_all(&o1).unwrap();
+    fs::create_dir_all(&o2).unwrap();
+    fs::write(o1.join("liblto.so"), make_big_x64_ordered(false)).unwrap();
+    fs::write(o2.join("liblto.so"), make_big_x64_ordered(true)).unwrap();
+
+    let o_arc = td.join("oifs_v2.cpk");
+    assert!(Command::new(bin())
+        .args(["--fn-order", "-b512", "-l9", "-t2", "c"])
+        .arg(&o2).arg(&o_arc).status().unwrap().success());
+    let o_hdr = fs::read(&o_arc).unwrap();
+    let o_flags = u32::from_le_bytes(o_hdr[8..12].try_into().unwrap());
+    assert_ne!(o_flags & (1 << 6), 0, "expected FLAG_ORDER_INVARIANT in header flags");
+    assert!(Command::new(bin()).args(["-t2", "verify"]).arg(&o_arc).status().unwrap().success());
+    let o_out_d = td.join("oifs_out_d");
+    assert!(Command::new(bin()).args(["-t2", "--atomic", "d"]).arg(&o_arc).arg(&o_out_d).status().unwrap().success());
+    assert_eq!(dir_snapshot(&o_out_d), dir_snapshot(&o2));
+
+    let (o_port, o_bs, _, o_stop) = start_range_server(o_arc.clone());
+    let o_out_s = td.join("oifs_out_s");
+    let o_sync = Command::new(bin())
+        .args(["-t2", "--base"]).arg(&o1)
+        .args(["--atomic", "sync", &format!("http://127.0.0.1:{o_port}/oifs_v2.cpk")])
+        .arg(&o_out_s).output().unwrap();
+    o_stop.store(true, Ordering::Relaxed);
+    assert!(o_sync.status.success(), "OFS1 sync failed: {}", String::from_utf8_lossy(&o_sync.stderr));
+    assert_eq!(dir_snapshot(&o_out_s), dir_snapshot(&o2));
+    let o_dl = o_bs.load(Ordering::Relaxed);
+    let o_full = fs::metadata(&o_arc).unwrap().len();
+    assert!(
+        o_dl < o_full / 3,
+        "expected OFS1 to survive 100% function reversal (dl={o_dl}, full={o_full}): {}",
+        String::from_utf8_lossy(&o_sync.stdout)
+    );
+
     let _ = fs::remove_dir_all(&td);
 }
 
@@ -951,6 +1064,7 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         cdc_avg_kb: 16,
         elf_canon: true,
         dict_chunks: true,
+        order_invariant: false,
         sign_key: Some(sk.clone()),
     }).unwrap();
     assert!(verify(&arc, Some(&pk)).unwrap().contains("ED25519_VERIFIED"));

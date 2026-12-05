@@ -49,6 +49,7 @@ A `CPX5` file places all metadata, embedded dictionaries, block offsets, and its
 - `bit 3 (0x08)` — `FLAG_ELF_CANON`: archive contains at least one `FILE_CANON_ELF` canonical binary entry.
 - `bit 4 (0x10)` — `FLAG_DICTS`: manifest tail includes embedded Zstd dictionaries and per-block `dict_id` map.
 - `bit 5 (0x20)` — `FLAG_STRIPE_PREFIX`: manifest tail includes `block_prefixes: BlockPrefixRef[n_blocks]` for zero-overhead Per-Stripe Predecessor Self-Dictionaries (`ZSTD_DCtx_refPrefix`).
+- `bit 6 (0x40)` — `FLAG_ORDER_INVARIANT`: canonical `.text` sections were transformed with `OFS1` (BWT-style lexicographic function sorting via `.eh_frame` FDE / PE `.pdata`) before chunking; `sync` applies the identical stateless transform to local base binaries when indexing chunks.
 
 ---
 
@@ -140,6 +141,10 @@ Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `s
 - **x86-64 ELF64 v2 (`sideband[0..4] == "ECX2"`, legacy compatibility):**
   - 72-byte header: `magic[4] = "ECX2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_jmp, n_jcc, n_abs, n_ptr]`
   - Followed by `call_targets`, `rip_targets`, zigzag byte-planed `jmp_rel`/`jcc_rel`, `abs32`, `ptr64`.
+- **Optional Order-Invariant Function Stream Trailer (`"OFS1"`, when `FLAG_ORDER_INVARIANT` is set):**
+  - Extracts all non-overlapping `[start, end)` function spans from ELF64 `.eh_frame` FDEs or Windows PE32+ `.pdata`, deduplicates and lexicographically sorts them (BWT-style function clustering), replaces `body[tx_off..tx_off+tx_size]` with `[lex_sorted_unique_functions || zero_pad]`, and appends a self-delimited `"OFS1"` trailer at EOF of `sideband`:
+    `magic="OFS1"(4B)`, `tx_off: u64`, `tx_size: u64`, `sorted_len: u64`, `n_uniq: u32`, `n_funcs: u32`, `uniq_lens: varint[n_uniq]`, `perm: u32[n_funcs]`, `gap_lens: varint[n_funcs+1]`, `gap_bytes`, `trailer_len: u32`, `magic="OFS1"(4B)`.
+  - On `reconstruct_elf`, `"OFS1"` is peeled and inverted first (restoring original linker `.text` order), followed by `"EHF1"` and core `ECX*`/`ECA*`.
 - **Optional `.eh_frame` FDE Canonicalization Trailer (`"EHF1"`):**
   - When an ELF64 binary contains a valid `.eh_frame` (`>= 64 KiB`), FDE `cie_id` back-offsets are replaced in place with invariant 1-based CIE indices, 4-byte PC-relative `pc_begin` fields are zeroed, and an `"EHF1"` trailer is appended at EOF of `sideband`:
     `magic="EHF1"(4B)`, `n_pc: u32`, `eh_addr: u64`, `eh_off: u64`, `eh_size: u64`, `zigzag_byte_planes(pc_deltas: i32[n_pc])`, `trailer_len: u32`, `magic="EHF1"(4B)`.

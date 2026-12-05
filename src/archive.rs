@@ -12,7 +12,9 @@ use crate::crypto_fs::{
     load_verifying_key, set_file_mode, set_path_mode, sign_block, signing_digest, try_reflink_file,
     verify_block, SIG_BLOCK_LEN,
 };
-use crate::elf_canon::{is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned};
+use crate::elf_canon::{
+    is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned, try_canonicalize_elf_with_opts,
+};
 use crate::format::*;
 use crate::source::{batch_spans, coalesce_ranges, FileRangeSource, HttpRangeSource, RangeSource};
 use anyhow::{bail, Context, Result};
@@ -367,10 +369,25 @@ struct ChunkSource {
 pub struct CreateOpts {
     pub level: i32,
     pub block_bytes: usize,
-    pub cdc_avg_kb: usize, // 0 = file/multi-chunk mode, >0 = FastCDC sync mode (e.g. 16 or 32)
-    pub elf_canon: bool,   // Address-invariant ELF64/Mach-O canonicalization before chunking
-    pub dict_chunks: bool, // Hybrid zone layout: per-stripe 4 MiB predecessor CDict for ELF .text/.rodata + solid 8 MiB metadata
+    pub cdc_avg_kb: usize,     // 0 = file/multi-chunk mode, >0 = FastCDC sync mode (e.g. 16 or 32)
+    pub elf_canon: bool,       // Address-invariant ELF64/Mach-O/PE32+ canonicalization before chunking
+    pub dict_chunks: bool,     // Hybrid zone layout: per-stripe 6 MiB predecessor CDict + solid 8 MiB metadata
+    pub order_invariant: bool, // Order-invariant BWT-style function-level `.text` sorting (`OFS1`, survives LTO/PGO/CGU reorder!)
     pub sign_key: Option<PathBuf>,
+}
+
+impl Default for CreateOpts {
+    fn default() -> Self {
+        Self {
+            level: 19,
+            block_bytes: 8 << 20,
+            cdc_avg_kb: 0,
+            elf_canon: false,
+            dict_chunks: false,
+            order_invariant: false,
+            sign_key: None,
+        }
+    }
 }
 
 /// Structured progress events emitted by `extract_full`, `sync_from_source`, and `apply_diff`
@@ -455,7 +472,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             let no_pref = BlockPrefixRef { entry_idx: u32::MAX, pref_off: 0, pref_len: 0 };
 
             if opts.elf_canon && cat == 2 {
-                if let Some(ce) = try_canonicalize_elf_owned(data) {
+                if let Some(ce) = try_canonicalize_elf_with_opts(data, opts.order_invariant) {
                     let mut chs = Vec::new();
                     if use_cdc && opts.dict_chunks {
                         let mut segs: Vec<(usize, usize, u8)> = Vec::new();
@@ -1012,7 +1029,8 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             | (if signed { FLAG_SIGNED } else { 0 })
             | (if any_canon_elf { FLAG_ELF_CANON } else { 0 })
             | (if has_dicts { FLAG_DICTS } else { 0 })
-            | (if any_stripe_prefix { FLAG_STRIPE_PREFIX } else { 0 }),
+            | (if any_stripe_prefix { FLAG_STRIPE_PREFIX } else { 0 })
+            | (if opts.order_invariant && any_canon_elf { FLAG_ORDER_INVARIANT } else { 0 }),
         cdc_avg_kb: if use_cdc { opts.cdc_avg_kb as u32 } else { 0 },
         n_blocks: block_ranges.len() as u32,
         n_deltas: 0,
@@ -1907,10 +1925,11 @@ pub fn sync_from_source(
                     local_chunks.entry(h).or_insert_with(|| LocalChunkSrc::FileSlice(p.clone(), off, len));
                 }
             }
-            // Sequentially canonicalize & index large ELF/Mach-O base binaries (in-place, 1 buffer in RAM!)
+            // Sequentially canonicalize & index large ELF/Mach-O/PE base binaries (in-place, 1 buffer in RAM!)
+            let order_inv = arch.hdr.is_order_invariant();
             for p in base_canon_paths {
                 let data = fs::read(&p)?;
-                if let Some(ce) = try_canonicalize_elf_owned(data) {
+                if let Some(ce) = try_canonicalize_elf_with_opts(data, order_inv) {
                     if use_cdc {
                         if arch.hdr.has_dicts() || arch.hdr.has_stripe_prefix() {
                             let mut seg_list: Vec<(usize, usize)> = Vec::with_capacity(2 + ce.extra_cdc.len());
@@ -2094,9 +2113,11 @@ pub fn sync_from_source(
     })?;
 
     // Stream canonical base binaries ONE AT A TIME IN-PLACE so peak RAM stays at 1x binary size (not 2x)!
+    let order_inv = arch.hdr.is_order_invariant();
     for (base_path, items) in canon_hits_by_src {
         let raw_base = fs::read(&base_path)?;
-        let ce = try_canonicalize_elf_owned(raw_base).context("re-canonicalize local base binary")?;
+        let ce = try_canonicalize_elf_with_opts(raw_base, order_inv)
+            .context("re-canonicalize local base binary")?;
         let mut target_fds: HashMap<usize, File> = HashMap::new();
         for (cid, loff, llen) in items {
             let slice = &ce.body[loff..loff + llen];

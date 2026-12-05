@@ -2,7 +2,7 @@
 
 **Authors:** Caue Guerra (with experimental implementation in [`canonpack`](https://github.com/caueguerra/canonpack))
 **Date:** December 2026
-**Status:** Technical Report & Implementation Evaluation (`v0.1.1`, format `CPX5`)
+**Status:** Technical Report & Implementation Evaluation (`v0.3.0`, format `CPX5`)
 
 ---
 
@@ -82,6 +82,17 @@ In stripped Linux ELF binaries, `.eh_frame` unwind tables are the single largest
 1. Replaces each FDE's back-offset `cie_id` with an invariant 1-based CIE index (`1, 2, ...`).
 2. For CIEs with 4-byte PC-relative `pc_begin` (`0x03`/`0x0B` low nibble in the `'R'` augmentation), zeroes `pc_begin` in-place and records monotonic `abs_pc` deltas as zigzag byte planes in a self-delimited `"EHF1"` trailer appended to the binary's sideband (`0.18 MB` on `llvm-libs`, `0.10 MB` on `nodejs`).
 3. Places canonical `.eh_frame` into Per-Stripe CDC (Zone 2), recovering **`93.3%`** of `.eh_frame` on `llvm-libs` (`-1.66 MB` sync), **`100.0%`** on `nodejs` (`-0.98 MB` sync), and **`68.6%`** on Linux ARM64 Node.js (`-0.70 MB` sync), while also shrinking full solid size (`1.96 → 1.39 MB` on `llvm-libs`).
+
+#### Order-Invariant Function-Level Canonicalization (`OFS1`, `FLAG_ORDER_INVARIANT`, `--fn-order`)
+Address-invariant canonicalization alone solves *shifted* layouts (classic GCC/Clang DSOs like `libLLVM.so` and `nodejs`), but still loses reuse when modern compilers—ThinLTO, PGO, BOLT, or Rust's parallel codegen units (CGUs)—**reorder functions** between releases. For example, across Arch `rust 1.99.0 → 1.99.1`, `.eh_frame` FDE analysis shows that **98.6%** of `cargo`'s `.text`, **99.1%** of `clippy-driver`, **97.3%** of `rustdoc`, and **80.6%** of `librustc_driver.so` belong to byte-identical canonical functions, yet linear 16 KiB FastCDC recovers only **23–50%** because function reordering breaks chunk adjacency.
+
+`OFS1` (`--fn-order`) makes `.text` chunking **both address-invariant and order-invariant** without any symbol table:
+1. Extracts exact non-overlapping `[start, end)` function spans from ELF64 `.eh_frame` FDEs or Windows PE32+ `.pdata` (before `.eh_frame` canonicalization).
+2. After address canonicalization (`ECX3`/`ECA2`), deduplicates and **lexicographically sorts** all unique canonical function slices (a BWT-like function-level clustering that simultaneously eliminates duplicate functions and groups functions with similar prologues/templates adjacently).
+3. Replaces `body[tx_off..tx_off+tx_size]` with `[lex_sorted_unique_functions || zero_pad]` and appends a compact self-delimited `"OFS1"` trailer (`uniq_lens` + `perm: u32[]` + inter-function `gap_lens`/`gap_bytes`; only `0.04–0.48 MB` compressed) to the sideband.
+4. During `sync`, when `FLAG_ORDER_INVARIANT` is set in the `CPX5` header, the client runs the identical stateless transform locally on its base binary before hashing FastCDC chunks—so even a **100% reversed or randomly shuffled `.text` layout** still reuses identical chunks.
+
+**Honest negative result on Shift-Invariant Delta Sidebands:** We also evaluated delta-encoding `call_sb` and `rip_sb` (`d[i] = t[i] - t[i-1]`) to cancel global address shifts $\Delta$ in sidebands. Ablation proved this **fails in practice** (`0.1%` CDC8 hit on `llvm-libs`, inflating `call_sb` `0.79 → 1.30 MB`): because consecutive calls target unrelated functions in distant regions that shift by *different* deltas ($\Delta_1 \ne \Delta_2$), their difference does not cancel. We therefore keep `call_sb`/`rip_sb` raw in Zone 3 solid blocks (`1.91 MB` total on `llvm-libs` after `ECX3` near-branch preservation).
 
 ### 2.2 Zero-Overhead Per-Stripe Predecessor Self-Dictionaries (`FLAG_STRIPE_PREFIX`)
 
@@ -180,6 +191,20 @@ Testing unstripped upstream releases and ARM64 ELF/Mach-O binaries demonstrates 
 1. **`ECA2` + `EHF1` + `__cstring`/`.dynstr`:** Widening `ADRP` tracking (`16 → 64`, SIMD-safe), splitting `BL`/`B` sidebands, canonicalizing `.eh_frame`, and placing `__TEXT,__cstring`/`.dynstr` in Per-Stripe CDC cut Linux ARM64 Node.js sync from `19.82 → 13.96 MB` (`-29.6%` further) and Apple Silicon Mach-O `libLLVM` sync from `35.61 → 30.37 MB`.
 2. **Unstripped linker metadata:** Upstream `Node.js` Linux ARM64 ships `20+ MB` of unstripped `.symtab`, `.strtab`, and `.debug_*` sections that do not appear in stripped distro packages, creating a ~5 MB non-reusable floor on single-file sync.
 3. **Compiler codegen churn on Mach-O `libLLVM`:** Even after `ECA2` (`__text` 16K reuse `0.1% → 20.0%`), `B.cond`/`CBZ`/`TBZ` branch offsets and register-allocator choices account for most remaining mismatches across the `23.1.5 → 23.1.6` rebuild; `XFORM_ELF_CANON` `diff -l19` still compresses the full `169.3 MB` dylib upgrade to **`5.35 MB`** (`-86.5%` vs. `zstd -19`).
+
+### 3.4 Order-Invariant Function-Level Sync (`--fn-order` / `OFS1`) on LTO / Rust CGU Builds
+
+Evaluated end-to-end (Ed25519 verified + `--atomic`, 100% SHA-256 bit-exact) on real Arch `rust 1.99.0 → 1.99.1` LTO/CGU-reordered binaries:
+
+| Binary (`1.99.0 → 1.99.1`) | Raw Size | `zstd -19` | Raw FastCDC 16K Sync | Linear `ECX3` Full / Sync | **`OFS1` (`--fn-order`, 8K) Full / Sync** |
+|---|---:|---:|---:|---:|---:|
+| **`cargo`** *(34,913 funcs, 98.6% exact)* | 26.7 MB | 7.89 MB | 9.36 MB (+18.7%) | 7.37 MB / 5.25 MB (-33.5%) | **7.31 MB (-7.3%, 58 ms)** / **3.00 MB (-62.0%, -42.9% vs. linear, 4 reqs)** |
+| **`clippy-driver`** *(14,000 funcs, 99.1% exact)* | 12.3 MB | 3.31 MB | 3.77 MB (+13.7%) | 3.14 MB / 1.99 MB (-40.1%) | **3.18 MB (-3.9%, 32 ms)** / **1.27 MB (-61.5%, -35.8% vs. linear, 3 reqs)** |
+| **`rustdoc`** *(10,830 funcs, 97.3% exact)* | 11.4 MB | 4.31 MB | 3.27 MB (-24.3%) | 4.26 MB / 1.91 MB (-55.8%) | **4.32 MB (+0.2%, 29 ms)** / **1.08 MB (-75.0%, -43.4% vs. linear, 3 reqs)** |
+| **`librustc_driver.so`** *(173,574 funcs, 80.6% exact)* | 97.8 MB | 29.21 MB | 35.46 MB (+21.4%) | 26.96 MB / 22.92 MB (-21.5%) | **26.54 MB (-9.2%, 114 ms)** / **19.71 MB (-32.5%, -14.0% vs. linear, 10 reqs)** |
+| **All 10 Rust ELFs combined** | 158.4 MB | — | ~52 MB | 44.10 MB / 33.97 MB (12 reqs) | **43.86 MB** / **26.30 MB (-7.67 MB vs. linear, 12 reqs)** |
+
+On the full 324 MB Arch `rust` package (including `.rmeta`/`.rlib`/`.a`), `--fn-order` cuts single-file HTTP Range sync from `85.61 MB` (`v0.1.0`) → `77.93 MB` (linear `ECX3`) → **`69.74 MB`** (`-16.8%` vs. Arch, `19 reqs`), while shrinking full archives (`-7.3%` on `cargo`, `-9.2%` on `librustc_driver` vs. `zstd -19`) thanks to BWT-style function clustering and duplicate-function deduplication. On non-reordered builds (`libLLVM.so`, `nodejs`), linear `ECX3` (`--dict-chunks`) remains the default because it avoids the ~0.5 MB `OFS1` permutation/gap trailer.
 
 ---
 

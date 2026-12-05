@@ -21,8 +21,9 @@ fn usage(bin: &str) -> ! {
          \x20 -tN           worker threads (default 4)\n\
          \x20 -bN           block size in KiB if >= 64 (e.g. -b1024 = 1 MiB) or MiB if < 64 (e.g. -b8 = 8 MiB)\n\
          \x20 --cdc[=KB]    enable FastCDC content-defined chunking (default 32 KiB avg, 1 MiB blocks)\n\
-         \x20 --elf-canon   address-invariant ELF64 (x86-64/ARM64) & Mach-O ARM64 canonicalization before chunking (100% bit-exact)\n\
-         \x20 --dict-chunks hybrid zone layout: trained per-section zstd dicts for ELF .text/.rodata + solid 8 MiB metadata\n\
+         \x20 --elf-canon   address-invariant ELF64 (x86-64/ARM64), Mach-O ARM64 & PE32+ canonicalization before chunking\n\
+         \x20 --dict-chunks hybrid zone layout: per-stripe predecessor self-dicts for .text/.rodata/.eh_frame + solid metadata\n\
+         \x20 --fn-order    order-invariant BWT-style function-level .text sorting (OFS1; survives LTO/PGO/BOLT/CGU reordering)\n\
          \x20 --base DIR    existing installed directory to reuse chunks from during `sync`\n\
          \x20 --sign KEY    sign archive header + manifest + block table with Ed25519 secret key\n\
          \x20 --pubkey PUB  require & verify Ed25519 signature against public key before extracting/syncing\n\
@@ -41,6 +42,7 @@ fn main() -> Result<()> {
     let mut cdc_avg_kb: usize = 0;
     let mut elf_canon = false;
     let mut dict_chunks = false;
+    let mut order_invariant = false;
     let mut base_dir: Option<PathBuf> = None;
     let mut sign_key: Option<PathBuf> = None;
     let mut pubkey: Option<PathBuf> = None;
@@ -74,6 +76,14 @@ fn main() -> Result<()> {
             elf_canon = true;
             if cdc_avg_kb == 0 {
                 cdc_avg_kb = 16;
+            }
+            i += 1;
+        } else if a == "--fn-order" || a == "--order-invariant" {
+            order_invariant = true;
+            dict_chunks = true;
+            elf_canon = true;
+            if cdc_avg_kb == 0 {
+                cdc_avg_kb = 8;
             }
             i += 1;
         } else if a == "--base" {
@@ -124,6 +134,7 @@ fn main() -> Result<()> {
                 cdc_avg_kb,
                 elf_canon,
                 dict_chunks,
+                order_invariant,
                 sign_key,
             };
             create_full(Path::new(src), Path::new(out), opts)?;

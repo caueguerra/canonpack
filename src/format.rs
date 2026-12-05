@@ -34,6 +34,7 @@ pub const FLAG_SIGNED: u32 = 1 << 2;
 pub const FLAG_ELF_CANON: u32 = 1 << 3;
 pub const FLAG_DICTS: u32 = 1 << 4;
 pub const FLAG_STRIPE_PREFIX: u32 = 1 << 5;
+pub const FLAG_ORDER_INVARIANT: u32 = 1 << 6;
 
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
@@ -130,6 +131,10 @@ impl Header {
 
     pub fn has_stripe_prefix(&self) -> bool {
         (self.flags & FLAG_STRIPE_PREFIX) != 0
+    }
+
+    pub fn is_order_invariant(&self) -> bool {
+        (self.flags & FLAG_ORDER_INVARIANT) != 0
     }
 }
 

@@ -42,7 +42,10 @@ pub use archive::{
     CreateOpts, ExtractOpts, ProgressCallback, ProgressEvent, SyncStats,
 };
 pub use crypto_fs::generate_keypair;
-pub use elf_canon::{is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned, CanonicalElf};
+pub use elf_canon::{
+    is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned,
+    try_canonicalize_elf_with_opts, CanonicalElf,
+};
 pub use source::{FileRangeSource, HttpRangeSource, RangeSource};
 
 /// Create a full `CPX5` archive from `src_dir`.

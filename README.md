@@ -26,7 +26,19 @@ Reproducible in one command (`python3 benchmarks/repro.py --bin ./target/release
 
 **One single static `.cpk` file beats Arch Linux's official `.pkg.tar.zst` on ALL THREE axes: full first-install size (-0.5% to -0.9%), full first-install extraction speed (1.15–1.18× faster than `bsdtar` and faster than `zstd -d -T0 | bsdtar`—at 1,120 MB/s on `llvm-libs` and 800 MB/s on `nodejs`, *with* Ed25519 + BLAKE3 + `--atomic`), AND version-independent incremental HTTP Range updates (-80% to -85% — 6.5–7.5× smaller than `desync` and 2.0–2.8× smaller than pairwise cached-tar `zstd -9 --patch-from`!).** RFC 9110 `multipart/byteranges` batching cuts `llvm-libs` HTTP requests from **242 → 6** (`4.42 s → 1.42 s` at 40 ms WAN RTT), with automatic fallback to concurrent keep-alive single-range GETs on servers that reject multi-range (e.g., S3).
 
-### 2. Modular Multi-File SDKs (`.NET 8.0.400 → 8.0.401 → 8.0.402`, 579.2 MB, 4,631 files)
+### 2. Order-Invariant Function-Level Sync (`--fn-order` / `OFS1`) on LTO / PGO / Rust CGU Binaries
+
+Modern ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function order across releases, breaking linear CDC even after address canonicalization. `canonpack --fn-order` extracts exact function spans from `.eh_frame` FDEs (ELF64) or `.pdata` (Windows PE32+), deduplicates and lexicographically sorts them (BWT-style function clustering) before chunking, and stores a tiny permutation table (`0.04–0.48 MB`) in the sideband — **simultaneously shrinking full-archive size *and* cutting single-file HTTP Range sync up to 43% further** (Arch `rust 1.99.0 → 1.99.1` binaries, Ed25519 verified + 100% SHA-256 bit-exact):
+
+| LTO / CGU-Reordered Binary (`1.99.0 → 1.99.1`) | Raw Size | `zstd -19` | Raw FastCDC 16K Sync | Linear `ECX3` Sync | **`canonpack --fn-order` (`OFS1`) Full / Sync** |
+|---|---:|---:|---:|---:|---:|
+| **`cargo`** *(34,913 funcs, 98.6% unchanged)* | 26.7 MB | 7.89 MB | 9.36 MB *(+18.7%)* | 5.25 MB (-33.5%) | **7.31 MB (-7.3% vs `zstd-19`, `58 ms` extract)** / **3.00 MB (-62.0%, -42.9% vs linear, 4 reqs)** |
+| **`clippy-driver`** *(14,000 funcs, 99.1% unchanged)* | 12.3 MB | 3.31 MB | 3.77 MB *(+13.7%)* | 1.99 MB (-40.1%) | **3.18 MB (-3.9%, `32 ms`)** / **1.27 MB (-61.5%, -35.8% vs linear, 3 reqs)** |
+| **`rustdoc`** *(10,830 funcs, 97.3% unchanged)* | 11.4 MB | 4.31 MB | 3.27 MB (-24.3%) | 1.91 MB (-55.8%) | **4.32 MB (+0.2%, `29 ms`)** / **1.08 MB (-75.0%, -43.4% vs linear, 3 reqs)** |
+| **`librustc_driver.so`** *(173,574 funcs, 80.6% unchanged)* | 97.8 MB | 29.21 MB | 35.46 MB *(+21.4%)* | 22.92 MB (-21.5%) | **26.54 MB (-9.2% vs `zstd-19`, `114 ms`)** / **19.71 MB (-32.5%, -14.0% vs linear, 10 reqs)** |
+| **All 10 Rust ELFs combined** *(158 MB raw)* | 158.4 MB | — | ~52 MB | 33.97 MB (12 reqs) | **43.86 MB full** / **26.30 MB sync (-7.67 MB vs linear, 12 reqs)** |
+
+### 3. Modular Multi-File SDKs (`.NET 8.0.400 → 8.0.401 → 8.0.402`, 579.2 MB, 4,631 files)
 
 Measured on Linux aarch64 static musl (7 vCPU VM) and macOS arm64 (full report in [`benchmarks/SDK_BENCHMARKS.md`](benchmarks/SDK_BENCHMARKS.md)):
 
