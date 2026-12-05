@@ -173,6 +173,7 @@ Testing unstripped upstream releases and ARM64 ELF/Mach-O binaries demonstrates 
 |---|---:|---:|---:|---:|---:|---:|
 | Upstream `Node.js 22.14 → 22.15` `bin/node` (Linux ARM64 ELF, *unstripped*) | 118.3 MB | 30.50 MB | 31.40 MB | 23.94–25.26 MB | **13.96 MB** (**-54.2% vs. `zstd -19`**, 6 reqs) | **8.96 MB** / **7.53 MB** (**-75.3%**) |
 | Upstream `Node.js 22.14 → 22.15` `bin/node` (Apple Silicon Mach-O ARM64) | 109.4 MB | 25.77 MB | 26.78 MB | ~23 MB | **10.84 MB** (**-57.9% vs. `zstd -19`**, 5 reqs) | **8.36 MB** / **7.50 MB** (**-70.9%**) |
+| Upstream `Node.js 22.14 → 22.15` `node.exe` (Windows PE32+ x86-64) | 84.5 MB | 24.08 MB | 25.00 MB | 17.02 MB | **13.47 MB** (**-44.1% vs. `zstd -19`**, 6 reqs, 96 ms full extract) | **8.55 MB** / **6.89 MB** (**-71.4%**) |
 | Homebrew `libLLVM.23.1.dylib` `23.1.5 → 23.1.6` (Apple Silicon Mach-O ARM64) | 169.3 MB | 39.53 MB | 40.41 MB | 40.10 MB | **30.37 MB** (**-23.2% vs. `zstd -19`**, 9 reqs) | **6.40 MB** / **5.35 MB** (**-86.5%**) |
 
 **What drove the ARM64 improvement—and what limits remain:**
@@ -201,8 +202,8 @@ Testing unstripped upstream releases and ARM64 ELF/Mach-O binaries demonstrates 
 
 ## 6. Future Work
 
-1. **Native bare-metal Linux x86-64 & cold-cache timings** using `benchmarks/repro.py` (CI already validates static Linux x86-64 musl correctness).
-2. **PE/COFF (Windows x86-64/ARM64) canonicalization** and Mach-O `__DATA_CONST` chained-fixup canonicalization.
+1. **Native bare-metal Linux x86-64 & cold-cache timings** using `benchmarks/repro.py` (CI validates Linux, macOS, and Windows builds).
+2. **Mach-O `__DATA_CONST` chained-fixup canonicalization** and deeper MSVC/PGO PE `.pdata`/`.xdata` unwind table canonicalization.
 3. **Section-by-section streaming local indexing** during `sync` (hashing `.text`, `.rodata`, `.eh_frame` sequentially without holding the entire binary in RAM) to further reduce peak sync RSS.
 4. **Streaming `canonpack mount <url>` (FUSE / EROFS)** exploiting `CPX5`'s byte-0 manifest and independent blocks for sub-second cold-start execution from remote archives.
 5. **Hardlinks, `mtime`, and xattr metadata** for drop-in Linux package manager integration.

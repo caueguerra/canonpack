@@ -1,15 +1,8 @@
-mod archive;
-mod cdc;
-mod crypto_fs;
-mod elf_canon;
-mod format;
-mod source;
-
 use anyhow::{bail, Result};
-use archive::{
-    apply_diff, create_diff, create_full, extract_full, sync_from_source, verify_archive, CreateOpts, ExtractOpts,
+use canonpack::{
+    apply_diff, create_diff, create_full, extract_full, generate_keypair, sync_from_source,
+    verify_archive, CreateOpts, ExtractOpts,
 };
-use crypto_fs::generate_keypair;
 use std::path::{Path, PathBuf};
 
 fn usage(bin: &str) -> ! {
@@ -114,7 +107,7 @@ fn main() -> Result<()> {
         .build_global()
         .ok();
 
-    let extract_opts = ExtractOpts { pubkey: pubkey.clone(), reflink, atomic };
+    let extract_opts = ExtractOpts { pubkey: pubkey.clone(), reflink, atomic, progress: None };
     let cmd = args[i].as_str();
     let rest = &args[i + 1..];
 

@@ -8,12 +8,23 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+
+fn test_file_mode(m: &fs::Metadata) -> u32 {
+    canonpack::crypto_fs::file_mode(m)
+}
+
+fn test_symlink(target: &str, dst: &Path) {
+    canonpack::crypto_fs::create_symlink(target, dst).unwrap();
+}
+
+fn test_set_mode(p: &Path, mode: u32) {
+    canonpack::crypto_fs::set_path_mode(p, mode).unwrap();
+}
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_canonpack"))
@@ -155,11 +166,11 @@ fn dir_snapshot(root: &Path) -> Vec<(String, String)> {
             if m.file_type().is_symlink() {
                 out.push((rel, format!("L:{}", fs::read_link(&p).unwrap().to_string_lossy())));
             } else if m.is_dir() {
-                out.push((rel, format!("D:{:o}", m.permissions().mode() & 0o7777)));
+                out.push((rel, format!("D:{:o}", test_file_mode(&m))));
                 rec(root, &p, out);
             } else {
                 let d = fs::read(&p).unwrap();
-                out.push((rel, format!("F:{:o}:{}:{}", m.permissions().mode() & 0o7777, d.len(), blake3::hash(&d).to_hex())));
+                out.push((rel, format!("F:{:o}:{}:{}", test_file_mode(&m), d.len(), blake3::hash(&d).to_hex())));
             }
         }
     }
@@ -191,17 +202,19 @@ fn full_archive_http_range_sync_and_explicit_diff() {
 
     fs::write(v1.join("sdk/1.0.0/shared.bin"), &shared).unwrap();
     fs::write(v1.join("sdk/1.0.0/tool"), &elf1).unwrap();
-    fs::set_permissions(v1.join("sdk/1.0.0/tool"), fs::Permissions::from_mode(0o751)).unwrap();
+    test_set_mode(&v1.join("sdk/1.0.0/tool"), 0o751);
     fs::write(v1.join("sdk/1.0.0/empty"), b"").unwrap();
-    symlink("sdk/1.0.0/tool", v1.join("current")).unwrap();
+    #[cfg(unix)]
+    test_symlink("sdk/1.0.0/tool", &v1.join("current"));
 
     fs::write(v2.join("sdk/1.0.1/shared.bin"), &shared).unwrap();
     fs::write(v2.join("sdk/1.0.1/shared_dup.bin"), &shared).unwrap();
     fs::write(v2.join("sdk/1.0.1/tool"), &elf2).unwrap();
-    fs::set_permissions(v2.join("sdk/1.0.1/tool"), fs::Permissions::from_mode(0o751)).unwrap();
+    test_set_mode(&v2.join("sdk/1.0.1/tool"), 0o751);
     fs::write(v2.join("sdk/1.0.1/empty"), b"").unwrap();
     fs::write(v2.join("sdk/1.0.1/changelog.txt"), b"v1.0.1\n").unwrap();
-    symlink("sdk/1.0.1/tool", v2.join("current")).unwrap();
+    #[cfg(unix)]
+    test_symlink("sdk/1.0.1/tool", &v2.join("current"));
 
     // 1. Full archive (non-CDC 1 MiB blocks with ELF BCJ) + verify + extract
     let full_arc = td.join("v2_full.cpx5");
@@ -833,6 +846,185 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
     let arm_out_a = td.join("arm_out_a");
     assert!(Command::new(bin()).args(["-t2", "--atomic", "apply"]).arg(&a1).arg(&arm_upd).arg(&arm_out_a).status().unwrap().success());
     assert_eq!(dir_snapshot(&arm_out_a), dir_snapshot(&a2));
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn library_api_progress_etag_and_pe_coff_roundtrip() {
+    use canonpack::{apply, diff, generate_keypair, pack, sync, unpack, verify, CreateOpts, ExtractOpts, ProgressEvent};
+
+    let td = temp_dir("lib_pe_etag");
+    let sk = td.join("rel.key");
+    let pk = td.join("rel.pub");
+    generate_keypair(&sk, &pk).unwrap();
+
+    let make_pe64 = |shift_bytes: usize| -> Vec<u8> {
+        let pe_off = 0x80usize;
+        let opt_sz = 0xF0usize;
+        let sec_off = pe_off + 24 + opt_sz;
+        let tx_off = 0x1000usize;
+        let tx_sz = 1_100_000usize;
+        let ro_off = tx_off + tx_sz;
+        let ro_sz = 600_000usize;
+        let total = ro_off + ro_sz;
+        let mut b = vec![0u8; total];
+        b[0..2].copy_from_slice(b"MZ");
+        b[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        b[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe_off + 4;
+        b[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        b[coff + 16..coff + 18].copy_from_slice(&(opt_sz as u16).to_le_bytes());
+        let opt = coff + 20;
+        let img_base = 0x0000_0001_4000_0000u64;
+        let tx_rva = 0x1000u32;
+        let ro_rva = ((tx_rva as usize + tx_sz + 0xFFF) & !0xFFF) as u32;
+        let img_sz = ((ro_rva as usize + ro_sz + 0xFFF) & !0xFFF) as u32;
+        b[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        b[opt + 24..opt + 32].copy_from_slice(&img_base.to_le_bytes());
+        b[opt + 56..opt + 60].copy_from_slice(&img_sz.to_le_bytes());
+        let mut put_sec = |idx: usize, nm: &[u8; 8], vsz: u32, rva: u32, rsz: u32, rptr: u32, ch: u32| {
+            let o = sec_off + idx * 40;
+            b[o..o + 8].copy_from_slice(nm);
+            b[o + 8..o + 12].copy_from_slice(&vsz.to_le_bytes());
+            b[o + 12..o + 16].copy_from_slice(&rva.to_le_bytes());
+            b[o + 16..o + 20].copy_from_slice(&rsz.to_le_bytes());
+            b[o + 20..o + 24].copy_from_slice(&rptr.to_le_bytes());
+            b[o + 36..o + 40].copy_from_slice(&ch.to_le_bytes());
+        };
+        put_sec(0, b".text\0\0\0", tx_sz as u32, tx_rva, tx_sz as u32, tx_off as u32, 0x6000_0020);
+        put_sec(1, b".rdata\0\0", ro_sz as u32, ro_rva, ro_sz as u32, ro_off as u32, 0x4000_0040);
+
+        let tx_va = img_base + tx_rva as u64;
+        let ro_va = img_base + ro_rva as u64;
+        for k in 0..shift_bytes { b[tx_off + k] = 0x90; }
+        let mut p = tx_off + shift_bytes;
+        let mut x = 0x1234_5678u32;
+        while p + 48 < tx_off + tx_sz {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let cur_va = tx_va + (p - tx_off) as u64;
+            let tgt = tx_va + ((x & 0xFF) as u64) * 64 + shift_bytes as u64;
+            b[p] = 0xE8;
+            let rel = (tgt as i64 - (cur_va + 5) as i64) as i32;
+            b[p + 1..p + 5].copy_from_slice(&rel.to_le_bytes());
+            b[p + 5..p + 8].copy_from_slice(&[0x48, 0x8D, 0x05]);
+            let r_tgt = ro_va + ((x & 0x3FF) as u64) * 8;
+            let r_rel = (r_tgt as i64 - (cur_va + 12) as i64) as i32;
+            b[p + 8..p + 12].copy_from_slice(&r_rel.to_le_bytes());
+            b[p + 12..p + 15].copy_from_slice(&[0x8B, 0x8C, 0x82]);
+            let rva = ro_rva + ((x & 0xFFF) * 4) + shift_bytes as u32;
+            b[p + 15..p + 19].copy_from_slice(&rva.to_le_bytes());
+            for k in 19..48 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                b[p + k] = 0x50 + ((x >> 28) as u8 & 0x0F);
+            }
+            p += 48;
+        }
+        for i in (0..ro_sz).step_by(32) {
+            let ptr = tx_va + ((i as u64) & 0xFFFF) + shift_bytes as u64;
+            b[ro_off + i..ro_off + i + 8].copy_from_slice(&ptr.to_le_bytes());
+            b[ro_off + i + 8..ro_off + i + 32].copy_from_slice(b"WINDOWS_PE32PLUS_RDATA!!");
+        }
+        b
+    };
+
+    let d1 = td.join("win_v1");
+    let d2 = td.join("win_v2");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d1.join("app.exe"), make_pe64(0)).unwrap();
+    fs::write(d2.join("app.exe"), make_pe64(256)).unwrap();
+
+    let arc = td.join("win_v2.cpk");
+    pack(&d2, &arc, CreateOpts {
+        level: 9,
+        block_bytes: 512 * 1024,
+        cdc_avg_kb: 16,
+        elf_canon: true,
+        dict_chunks: true,
+        sign_key: Some(sk.clone()),
+    }).unwrap();
+    assert!(verify(&arc, Some(&pk)).unwrap().contains("ED25519_VERIFIED"));
+
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ev_c = events.clone();
+    let opts = ExtractOpts {
+        pubkey: Some(pk.clone()),
+        reflink: true,
+        atomic: true,
+        progress: Some(Arc::new(move |ev| {
+            let tag = match ev {
+                ProgressEvent::ManifestLoaded { .. } => "manifest",
+                ProgressEvent::BaseIndexed { .. } => "indexed",
+                ProgressEvent::BlocksProgress { .. } => "blocks",
+                ProgressEvent::Finished => "finished",
+            };
+            ev_c.lock().unwrap().push(tag.to_string());
+        })),
+    };
+
+    let out_d = td.join("out_d");
+    unpack(&arc, &out_d, &opts).unwrap();
+    assert_eq!(dir_snapshot(&out_d), dir_snapshot(&d2));
+
+    events.lock().unwrap().clear();
+    let (port, _bs, _rq, stop) = start_range_server(arc.clone());
+    let out_s = td.join("out_s");
+    let stats = sync(&format!("http://127.0.0.1:{port}/win_v2.cpk"), Some(&d1), &out_s, &opts).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert!(stats.sig_verified);
+    assert!(stats.reused_chunks > stats.total_chunks / 2, "expected PE canonical sync reuse, got {stats:?}");
+    assert_eq!(dir_snapshot(&out_s), dir_snapshot(&d2));
+    {
+        let evs = events.lock().unwrap();
+        assert!(evs.contains(&"manifest".to_string()));
+        assert!(evs.contains(&"indexed".to_string()));
+        assert!(evs.contains(&"finished".to_string()));
+    }
+
+    let upd = td.join("win_diff.cpk");
+    diff(&d1, &d2, &upd, 9, Some(&sk)).unwrap();
+    let out_a = td.join("out_a");
+    apply(&d1, &upd, &out_a, &opts).unwrap();
+    assert_eq!(dir_snapshot(&out_a), dir_snapshot(&d2));
+
+    // Mid-sync ETag mutation detection (server mutates ETag on 2nd request -> sync MUST fail cleanly!)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let eport = listener.local_addr().unwrap().port();
+    let arc_data = fs::read(&arc).unwrap();
+    let estop = Arc::new(AtomicBool::new(false));
+    let estop_c = estop.clone();
+    thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut req_no = 0usize;
+        while !estop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    req_no += 1;
+                    stream.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let etag = if req_no == 1 { "\"v1-etag\"" } else { "\"v2-mutated-etag\"" };
+                    let end = 63.min(arc_data.len() - 1);
+                    let slice = &arc_data[0..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        arc_data.len(), slice.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(std::time::Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+    });
+    let out_fail = td.join("out_etag_fail");
+    let err = sync(&format!("http://127.0.0.1:{eport}/win_v2.cpk"), Some(&d1), &out_fail, &ExtractOpts::default()).unwrap_err();
+    estop.store(true, Ordering::Relaxed);
+    assert!(err.to_string().contains("ETag") || err.to_string().contains("mid-sync"), "expected ETag error, got: {err}");
+    assert!(!out_fail.exists(), "failed sync must not leave partial output dir");
 
     let _ = fs::remove_dir_all(&td);
 }

@@ -18,16 +18,25 @@ jobs:
             target: x86_64-unknown-linux-musl
             rustflags: "-C target-feature=+crt-static -C relocation-model=static"
             musl: true
+            ext: ""
           - name: canonpack-linux-aarch64-musl
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             rustflags: "-C target-feature=+crt-static -C relocation-model=static"
             musl: true
+            ext: ""
           - name: canonpack-darwin-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             rustflags: ""
             musl: false
+            ext: ""
+          - name: canonpack-windows-x86_64.exe
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rustflags: ""
+            musl: false
+            ext: ".exe"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -38,13 +47,14 @@ jobs:
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build & test
+        shell: bash
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           cargo test --release --locked --target ${{ matrix.target }}
           cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/canonpack dist/${{ matrix.name }}
+          cp target/${{ matrix.target }}/release/canonpack${{ matrix.ext }} dist/${{ matrix.name }}
           (cd dist && sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256)
       - uses: actions/upload-artifact@v4
         with:

@@ -5,8 +5,138 @@ use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+/// Cross-platform POSIX permission mode query (returns `0755` for dirs / `0644` for files on Windows).
+pub fn file_mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.is_dir() { 0o755 } else { 0o644 }
+    }
+}
+
+/// Cross-platform permission setter on a path (no-op on Windows except read-only bit if needed).
+pub fn set_path_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+    Ok(())
+}
+
+/// Cross-platform permission setter on an open `File` handle.
+pub fn set_file_mode(f: &File, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (f, mode);
+    }
+    Ok(())
+}
+
+/// Cross-platform positioned exact read (`pread` on Unix, `seek_read` on Windows).
+pub fn file_read_exact_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, offset)?;
+        let _ = (&mut buf, &mut offset);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = f.seek_read(buf, offset)?;
+            if n == 0 {
+                bail!("unexpected EOF reading at offset {offset}");
+            }
+            let tmp = buf;
+            buf = &mut tmp[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut fc = f.try_clone()?;
+        fc.seek(SeekFrom::Start(offset))?;
+        fc.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+/// Cross-platform positioned exact write (`pwrite` on Unix, `seek_write` on Windows).
+pub fn file_write_all_at(f: &File, mut buf: &[u8], mut offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.write_all_at(buf, offset)?;
+        let _ = (&mut buf, &mut offset);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = f.seek_write(buf, offset)?;
+            if n == 0 {
+                bail!("failed to write at offset {offset}");
+            }
+            buf = &buf[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut fc = f.try_clone()?;
+        fc.seek(SeekFrom::Start(offset))?;
+        fc.write_all(buf)?;
+        Ok(())
+    }
+}
+
+/// Cross-platform symlink creation (Unix `symlink`, Windows `symlink_file` / `symlink_dir` fallback).
+pub fn create_symlink(target: &str, dst: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let target_p = Path::new(target);
+        let is_dir = dst.parent().map(|p| p.join(target_p).is_dir()).unwrap_or(false);
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target_p, dst)?;
+        } else {
+            std::os::windows::fs::symlink_file(target_p, dst)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, dst);
+        bail!("symlinks are not supported on this platform");
+    }
+}
 
 pub const SIG_MAGIC: &[u8; 4] = b"SIG1";
 pub const SIG_BLOCK_LEN: usize = 100; // 4B magic + 32B pubkey + 64B Ed25519 signature
@@ -31,7 +161,7 @@ pub fn generate_keypair(priv_path: &Path, pub_path: &Path) -> Result<()> {
 
     let mut pf = File::create(priv_path).with_context(|| format!("create {}", priv_path.display()))?;
     pf.write_all(format!("cpx5-ed25519-secret-v1:{priv_hex}\n").as_bytes())?;
-    pf.set_permissions(fs::Permissions::from_mode(0o600))?;
+    set_file_mode(&pf, 0o600)?;
 
     fs::write(pub_path, format!("cpx5-ed25519-public-v1:{pub_hex}\n"))
         .with_context(|| format!("write {}", pub_path.display()))?;

@@ -8,7 +8,9 @@
 
 use crate::cdc::{chunk_ranges, CdcConfig};
 use crate::crypto_fs::{
-    load_signing_key, load_verifying_key, sign_block, signing_digest, try_reflink_file, verify_block, SIG_BLOCK_LEN,
+    create_symlink, file_mode, file_read_exact_at, file_write_all_at, load_signing_key,
+    load_verifying_key, set_file_mode, set_path_mode, sign_block, signing_digest, try_reflink_file,
+    verify_block, SIG_BLOCK_LEN,
 };
 use crate::elf_canon::{is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned};
 use crate::format::*;
@@ -18,9 +20,9 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{symlink, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const DELTA_MIN_FILE: u64 = 64 * 1024;
 const DELTA_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -68,7 +70,7 @@ fn collect_tree(root: &Path) -> Result<(u32, Vec<ScannedEntry>)> {
     if !root_meta.is_dir() {
         bail!("source path must be a directory: {}", root.display());
     }
-    let root_mode = root_meta.permissions().mode() & 0o7777;
+    let root_mode = file_mode(&root_meta);
     let mut entries = Vec::new();
     collect_rec(root, "", &mut entries)?;
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -88,7 +90,7 @@ fn collect_rec(root: &Path, rel: &str, out: &mut Vec<ScannedEntry>) -> Result<()
         };
         let cfull = root.join(&crel);
         let meta = fs::symlink_metadata(&cfull)?;
-        let mode = meta.permissions().mode() & 0o7777;
+        let mode = file_mode(&meta);
         let ft = meta.file_type();
         if ft.is_dir() {
             out.push(ScannedEntry {
@@ -371,11 +373,51 @@ pub struct CreateOpts {
     pub sign_key: Option<PathBuf>,
 }
 
+/// Structured progress events emitted by `extract_full`, `sync_from_source`, and `apply_diff`
+/// when a caller supplies `ExtractOpts.progress`.
+#[derive(Clone, Debug)]
+pub enum ProgressEvent {
+    /// Archive header, manifest, block table, and optional Ed25519 signature loaded.
+    ManifestLoaded {
+        entries: usize,
+        blocks: usize,
+        chunks: usize,
+        sig_verified: bool,
+    },
+    /// Local base directory indexed during `sync` (chunk reuse plan computed).
+    BaseIndexed {
+        reused_chunks: usize,
+        total_chunks: usize,
+        blocks_to_fetch: usize,
+        bytes_to_fetch: u64,
+    },
+    /// Incremental progress while fetching/decoding blocks.
+    BlocksProgress {
+        blocks_done: usize,
+        blocks_total: usize,
+        bytes_downloaded: u64,
+    },
+    /// All payloads written, verified, and atomically committed.
+    Finished,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct ExtractOpts {
     pub pubkey: Option<PathBuf>,
     pub reflink: bool,
     pub atomic: bool,
+    pub progress: Option<ProgressCallback>,
+}
+
+impl ExtractOpts {
+    #[inline]
+    fn emit(&self, ev: ProgressEvent) {
+        if let Some(ref cb) = self.progress {
+            cb(ev);
+        }
+    }
 }
 
 /// Create a full `CPX5` archive (either FastCDC sync-ready or whole-file multi-chunk).
@@ -850,7 +892,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                     dst.copy_from_slice(inl);
                 } else {
                     let f = File::open(ch.path.as_ref().unwrap())?;
-                    f.read_exact_at(dst, ch.file_off)?;
+                    file_read_exact_at(&f, dst, ch.file_off)?;
                 }
                 if ch.xform == XFORM_X86_BCJ {
                     x86_bcj_code(dst, true);
@@ -1187,7 +1229,7 @@ fn prepare_output_dirs(out_dir: &Path, manifest: &Manifest) -> Result<(Vec<PathB
                     fs::create_dir_all(p)?;
                 }
                 let _ = fs::remove_file(&dst);
-                symlink(target, &dst)?;
+                create_symlink(target, &dst)?;
                 file_paths.push(dst);
             }
             EntryBody::FileChunks { size, .. }
@@ -1201,7 +1243,7 @@ fn prepare_output_dirs(out_dir: &Path, manifest: &Manifest) -> Result<(Vec<PathB
                 }
                 if *size == 0 {
                     let f = OpenOptions::new().write(true).create(true).truncate(true).open(&dst)?;
-                    f.set_permissions(fs::Permissions::from_mode(e.mode))?;
+                    set_file_mode(&f, e.mode)?;
                 }
                 file_paths.push(dst);
             }
@@ -1266,7 +1308,7 @@ fn finalize_multi_and_dirs(
                 if got_sz != *size || got_h != *blake3 {
                     bail!("integrity verification failed on {}", e.rel);
                 }
-                fs::set_permissions(&file_paths[i], fs::Permissions::from_mode(e.mode))?;
+                set_path_mode(&file_paths[i], e.mode)?;
             }
             Ok(())
         })?;
@@ -1290,9 +1332,9 @@ fn finalize_multi_and_dirs(
         }
     }
     for (d, m) in dirs.iter().rev() {
-        fs::set_permissions(d, fs::Permissions::from_mode(*m))?;
+        set_path_mode(d, *m)?;
     }
-    fs::set_permissions(out_dir, fs::Permissions::from_mode(manifest.root_mode))?;
+    set_path_mode(out_dir, manifest.root_mode)?;
     Ok(())
 }
 
@@ -1300,7 +1342,7 @@ fn finalize_multi_and_dirs(
 fn write_single_file(path: &Path, mode: u32, data: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
     f.write_all(data)?;
-    f.set_permissions(fs::Permissions::from_mode(mode))?;
+    set_file_mode(&f, mode)?;
     Ok(())
 }
 
@@ -1332,6 +1374,12 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
     if arch.hdr.is_delta() {
         bail!("archive is a delta update; use `apply <old_dir> <upd.cpx5> <out_dir>`");
     }
+    opts.emit(ProgressEvent::ManifestLoaded {
+        entries: arch.manifest.entries.len(),
+        blocks: arch.blocks.len(),
+        chunks: arch.manifest.chunks.len(),
+        sig_verified: arch.sig_verified,
+    });
     let stage = AtomicTarget::new(out_dir, opts.atomic)?;
     let work_dir = stage.path();
     let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest)?;
@@ -1509,7 +1557,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                         if opts.reflink {
                             if let Some(ref prev) = first_written {
                                 if try_reflink_file(prev, dst)? {
-                                    fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+                                    set_path_mode(dst, mode)?;
                                     continue;
                                 }
                             }
@@ -1531,7 +1579,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                                 v.insert(OpenOptions::new().write(true).open(target_p)?)
                             }
                         };
-                        f.write_all_at(slice, w.file_off)?;
+                        file_write_all_at(f, slice, w.file_off)?;
                     }
                 }
             }
@@ -1673,7 +1721,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                                             v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
                                         }
                                     };
-                                    f.write_all_at(slice, w.file_off)?;
+                                    file_write_all_at(f, slice, w.file_off)?;
                                 }
                             }
                         }
@@ -1699,10 +1747,13 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
 
         finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
         stage.commit()?;
+        opts.emit(ProgressEvent::Finished);
         return Ok(());
     }
 
     let is_multi = precreate_multi_chunk_files(&arch.manifest, &file_paths)?;
+    let done_blks = AtomicUsize::new(0);
+    let total_blks = arch.blocks.len();
     (0..arch.blocks.len()).into_par_iter().try_for_each(|bi| -> Result<()> {
         let blk = arch.blocks[bi];
         let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
@@ -1731,7 +1782,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                     if opts.reflink {
                         if let Some(ref prev) = first_written {
                             if try_reflink_file(prev, dst)? {
-                                fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+                                set_path_mode(dst, mode)?;
                                 continue;
                             }
                         }
@@ -1753,15 +1804,22 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                             v.insert(OpenOptions::new().write(true).open(target_p)?)
                         }
                     };
-                    f.write_all_at(slice, w.file_off)?;
+                    file_write_all_at(f, slice, w.file_off)?;
                 }
             }
         }
+        let d = done_blks.fetch_add(1, Ordering::Relaxed) + 1;
+        opts.emit(ProgressEvent::BlocksProgress {
+            blocks_done: d,
+            blocks_total: total_blks,
+            bytes_downloaded: src.total_bytes_read(),
+        });
         Ok(())
     })?;
 
     finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
     stage.commit()?;
+    opts.emit(ProgressEvent::Finished);
     Ok(())
 }
 
@@ -1797,6 +1855,12 @@ pub fn sync_from_source(
     if arch.hdr.is_delta() {
         bail!("sync expects a full CPX5 archive (use `apply` for explicit delta archives)");
     }
+    opts.emit(ProgressEvent::ManifestLoaded {
+        entries: arch.manifest.entries.len(),
+        blocks: arch.blocks.len(),
+        chunks: arch.manifest.chunks.len(),
+        sig_verified: arch.sig_verified,
+    });
 
     // Step 1: Index local installed `base_dir` (whole-file BLAKE3 + FastCDC chunks + canonical ELF/Mach-O chunks!)
     // Memory optimization: we NEVER hold full canonical binary buffers in RAM across indexing!
@@ -1911,10 +1975,10 @@ pub fn sync_from_source(
         let dst = &file_paths[*fi];
         if try_reflink_file(lp, dst)? {
             reflinked_count.fetch_add(1, Ordering::Relaxed);
-            fs::set_permissions(dst, fs::Permissions::from_mode(*mode))?;
+            set_path_mode(dst, *mode)?;
         } else {
             fs::copy(lp, dst)?;
-            fs::set_permissions(dst, fs::Permissions::from_mode(*mode))?;
+            set_path_mode(dst, *mode)?;
         }
         Ok(())
     })?;
@@ -2006,7 +2070,7 @@ pub fn sync_from_source(
         let mut buf = Vec::new();
         for &(cid, loff, llen) in items {
             buf.resize(llen as usize, 0);
-            sf.read_exact_at(&mut buf, loff)?;
+            file_read_exact_at(&sf, &mut buf, loff)?;
             if *blake3::hash(&buf).as_bytes() != arch.manifest.chunks[cid].blake3 {
                 bail!("local base chunk changed during sync");
             }
@@ -2022,7 +2086,7 @@ pub fn sync_from_source(
                             v.insert(OpenOptions::new().write(true).open(tp)?)
                         }
                     };
-                    f.write_all_at(&buf, w.file_off)?;
+                    file_write_all_at(f, &buf, w.file_off)?;
                 }
             }
         }
@@ -2047,7 +2111,7 @@ pub fn sync_from_source(
                             v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
                         }
                     };
-                    f.write_all_at(slice, w.file_off)?;
+                    file_write_all_at(f, slice, w.file_off)?;
                 }
             }
         }
@@ -2061,6 +2125,13 @@ pub fn sync_from_source(
         })
         .collect();
     let fetched_blocks = needed_list.len();
+    let bytes_to_fetch: u64 = needed_list.iter().map(|&(_, _, sz)| sz).sum();
+    opts.emit(ProgressEvent::BaseIndexed {
+        reused_chunks: reused_chunks_set.len(),
+        total_chunks: arch.manifest.chunks.len(),
+        blocks_to_fetch: fetched_blocks,
+        bytes_to_fetch,
+    });
     let ddicts = prepare_ddicts(&arch.manifest);
     let has_pref = arch.hdr.has_stripe_prefix();
     let spans = coalesce_ranges(
@@ -2069,14 +2140,18 @@ pub fn sync_from_source(
         8 * 1024 * 1024,
     );
     let batches = batch_spans(&spans, 64, 4 * 1024 * 1024);
+    let blocks_done = AtomicUsize::new(0);
+    let bytes_prog = AtomicU64::new(0);
 
     if !has_pref {
         batches.par_iter().try_for_each(|batch| -> Result<()> {
             let req_ranges: Vec<(u64, usize)> = batch.iter().map(|s| (s.file_off, s.total_len)).collect();
             let payloads = src.read_ranges(&req_ranges)?;
+            let mut batch_blks = 0usize;
             let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
             for (sp, payload) in batch.iter().zip(payloads.iter()) {
                 for &(bid, rel_off, clen) in &sp.items {
+                    batch_blks += 1;
                     let blk = arch.blocks[bid as usize];
                     let mut raw = zstd_decompress_block(
                         &payload[rel_off..rel_off + clen],
@@ -2105,12 +2180,19 @@ pub fn sync_from_source(
                                         v.insert(OpenOptions::new().write(true).open(tp)?)
                                     }
                                 };
-                                f.write_all_at(slice, w.file_off)?;
+                                file_write_all_at(f, slice, w.file_off)?;
                             }
                         }
                     }
                 }
             }
+            let d = blocks_done.fetch_add(batch_blks, Ordering::Relaxed) + batch_blks;
+            let _ = &bytes_prog;
+            opts.emit(ProgressEvent::BlocksProgress {
+                blocks_done: d,
+                blocks_total: fetched_blocks,
+                bytes_downloaded: src.total_bytes_read(),
+            });
             Ok(())
         })?;
     } else {
@@ -2125,6 +2207,13 @@ pub fn sync_from_source(
                         out.push((bid, payload[rel_off..rel_off + clen].to_vec()));
                     }
                 }
+                let d = blocks_done.fetch_add(out.len(), Ordering::Relaxed) + out.len();
+                bytes_prog.store(src.total_bytes_read(), Ordering::Relaxed);
+                opts.emit(ProgressEvent::BlocksProgress {
+                    blocks_done: d,
+                    blocks_total: fetched_blocks,
+                    bytes_downloaded: src.total_bytes_read(),
+                });
                 Ok(out)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -2177,7 +2266,7 @@ pub fn sync_from_source(
                                 v.insert(OpenOptions::new().write(true).open(tp)?)
                             }
                         };
-                        f.write_all_at(slice, w.file_off)?;
+                        file_write_all_at(f, slice, w.file_off)?;
                     }
                 }
             }
@@ -2188,7 +2277,7 @@ pub fn sync_from_source(
         stripes.sort_by_key(|&((ei, po, pl), _)| (ei, po, pl));
         for ((eidx, poff, plen), bids) in stripes {
             let mut pref_buf = vec![0u8; plen as usize];
-            File::open(&file_paths[eidx as usize])?.read_exact_at(&mut pref_buf, poff)?;
+            file_read_exact_at(&File::open(&file_paths[eidx as usize])?, &mut pref_buf, poff)?;
             let decoded: Vec<(u32, Vec<u8>)> = bids
                 .par_iter()
                 .map_init(
@@ -2227,7 +2316,7 @@ pub fn sync_from_source(
                                 v.insert(OpenOptions::new().write(true).open(tp)?)
                             }
                         };
-                        f.write_all_at(slice, w.file_off)?;
+                        file_write_all_at(f, slice, w.file_off)?;
                     }
                 }
             }
@@ -2236,6 +2325,7 @@ pub fn sync_from_source(
 
     finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
     stage.commit()?;
+    opts.emit(ProgressEvent::Finished);
 
     Ok(SyncStats {
         archive_bytes_downloaded: src.total_bytes_read(),
@@ -2437,7 +2527,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                             let off = (ci as u64) * (DELTA_CHUNK_BYTES as u64);
                             let nlen = ((e.size - off) as usize).min(DELTA_CHUNK_BYTES);
                             let mut nbuf = vec![0u8; nlen];
-                            f_new.read_exact_at(&mut nbuf, off)?;
+                            file_read_exact_at(&f_new, &mut nbuf, off)?;
 
                             let mut o_off = off;
                             if o_off >= oe.size {
@@ -2446,7 +2536,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                             let olen = ((oe.size - o_off) as usize).min(DELTA_CHUNK_BYTES);
                             let mut obuf = vec![0u8; olen];
                             if olen > 0 {
-                                f_old.read_exact_at(&mut obuf, o_off)?;
+                                file_read_exact_at(&f_old, &mut obuf, o_off)?;
                             }
                             if xform == XFORM_X86_BCJ {
                                 x86_bcj_code(&mut nbuf, true);
@@ -2528,7 +2618,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
             while off < *size {
                 let len = ((*size - off) as usize).min(DELTA_CHUNK_BYTES);
                 let mut tmp = vec![0u8; len];
-                f.read_exact_at(&mut tmp, off)?;
+                file_read_exact_at(&f, &mut tmp, off)?;
                 let ch_h = *blake3::hash(&tmp).as_bytes();
                 let cid = uniq_chunks.len() as u32;
                 uniq_chunks.push(ChunkSource {
@@ -2578,7 +2668,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
             for ch in &uniq_chunks[start..end] {
                 let f = File::open(ch.path.as_ref().unwrap())?;
                 let dst = &mut raw[ch.block_off as usize..ch.block_off as usize + ch.len as usize];
-                f.read_exact_at(dst, ch.file_off)?;
+                file_read_exact_at(&f, dst, ch.file_off)?;
                 if ch.xform == XFORM_X86_BCJ {
                     x86_bcj_code(dst, true);
                 }
@@ -2713,6 +2803,12 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
     if !arch.hdr.is_delta() {
         bail!("archive is not a delta update (use `d` or `sync`)");
     }
+    opts.emit(ProgressEvent::ManifestLoaded {
+        entries: arch.manifest.entries.len(),
+        blocks: arch.blocks.len(),
+        chunks: arch.manifest.chunks.len(),
+        sig_verified: arch.sig_verified,
+    });
 
     // Verify entire base tree BEFORE creating out_dir!
     let (old_root_mode, mut old_entries) = collect_tree(old_dir)?;
@@ -2787,7 +2883,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
                             v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
                         }
                     };
-                    f.write_all_at(slice, w.file_off)?;
+                    file_write_all_at(f, slice, w.file_off)?;
                 }
             }
         }
@@ -2801,7 +2897,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         let src_p = old_dir.join(base_rel);
         let dst_p = &file_paths[*fi];
         if opts.reflink && try_reflink_file(&src_p, dst_p)? {
-            fs::set_permissions(dst_p, fs::Permissions::from_mode(*mode))?;
+            set_path_mode(dst_p, *mode)?;
             return Ok(());
         }
         let mut sf = File::open(&src_p)?;
@@ -2821,7 +2917,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         if tot != *expected_sz || *hasher.finalize().as_bytes() != *expected_h {
             bail!("base copy integrity mismatch on {}", base_rel);
         }
-        df.set_permissions(fs::Permissions::from_mode(*mode))?;
+        set_file_mode(&df, *mode)?;
         Ok(())
     })?;
 
@@ -2862,7 +2958,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
             let olen = ((*base_size - o_off) as usize).min(DELTA_CHUNK_BYTES);
             let mut obuf = vec![0u8; olen];
             if olen > 0 {
-                f_old.read_exact_at(&mut obuf, o_off)?;
+                file_read_exact_at(&f_old, &mut obuf, o_off)?;
                 if *xform == XFORM_X86_BCJ {
                     x86_bcj_code(&mut obuf, true);
                 }
@@ -2884,7 +2980,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
                     bail!("delta BLAKE3 mismatch on {}", arch.manifest.entries[fi].rel);
                 }
             }
-            f.set_permissions(fs::Permissions::from_mode(arch.manifest.entries[fi].mode))?;
+            set_file_mode(&f, arch.manifest.entries[fi].mode)?;
         }
         Ok(())
     })?;
@@ -2976,6 +3072,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
 
     finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
     stage.commit()?;
+    opts.emit(ProgressEvent::Finished);
     Ok(())
 }
 

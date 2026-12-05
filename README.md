@@ -43,10 +43,10 @@ Measured on Linux aarch64 static musl (7 vCPU VM) and macOS arm64 (full report i
 ## How It Works
 
 1. **Address-Invariant Binary Canonicalization (`src/elf_canon.rs`):**
-   - **ELF64 x86-64 (`ECX3`):** Lightweight instruction-length decoder scans `.text`, unconditionally zeroes `CALL`/`RIP-relative` displacements, keeps intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) verbatim in `.text` (0 sideband bytes) while sentinel-masking far/cold-split/tail-call branches (`|rel32| >= 32 KiB`), sentinel-masks in-range 32-bit absolute operands (`[va_lo, va_hi)`), and sentinel-masks aligned 64-bit pointers in `.rodata`.
-   - **ELF64 ARM64 & Mach-O 64-bit ARM64 (`ECA2`):** Masks fixed-width `B`/`BL` 26-bit PC-rel (splitting `BL` absolute call targets from zigzag byte-planed `B` signed displacements), `ADRP` 21-bit page-rel with a 64-instruction register window (preserving base registers across SIMD/FP `LDR`/`STR` loads), paired `ADD`/`LDR`/`STR` 12-bit page offsets, and 64-bit `.rodata`/`__TEXT,__const` pointers.
-   - **DWARF `.eh_frame` FDE Canonicalization (`EHF1`):** Parses CIE/FDE unwind frames on ELF64 (both x86-64 and ARM64), replaces each FDE's back-offset `cie_id` with an invariant 1-based CIE index, extracts monotonic `pc_begin` deltas as zigzag byte planes into an optional `EHF1` trailer, and moves canonical `.eh_frame` (plus large `.dynstr` / `__TEXT,__cstring` string tables) into Per-Stripe CDC — recovering `93–100%` of `.eh_frame` across releases.
-   - Emits exact recovery sidebands into the same content-addressed container. On x86-64 `libLLVM.so.23.1`, sidebands shrink from `4.58 → 1.91 MB` and single-file HTTP Range sync drops to **`7.65 MB` (`-82.4%` vs Arch)**; on x86-64 `nodejs`, single-file sync drops to **`2.53 MB` (`-85.2%` vs Arch)**; on ARM64 Linux Node.js `22.14 → 22.15` (`118.3 MB`), single-file sync drops to **`13.96 MB` (`-54.2%` vs `zstd -19`)**; on Apple Silicon Mach-O Node.js `22.14 → 22.15`, sync drops to **`10.84 MB` (`-57.9%`)**. Every transform is **100% bit-exact reversible**.
+   - **ELF64 x86-64 (`ECX3`) & Windows PE/COFF PE32+ x86-64:** Lightweight 256-entry LUT instruction-length decoder scans `.text`, unconditionally zeroes `CALL`/`RIP-relative` displacements, keeps intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) verbatim in `.text` (0 sideband bytes) while sentinel-masking far/cold-split/tail-call branches (`|rel32| >= 32 KiB`), sentinel-masks in-range 32-bit addresses (`[va_lo, va_hi)` on ELF64; MSVC jump-table RVAs `[0x10000, size_of_image)` on PE32+), sentinel-masks aligned 64-bit pointers in `.rodata`/`.rdata`, and embeds 4 MiB instruction-aligned checkpoints for lock-free multi-core reconstruction.
+   - **ELF64 ARM64, Mach-O 64-bit ARM64 & Windows PE32+ ARM64 (`ECA2`):** Masks fixed-width `B`/`BL` 26-bit PC-rel (splitting `BL` absolute call targets from zigzag byte-planed `B` signed displacements), `ADRP` 21-bit page-rel with a 64-instruction SIMD-safe register window, paired `ADD`/`LDR`/`STR` 12-bit page offsets, and 64-bit `.rodata`/`__TEXT,__const`/`.rdata` pointers.
+   - **DWARF `.eh_frame` FDE Canonicalization (`EHF1`):** Parses CIE/FDE unwind frames on ELF64 (both x86-64 and ARM64), replaces each FDE's back-offset `cie_id` with an invariant 1-based CIE index, extracts monotonic `pc_begin` deltas as zigzag byte planes into an optional `EHF1` trailer, and moves canonical `.eh_frame` (plus large `.dynstr` / `__TEXT,__cstring` / `.rsrc` sections) into Per-Stripe CDC — recovering `93–100%` of `.eh_frame` across releases.
+   - Emits exact recovery sidebands into the same content-addressed container. On x86-64 `libLLVM.so.23.1`, sidebands shrink from `4.58 → 1.91 MB` and single-file HTTP Range sync drops to **`7.65 MB` (`-82.4%` vs Arch)**; on x86-64 `nodejs`, single-file sync drops to **`2.53 MB` (`-85.2%` vs Arch)**; on ARM64 Linux Node.js `22.14 → 22.15` (`118.3 MB`), single-file sync drops to **`13.96 MB` (`-54.2%` vs `zstd -19`)**; on Apple Silicon Mach-O Node.js `22.14 → 22.15`, sync drops to **`10.84 MB` (`-57.9%`)**; on Windows PE32+ `node.exe` `22.14 → 22.15` (`84.5 MB`, `24.08 MB` zstd-19), single-file sync drops to **`13.47 MB` (`-44.1%`, 6 reqs)** and `diff -l19` to **`6.89 MB` (`-71.4%`)**. Every transform is **100% bit-exact reversible**.
 2. **Zero-Overhead Per-Stripe Predecessor Self-Dictionaries (`--dict-chunks`, `FLAG_STRIPE_PREFIX`):**
    - Canonical `.text`, `.rodata`, `.eh_frame`, and large string tables (`.dynstr`, `__TEXT,__cstring`) are cut with normalized FastCDC (`src/cdc.rs`) and stored as independent 1-chunk blocks (zero block amplification on HTTP Range sync). Each `768 KiB` stripe `j ≥ 1` compresses its chunks using up to `6 MiB` of preceding canonical bytes from the same section as a Zstd raw-prefix dictionary (`ZSTD_CDict` / `ZSTD_DCtx_refPrefix`) — giving near-solid compression with **0 bytes** of dictionary overhead in the archive and full per-stripe parallel decode.
    - Low-reuse ELF linker metadata and sidebands pack into solid `8 MiB` blocks.
@@ -70,6 +70,28 @@ cargo test  --release
 ```sh
 RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
   cargo build --release --target x86_64-unknown-linux-musl
+```
+
+### Embeddable Rust Library API (`src/lib.rs`)
+Embed `canonpack` directly inside self-updating CLIs, Tauri/desktop updaters, or OTA agents with strong `ETag`/`If-Match` mid-sync consistency checks and structured progress callbacks:
+
+```rust
+use std::path::Path;
+use std::sync::Arc;
+use canonpack::{sync, ExtractOpts, ProgressEvent};
+
+let opts = ExtractOpts {
+    pubkey: Some("release.pub".into()),
+    reflink: true,
+    atomic: true,
+    progress: Some(Arc::new(|ev| match ev {
+        ProgressEvent::BlocksProgress { blocks_done, blocks_total, bytes_downloaded } => {
+            eprintln!("{bytes_downloaded} B ({blocks_done}/{blocks_total} blocks)");
+        }
+        _ => {}
+    })),
+};
+let stats = sync("https://releases.example.com/app-v2.cpk", Some(Path::new("/opt/app")), Path::new("/opt/app-new"), &opts)?;
 ```
 
 ### CLI Examples

@@ -110,6 +110,12 @@ pub struct HttpRangeSource {
     bytes: AtomicU64,
     reqs: AtomicU64,
     multi_range_ok: AtomicBool,
+    /// Strong HTTP `ETag` (or `Last-Modified` fallback) pinned on the first response.
+    /// Every subsequent Range request verifies `If-Match` / response header consistency so a
+    /// mid-sync file overwrite on a CDN/S3 bucket fails cleanly instead of mixing two releases!
+    pinned_etag: std::sync::RwLock<Option<String>>,
+    pinned_last_mod: std::sync::RwLock<Option<String>>,
+    pinned_total_len: AtomicU64,
 }
 
 impl HttpRangeSource {
@@ -126,7 +132,72 @@ impl HttpRangeSource {
             bytes: AtomicU64::new(0),
             reqs: AtomicU64::new(0),
             multi_range_ok: AtomicBool::new(true),
+            pinned_etag: std::sync::RwLock::new(None),
+            pinned_last_mod: std::sync::RwLock::new(None),
+            pinned_total_len: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Return the pinned `ETag` observed on the remote archive, if the server provided one.
+    pub fn pinned_etag(&self) -> Option<String> {
+        self.pinned_etag.read().ok().and_then(|g| g.clone())
+    }
+
+    fn apply_conditional(&self, req: ureq::Request) -> ureq::Request {
+        if let Ok(guard) = self.pinned_etag.read() {
+            if let Some(ref etag) = *guard {
+                // RFC 9110: strong ETags (not starting with "W/") can be enforced via `If-Match`!
+                if !etag.starts_with("W/") && !etag.starts_with("w/") {
+                    return req.set("If-Match", etag);
+                }
+            }
+        }
+        req
+    }
+
+    fn check_and_pin_headers(&self, resp: &ureq::Response) -> Result<()> {
+        if let Some(etag) = resp.header("ETag").map(|s| s.trim().to_owned()) {
+            if !etag.is_empty() {
+                let mut g = self.pinned_etag.write().unwrap();
+                match &*g {
+                    None => *g = Some(etag),
+                    Some(prev) if prev != &etag => {
+                        bail!("remote archive changed mid-sync (ETag changed from {prev} to {etag})");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(lm) = resp.header("Last-Modified").map(|s| s.trim().to_owned()) {
+            if !lm.is_empty() {
+                let mut g = self.pinned_last_mod.write().unwrap();
+                match &*g {
+                    None => *g = Some(lm),
+                    Some(prev) if prev != &lm => {
+                        bail!("remote archive changed mid-sync (Last-Modified changed from {prev} to {lm})");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(cr) = resp.header("Content-Range") {
+            if let Some(tot_str) = cr.rsplit('/').next() {
+                if let Ok(tot) = tot_str.trim().parse::<u64>() {
+                    let prev = self.pinned_total_len.compare_exchange(
+                        u64::MAX,
+                        tot,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    if let Err(existing) = prev {
+                        if existing != tot {
+                            bail!("remote archive changed mid-sync (total length changed from {existing} to {tot})");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn fetch_single(&self, offset: u64, len: usize, allow_short: bool) -> Result<Vec<u8>> {
@@ -135,16 +206,19 @@ impl HttpRangeSource {
         }
         let end = offset + (len as u64) - 1;
         let range_hdr = format!("bytes={offset}-{end}");
-        let resp = self
-            .agent
-            .get(&self.url)
-            .set("Range", &range_hdr)
-            .call()
-            .with_context(|| format!("HTTP Range GET {} ({})", self.url, range_hdr))?;
+        let req = self.apply_conditional(self.agent.get(&self.url).set("Range", &range_hdr));
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(412, _)) => {
+                bail!("remote archive changed mid-sync (HTTP 412 Precondition Failed on If-Match)");
+            }
+            Err(e) => return Err(e).with_context(|| format!("HTTP Range GET {} ({})", self.url, range_hdr)),
+        };
         let status = resp.status();
         if status != 206 && status != 200 {
             bail!("unexpected HTTP status {status} for Range request");
         }
+        self.check_and_pin_headers(&resp)?;
         let mut buf = Vec::with_capacity(len);
         resp.into_reader().read_to_end(&mut buf)?;
         self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
@@ -172,8 +246,12 @@ impl HttpRangeSource {
             let end = off + (len as u64) - 1;
             hdr.push_str(&format!("{off}-{end}"));
         }
-        let resp = match self.agent.get(&self.url).set("Range", &hdr).call() {
+        let req = self.apply_conditional(self.agent.get(&self.url).set("Range", &hdr));
+        let resp = match req.call() {
             Ok(r) => r,
+            Err(ureq::Error::Status(412, _)) => {
+                bail!("remote archive changed mid-sync (HTTP 412 Precondition Failed on If-Match)");
+            }
             Err(ureq::Error::Status(400 | 416 | 501, _)) => {
                 self.multi_range_ok.store(false, Ordering::Relaxed);
                 return Ok(None);
@@ -189,6 +267,7 @@ impl HttpRangeSource {
             self.multi_range_ok.store(false, Ordering::Relaxed);
             return Ok(None);
         }
+        self.check_and_pin_headers(&resp)?;
 
         let boundary = match extract_boundary(&ct) {
             Some(b) => b,

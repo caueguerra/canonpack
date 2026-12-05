@@ -54,12 +54,20 @@ enum BinKind {
     ElfX64,
     ElfArm64,
     MachoArm64,
+    PeX64,
+    PeArm64,
 }
 
 struct ParsedBin {
     kind: BinKind,
+    /// Virtual address range `[va_lo, va_hi)` for 64-bit pointers (`.rodata` / `.rdata`)
     va_lo: u64,
     va_hi: u64,
+    /// 32-bit immediate/disp32 address range `[abs32_lo, abs32_hi)` in `.text`:
+    /// For ELF64 x86-64 this is `[va_lo, va_hi)` when <= 4 GiB; for PE32+ x86-64 this is the
+    /// RVA range `[0x1000, size_of_image)` used by MSVC jump tables (`mov ecx, [rdx + rax*4 + RVA]`)!
+    abs32_lo: u64,
+    abs32_hi: u64,
     tx: BinSec,
     ro: Option<BinSec>,
     eh: Option<BinSec>,
@@ -135,7 +143,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         va_lo = 0;
         va_hi = 0;
     }
-    Some(ParsedBin { kind, va_lo, va_hi, tx, ro: rodata, eh: eh_frame, extra_cdc })
+    Some(ParsedBin { kind, va_lo, va_hi, abs32_lo: va_lo, abs32_hi: va_hi, tx, ro: rodata, eh: eh_frame, extra_cdc })
 }
 
 fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
@@ -213,7 +221,81 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         va_lo = 0;
         va_hi = 0;
     }
-    Some(ParsedBin { kind: BinKind::MachoArm64, va_lo, va_hi, tx, ro: rodata, eh: None, extra_cdc })
+    Some(ParsedBin { kind: BinKind::MachoArm64, va_lo, va_hi, abs32_lo: 0, abs32_hi: 0, tx, ro: rodata, eh: None, extra_cdc })
+}
+
+/// Parse Windows PE/COFF PE32+ (64-bit) executables & DLLs (`MZ` + `PE\0\0`, x86-64 `0x8664` or ARM64 `0xAA64`).
+/// Extracts `.text`, `.rdata`, and any large `.rsrc` (`>= 512 KiB`) for Per-Stripe CDC, plus exact
+/// `[image_base, image_base + size_of_image)` virtual address bounds for pointer canonicalization.
+fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
+    if data.len() < 0x100 || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(data[0x3C..0x40].try_into().ok()?) as usize;
+    if pe_off.checked_add(24)? > data.len() || &data[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe_off + 4;
+    let machine = u16::from_le_bytes(data[coff..coff + 2].try_into().ok()?);
+    let kind = match machine {
+        0x8664 => BinKind::PeX64,
+        0xAA64 => BinKind::PeArm64,
+        _ => return None,
+    };
+    let n_sects = u16::from_le_bytes(data[coff + 2..coff + 4].try_into().ok()?) as usize;
+    let opt_sz = u16::from_le_bytes(data[coff + 16..coff + 18].try_into().ok()?) as usize;
+    if n_sects == 0 || n_sects > 256 || opt_sz < 64 {
+        return None;
+    }
+    let opt_off = coff + 20;
+    let sec_off = opt_off.checked_add(opt_sz)?;
+    if sec_off.checked_add(n_sects.checked_mul(40)?)? > data.len() {
+        return None;
+    }
+    let opt_magic = u16::from_le_bytes(data[opt_off..opt_off + 2].try_into().ok()?);
+    if opt_magic != 0x020B {
+        return None; // PE32+ (64-bit) only
+    }
+    let image_base = u64::from_le_bytes(data[opt_off + 24..opt_off + 32].try_into().ok()?);
+    let size_of_image = u32::from_le_bytes(data[opt_off + 56..opt_off + 60].try_into().ok()?) as u64;
+    if size_of_image == 0 {
+        return None;
+    }
+    let va_lo = image_base;
+    let va_hi = image_base.saturating_add(size_of_image);
+
+    let mut text: Option<BinSec> = None;
+    let mut rodata: Option<BinSec> = None;
+    let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
+
+    for i in 0..n_sects {
+        let h = &data[sec_off + i * 40..sec_off + (i + 1) * 40];
+        let name = &h[0..8];
+        let v_size = u32::from_le_bytes(h[8..12].try_into().ok()?) as u64;
+        let v_addr = u32::from_le_bytes(h[12..16].try_into().ok()?) as u64;
+        let raw_sz = u32::from_le_bytes(h[16..20].try_into().ok()?) as u64;
+        let raw_ptr = u32::from_le_bytes(h[20..24].try_into().ok()?) as u64;
+        let chars = u32::from_le_bytes(h[36..40].try_into().ok()?);
+        let eff_sz = raw_sz.min(if v_size > 0 { v_size } else { raw_sz });
+        if eff_sz < 4096 || (raw_ptr as usize).saturating_add(eff_sz as usize) > data.len() {
+            continue;
+        }
+        let va = image_base.wrapping_add(v_addr);
+        if text.is_none() && (name.starts_with(b".text\0") || name == b".text\0\0\0" || (chars & 0x2000_0020) == 0x2000_0020) {
+            text = Some(BinSec { addr: va, off: raw_ptr, size: eff_sz });
+        } else if rodata.is_none() && (name.starts_with(b".rdata\0") || name == b".rdata\0\0") {
+            rodata = Some(BinSec { addr: va, off: raw_ptr, size: eff_sz });
+        } else if name.starts_with(b".rsrc\0") && eff_sz >= 512 * 1024 {
+            extra_cdc.push((raw_ptr as usize, eff_sz as usize));
+        }
+    }
+    let tx = text?;
+    // For PE32+ x86-64, MSVC/Clang emit 32-bit image-relative RVAs `[0x10000, size_of_image)` in
+    // jump-table disp32 operands (`mov ecx, [rdx + rax*4 + RVA]`), while 64-bit pointers in `.rdata`
+    // live in `[image_base, image_base + size_of_image)`.
+    let abs32_lo = 0x1_0000u64;
+    let abs32_hi = size_of_image as u64;
+    Some(ParsedBin { kind, va_lo, va_hi, abs32_lo, abs32_hi, tx, ro: rodata, eh: None, extra_cdc })
 }
 
 // Precomputed 256-entry fast-path lookup tables for x86-64 opcode decoding:
@@ -442,9 +524,15 @@ pub struct CanonicalElf {
     pub extra_cdc: Vec<(usize, usize)>,
 }
 
-/// Quick magic sniff to check if a file may be canonicalizable (ELF64 LE or Mach-O 64-bit ARM64).
+/// Quick magic sniff to check if a file may be canonicalizable (ELF64 LE, Mach-O 64-bit ARM64, or Windows PE32+).
 #[inline]
 pub fn is_canonicalizable_magic(head: &[u8]) -> bool {
+    if head.len() < 2 {
+        return false;
+    }
+    if &head[0..2] == b"MZ" {
+        return true;
+    }
     if head.len() < 4 {
         return false;
     }
@@ -669,10 +757,16 @@ pub fn try_canonicalize_elf_owned(data: Vec<u8>) -> Option<CanonicalElf> {
     if data.len() < (1 << 20) {
         return None;
     }
-    let pb = parse_elf64(&data).or_else(|| parse_macho_arm64(&data))?;
+    let pb = parse_elf64(&data)
+        .or_else(|| parse_macho_arm64(&data))
+        .or_else(|| parse_pe64(&data))?;
     let mut ce = match pb.kind {
-        BinKind::ElfX64 => canonicalize_x64_in_place(data, pb.va_lo, pb.va_hi, pb.tx, pb.ro)?,
-        BinKind::ElfArm64 | BinKind::MachoArm64 => canonicalize_arm64_in_place(data, pb.va_lo, pb.va_hi, pb.tx, pb.ro)?,
+        BinKind::ElfX64 | BinKind::PeX64 => {
+            canonicalize_x64_in_place(data, pb.va_lo, pb.va_hi, pb.abs32_lo, pb.abs32_hi, pb.tx, pb.ro)?
+        }
+        BinKind::ElfArm64 | BinKind::MachoArm64 | BinKind::PeArm64 => {
+            canonicalize_arm64_in_place(data, pb.va_lo, pb.va_hi, pb.tx, pb.ro)?
+        }
     };
     let mut extra = pb.extra_cdc;
     if let Some(eh) = pb.eh {
@@ -705,7 +799,15 @@ fn read_zigzag_byte_plane(buf: &[u8], n: usize, idx: usize) -> i32 {
     ((z >> 1) as i32) ^ -((z & 1) as i32)
 }
 
-fn canonicalize_x64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: BinSec, ro_opt: Option<BinSec>) -> Option<CanonicalElf> {
+fn canonicalize_x64_in_place(
+    mut body: Vec<u8>,
+    va_lo: u64,
+    va_hi: u64,
+    abs32_lo: u64,
+    abs32_hi: u64,
+    tx: BinSec,
+    ro_opt: Option<BinSec>,
+) -> Option<CanonicalElf> {
     let tx_off = tx.off as usize;
     let tx_sz = tx.size as usize;
     let tc = &mut body[tx_off..tx_off + tx_sz];
@@ -772,11 +874,12 @@ fn canonicalize_x64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: BinS
                 }
             }
         }
-        if va_lo < va_hi {
+        if abs32_lo < abs32_hi {
             for ao in [a1, a2].into_iter().flatten() {
                 if pos + ao + 4 <= tx_sz {
                     let val = u32::from_le_bytes(tc[pos + ao..pos + ao + 4].try_into().unwrap());
-                    if ((val as u64) >= va_lo && (val as u64) < va_hi) || val == ABS_SENTINEL32 {
+                    let in_va = abs32_hi <= 0x1_0000_0000 && (val as u64) >= abs32_lo && (val as u64) < abs32_hi;
+                    if in_va || val == ABS_SENTINEL32 {
                         abs_sb.push(val);
                         tc[pos + ao..pos + ao + 4].copy_from_slice(&ABS_SENTINEL32.to_le_bytes());
                     }
