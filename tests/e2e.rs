@@ -693,5 +693,120 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
     let fsz = fs::metadata(&arc).unwrap().len();
     assert!(upd_sz < fsz / 2, "expected XFORM_ELF_CANON diff to shrink shifted ELF (upd={upd_sz}, full={fsz})");
 
+    // Also test ECA2 ARM64 ELF64 multi-stripe canonicalization (B + BL + ADRP window=64 + SIMD LDR/STR + .rodata ptr64)
+    // across `c`, `verify`, `d`, HTTP Range `sync`, and `XFORM_ELF_CANON` `diff`/`apply`!
+    let make_big_arm64 = |shift_ins: usize| -> Vec<u8> {
+        let tx_off = 0x1000usize;
+        let tx_sz = 1_200_000usize; // > 2 x 512 KiB stripes!
+        let ro_off = tx_off + tx_sz;
+        let ro_sz = 600_000usize;
+        let shstr_off = ro_off + ro_sz;
+        let shstr = b"\0.text\0.rodata\0.shstrtab\0";
+        let shoff = (shstr_off + shstr.len() + 15) & !15;
+        let total = shoff + 4 * 64;
+        let mut b = vec![0u8; total];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; b[5] = 1; b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        b[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        b[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        b[58..60].copy_from_slice(&64u16.to_le_bytes());
+        b[60..62].copy_from_slice(&4u16.to_le_bytes());
+        b[62..64].copy_from_slice(&3u16.to_le_bytes());
+        let tx_va = 0x40_1000u64;
+        let ro_va = tx_va + tx_sz as u64;
+        let n_ins = tx_sz / 4;
+        for k in 0..shift_ins {
+            b[tx_off + k * 4..tx_off + k * 4 + 4].copy_from_slice(&0xD503_201Fu32.to_le_bytes()); // NOP
+        }
+        let mut x = 0x9E37_79B9u32;
+        let mut idx = shift_ins;
+        while idx + 40 < n_ins {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let put = |buf: &mut [u8], ii: usize, ins: u32| {
+                let o = tx_off + ii * 4;
+                buf[o..o + 4].copy_from_slice(&ins.to_le_bytes());
+            };
+            // 0: ADRP x8, target_page (in .rodata)
+            let pc0 = tx_va + (idx * 4) as u64;
+            let ro_tgt = ro_va + ((x & 0x7FFF) as u64) * 8 + (shift_ins * 4) as u64;
+            let imm21 = (((ro_tgt >> 12) as i64 - (pc0 >> 12) as i64) as u32) & 0x001F_FFFF;
+            let adrp = 0x9000_0008 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5);
+            put(&mut b, idx, adrp);
+            // 1..30: 29 deterministic ALU instructions (tests ADRP window > 16!)
+            for k in 1..30 {
+                let alu = 0x9100_0000 | (((x.wrapping_add(k as u32) & 0x7F) << 10)) | (1 << 5) | 2; // ADD x2, x1, #imm
+                put(&mut b, idx + k, alu);
+            }
+            // 30: SIMD LDR q8, [x8, #imm12] (Rd==Rn==8, bit26=1 -> MUST NOT invalidate x8!)
+            let lo12_a = (((ro_tgt >> 4) & 0xFFF) as u32) << 10;
+            put(&mut b, idx + 30, 0x3DC0_0108 | lo12_a);
+            // 31: ADD x9, x8, #imm12 (still sees live ADRP x8 after SIMD load!)
+            let lo12_b = ((ro_tgt & 0xFFF) as u32) << 10;
+            put(&mut b, idx + 31, 0x9100_0109 | lo12_b);
+            // 32: BL hot_target (call)
+            let pc32 = tx_va + ((idx + 32) * 4) as u64;
+            let bl_tgt = tx_va + ((x & 0xFF) as u64) * 160 + (shift_ins * 4) as u64;
+            let imm26_bl = (((bl_tgt >> 2) as i64 - (pc32 >> 2) as i64) as u32) & 0x03FF_FFFF;
+            put(&mut b, idx + 32, 0x9400_0000 | imm26_bl);
+            // 33: B local branch (+4 instructions)
+            put(&mut b, idx + 33, 0x1400_0004);
+            for k in 34..40 {
+                put(&mut b, idx + k, 0xD503_201F);
+            }
+            idx += 40;
+        }
+        for i in (0..ro_sz).step_by(32) {
+            let ptr = tx_va + ((i as u64) & 0xFFFF) + (shift_ins * 4) as u64;
+            b[ro_off + i..ro_off + i + 8].copy_from_slice(&ptr.to_le_bytes());
+            b[ro_off + i + 8..ro_off + i + 32].copy_from_slice(b"ARM64_ECA2_RODATA_CONST!");
+        }
+        b[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+        let mut put_sh = |idx: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            let o = shoff + idx * 64;
+            b[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&ty.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&flags.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&sz.to_le_bytes());
+        };
+        put_sh(1, 1, 1, 6, tx_va, tx_off as u64, tx_sz as u64);
+        put_sh(2, 7, 1, 2, ro_va, ro_off as u64, ro_sz as u64);
+        put_sh(3, 15, 3, 0, 0, shstr_off as u64, shstr.len() as u64);
+        b
+    };
+
+    let a1 = td.join("arm64_v1");
+    let a2 = td.join("arm64_v2");
+    fs::create_dir_all(&a1).unwrap();
+    fs::create_dir_all(&a2).unwrap();
+    fs::write(a1.join("libarm.so"), make_big_arm64(0)).unwrap();
+    fs::write(a2.join("libarm.so"), make_big_arm64(64)).unwrap();
+
+    let arm_arc = td.join("arm64_v2.cpk");
+    assert!(Command::new(bin())
+        .args(["--cdc=16", "--dict-chunks", "-b512", "-l9", "-t2", "c"])
+        .arg(&a2).arg(&arm_arc).status().unwrap().success());
+    assert!(Command::new(bin()).args(["-t2", "verify"]).arg(&arm_arc).status().unwrap().success());
+    let arm_out_d = td.join("arm_out_d");
+    assert!(Command::new(bin()).args(["-t2", "--atomic", "d"]).arg(&arm_arc).arg(&arm_out_d).status().unwrap().success());
+    assert_eq!(dir_snapshot(&arm_out_d), dir_snapshot(&a2));
+
+    let (arm_port, _arm_bs, _, arm_stop) = start_range_server(arm_arc.clone());
+    let arm_out_s = td.join("arm_out_s");
+    assert!(Command::new(bin())
+        .args(["-t2", "--base"]).arg(&a1)
+        .args(["--atomic", "sync", &format!("http://127.0.0.1:{arm_port}/arm64_v2.cpk")])
+        .arg(&arm_out_s).status().unwrap().success());
+    arm_stop.store(true, Ordering::Relaxed);
+    assert_eq!(dir_snapshot(&arm_out_s), dir_snapshot(&a2));
+
+    let arm_upd = td.join("arm_diff.cpk");
+    assert!(Command::new(bin()).args(["-l9", "-t2", "diff"]).arg(&a1).arg(&a2).arg(&arm_upd).status().unwrap().success());
+    let arm_out_a = td.join("arm_out_a");
+    assert!(Command::new(bin()).args(["-t2", "--atomic", "apply"]).arg(&a1).arg(&arm_upd).arg(&arm_out_a).status().unwrap().success());
+    assert_eq!(dir_snapshot(&arm_out_a), dir_snapshot(&a2));
+
     let _ = fs::remove_dir_all(&td);
 }

@@ -145,7 +145,14 @@ Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `s
   - 64-byte header: 8 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size, nr, na, np]`
   - Followed by `rel32_targets: u32[nr]`, `abs32_origs: u32[na]`, `ptr64_origs: u64[np]`.
   - Sentinels (v1 & v2): `ABS_SENTINEL32 = 0x00400001`, `ABS_SENTINEL64 = 0x0000000000400001`.
-- **ARM64 ELF64 / Mach-O 64-bit (`sideband[0..4] == "ECA1"`):**
+- **ARM64 ELF64 / Mach-O 64-bit v2 (`sideband[0..4] == "ECA2"`, current default):**
+  - 68-byte header: `magic[4] = "ECA2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 5 × `u32` = `[n_bl, n_b, n_adrp, n_lo12, n_ptr]`
+  - Followed by:
+    - `bl_targets: u32[n_bl]` (`BL` 26-bit PC-rel → absolute target word address)
+    - `b_planes: [u8; 4 * n_b]` (`B` 26-bit signed `imm26` → zigzag `u32` → 4 byte planes)
+    - `adrp_pages: u32[n_adrp]`, `lo12_imms: u16[n_lo12]`, `ptr64_origs: u64[n_ptr]`.
+  - `ADRP` tracking window = 64 instructions per register (`0..=30`), invalidated only on GPR writes (`(ins & 0x0400_0000) == 0 && Rd == Rn`) so SIMD/FP loads (`LDR qN/dN/sN, [xN, #imm12]`) do not prematurely clobber the base page register.
+- **ARM64 ELF64 / Mach-O 64-bit v1 (legacy v0.1.0 compatibility, `sideband[0..4] == "ECA1"`):**
   - 64-byte header: `magic[4] = "ECA1"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 4 × `u32` = `[n_bl, n_adrp, n_lo12, n_ptr]`
   - Followed by `bl_targets: u32[n_bl]`, `adrp_pages: u32[n_adrp]`, `lo12_imms: u16[n_lo12]`, `ptr64_origs: u64[n_ptr]`.
   - `ADRP` tracking window = 16 instructions per register (`0..=30`), invalidated if `Rd == Rn`.

@@ -24,7 +24,9 @@ use anyhow::{bail, Result};
 const ABS_SENTINEL32: u32 = 0x0040_0001;
 const ABS_SENTINEL64: u64 = 0x0000_0000_0040_0001;
 const MAGIC_ARM64_SB: &[u8; 4] = b"ECA1";
+const MAGIC_ARM64_V2_SB: &[u8; 4] = b"ECA2";
 const MAGIC_X64_V2_SB: &[u8; 4] = b"ECX2";
+const ARM64_V2_ADRP_WIN: u8 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelKind {
@@ -504,7 +506,8 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
     let tx_sz = tx.size as usize;
     let tc = &mut body[tx_off..tx_off + tx_sz];
 
-    let mut bl_sb: Vec<u32> = Vec::with_capacity(tx_sz / 32);
+    let mut bl_sb: Vec<u32> = Vec::with_capacity(tx_sz / 48);
+    let mut b_sb: Vec<i32> = Vec::with_capacity(tx_sz / 64);
     let mut adrp_sb: Vec<u32> = Vec::with_capacity(tx_sz / 32);
     let mut lo12_sb: Vec<u16> = Vec::with_capacity(tx_sz / 32);
 
@@ -521,8 +524,14 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
 
         if (ins & 0x7C00_0000) == 0x1400_0000 {
             let imm26 = (((ins & 0x03FF_FFFF) as i32) << 6) >> 6;
-            let tgt_word = ((pc >> 2) as i64).wrapping_add(imm26 as i64) as u32;
-            bl_sb.push(tgt_word);
+            if (ins & 0x8000_0000) != 0 {
+                // BL (call): store absolute target word address (high frequency reuse across calls)
+                let tgt_word = ((pc >> 2) as i64).wrapping_add(imm26 as i64) as u32;
+                bl_sb.push(tgt_word);
+            } else {
+                // B (branch/tail-jump): store signed PC-relative imm26 (zigzag byte-planed in ECA2)
+                b_sb.push(imm26);
+            }
             let masked = ins & 0xFC00_0000;
             tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
         } else if let Some(rd) = arm64_adrp_rd(ins) {
@@ -534,15 +543,16 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
             let masked = ins & 0x9F00_001F;
             tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
             if rd < 31 {
-                adrp_age[rd as usize] = 16;
+                adrp_age[rd as usize] = ARM64_V2_ADRP_WIN;
             }
         } else if let Some((rn, imm12)) = arm64_is_page_lo12(ins) {
             if rn < 31 && adrp_age[rn as usize] > 0 {
                 lo12_sb.push(imm12);
                 let masked = ins & !(0xFFF << 10);
                 tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
+                let is_simd = (ins & 0x0400_0000) != 0;
                 let rd = (ins & 31) as u8;
-                if rd == rn {
+                if !is_simd && rd == rn {
                     adrp_age[rn as usize] = 0;
                 }
             }
@@ -570,16 +580,30 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
         (0, 0)
     };
 
-    let mut sb = Vec::with_capacity(64 + bl_sb.len() * 4 + adrp_sb.len() * 4 + lo12_sb.len() * 2 + ptr_sb.len() * 8);
-    sb.extend_from_slice(MAGIC_ARM64_SB);
+    // ECA2 sideband header (68 bytes):
+    //   magic="ECA2"(4B), flags=0(4B), tx_addr(8B), tx_off(8B), tx_size(8B), ro_off(8B), ro_size(8B),
+    //   n_bl(4B), n_b(4B), n_adrp(4B), n_lo12(4B), n_ptr(4B)
+    // Followed by:
+    //   bl_targets(u32[]), zigzag_byte_planes(b_imm26: i32[]), adrp_pages(u32[]), lo12_imms(u16[]), ptr64(u64[])
+    let mut sb = Vec::with_capacity(
+        68 + (bl_sb.len() + b_sb.len() + adrp_sb.len()) * 4 + lo12_sb.len() * 2 + ptr_sb.len() * 8,
+    );
+    sb.extend_from_slice(MAGIC_ARM64_V2_SB);
     sb.extend_from_slice(&0u32.to_le_bytes());
     for v in [tx.addr, tx.off, tx.size, ro_off, ro_sz] {
         sb.extend_from_slice(&v.to_le_bytes());
     }
-    for v in [bl_sb.len() as u32, adrp_sb.len() as u32, lo12_sb.len() as u32, ptr_sb.len() as u32] {
+    for v in [
+        bl_sb.len() as u32,
+        b_sb.len() as u32,
+        adrp_sb.len() as u32,
+        lo12_sb.len() as u32,
+        ptr_sb.len() as u32,
+    ] {
         sb.extend_from_slice(&v.to_le_bytes());
     }
     for v in bl_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    push_zigzag_byte_planes(&mut sb, &b_sb);
     for v in adrp_sb { sb.extend_from_slice(&v.to_le_bytes()); }
     for v in lo12_sb { sb.extend_from_slice(&v.to_le_bytes()); }
     for v in ptr_sb { sb.extend_from_slice(&v.to_le_bytes()); }
@@ -599,7 +623,9 @@ pub fn reconstruct_elf(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     if sideband.len() < 64 {
         bail!("truncated binary canonicalization sideband");
     }
-    if &sideband[0..4] == MAGIC_ARM64_SB {
+    if &sideband[0..4] == MAGIC_ARM64_V2_SB {
+        reconstruct_arm64_v2(body, sideband)
+    } else if &sideband[0..4] == MAGIC_ARM64_SB {
         reconstruct_arm64(body, sideband)
     } else if &sideband[0..4] == MAGIC_X64_V2_SB {
         reconstruct_x64_v2(body, sideband)
@@ -897,6 +923,121 @@ fn reconstruct_arm64(body: &mut [u8], sideband: &[u8]) -> Result<()> {
         }
         if ip != n_ptr {
             bail!("ARM64 ptr64 count mismatch ({ip}/{n_ptr})");
+        }
+    }
+    Ok(())
+}
+
+fn reconstruct_arm64_v2(body: &mut [u8], sideband: &[u8]) -> Result<()> {
+    if sideband.len() < 68 {
+        bail!("truncated ECA2 sideband");
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(sideband[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(sideband[o..o + 4].try_into().unwrap()) as usize;
+    let tx_addr = u64_at(8);
+    let tx_off = u64_at(16) as usize;
+    let tx_sz = u64_at(24) as usize;
+    let ro_off = u64_at(32) as usize;
+    let ro_sz = u64_at(40) as usize;
+    let n_bl = u32_at(48);
+    let n_b = u32_at(52);
+    let n_adrp = u32_at(56);
+    let n_lo12 = u32_at(60);
+    let n_ptr = u32_at(64);
+
+    let off_bl = 68usize;
+    let off_b = off_bl.checked_add(n_bl.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?;
+    let off_adrp = off_b.checked_add(n_b.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?;
+    let off_lo12 = off_adrp.checked_add(n_adrp.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?;
+    let off_ptr = off_lo12.checked_add(n_lo12.checked_mul(2).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?;
+    let expected = off_ptr.checked_add(n_ptr.checked_mul(8).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?).ok_or_else(|| anyhow::anyhow!("ECA2 overflow"))?;
+    if sideband.len() != expected {
+        bail!("ECA2 sideband length mismatch ({} != {expected})", sideband.len());
+    }
+    if tx_off.saturating_add(tx_sz) > body.len() || ro_off.saturating_add(ro_sz) > body.len() {
+        bail!("ECA2 section bounds exceed canonical body");
+    }
+
+    let bl_b = &sideband[off_bl..off_b];
+    let b_planes = &sideband[off_b..off_adrp];
+    let adrp_b = &sideband[off_adrp..off_lo12];
+    let lo12_b = &sideband[off_lo12..off_ptr];
+    let ptr_b = &sideband[off_ptr..expected];
+
+    let tc = &mut body[tx_off..tx_off + tx_sz];
+    let (mut ibl, mut ib, mut iad, mut ilo) = (0usize, 0usize, 0usize, 0usize);
+    let mut adrp_age = [0u8; 32];
+    let n_ins = tx_sz / 4;
+
+    for idx in 0..n_ins {
+        let o = idx * 4;
+        let ins = u32::from_le_bytes(tc[o..o + 4].try_into().unwrap());
+        let pc = tx_addr.wrapping_add(o as u64);
+
+        for a in &mut adrp_age {
+            if *a > 0 { *a -= 1; }
+        }
+
+        if (ins & 0x7C00_0000) == 0x1400_0000 {
+            let imm26 = if (ins & 0x8000_0000) != 0 {
+                if ibl >= n_bl { bail!("ECA2 bl sideband underrun"); }
+                let tgt_word = u32::from_le_bytes(bl_b[ibl * 4..ibl * 4 + 4].try_into().unwrap());
+                ibl += 1;
+                ((tgt_word as i64).wrapping_sub((pc >> 2) as i64) as u32) & 0x03FF_FFFF
+            } else {
+                if ib >= n_b { bail!("ECA2 b sideband underrun"); }
+                let rel = read_zigzag_byte_plane(b_planes, n_b, ib);
+                ib += 1;
+                (rel as u32) & 0x03FF_FFFF
+            };
+            let orig = (ins & 0xFC00_0000) | imm26;
+            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+        } else if let Some(rd) = arm64_adrp_rd(ins) {
+            if iad >= n_adrp { bail!("ECA2 adrp sideband underrun"); }
+            let tgt_page = u32::from_le_bytes(adrp_b[iad * 4..iad * 4 + 4].try_into().unwrap());
+            iad += 1;
+            let imm21 = ((tgt_page as i64).wrapping_sub((pc >> 12) as i64) as u32) & 0x001F_FFFF;
+            let immlo = (imm21 & 3) << 29;
+            let immhi = ((imm21 >> 2) & 0x7FFFF) << 5;
+            let orig = (ins & 0x9F00_001F) | immlo | immhi;
+            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            if rd < 31 {
+                adrp_age[rd as usize] = ARM64_V2_ADRP_WIN;
+            }
+        } else if let Some((rn, _)) = arm64_is_page_lo12(ins) {
+            if rn < 31 && adrp_age[rn as usize] > 0 {
+                if ilo >= n_lo12 { bail!("ECA2 lo12 sideband underrun"); }
+                let imm12 = u16::from_le_bytes(lo12_b[ilo * 2..ilo * 2 + 2].try_into().unwrap()) as u32;
+                ilo += 1;
+                let orig = (ins & !(0xFFF << 10)) | ((imm12 & 0xFFF) << 10);
+                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                let is_simd = (ins & 0x0400_0000) != 0;
+                let rd = (ins & 31) as u8;
+                if !is_simd && rd == rn {
+                    adrp_age[rn as usize] = 0;
+                }
+            }
+        }
+    }
+    if ibl != n_bl || ib != n_b || iad != n_adrp || ilo != n_lo12 {
+        bail!("ECA2 sideband count mismatch (bl {ibl}/{n_bl}, b {ib}/{n_b}, adrp {iad}/{n_adrp}, lo12 {ilo}/{n_lo12})");
+    }
+
+    if n_ptr > 0 && ro_sz >= 8 {
+        let rc = &mut body[ro_off..ro_off + ro_sz];
+        let mut ip = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= ro_sz {
+            let cur = u64::from_le_bytes(rc[i..i + 8].try_into().unwrap());
+            if cur == ABS_SENTINEL64 {
+                if ip >= n_ptr { bail!("ECA2 ptr64 sideband underrun"); }
+                rc[i..i + 8].copy_from_slice(&ptr_b[ip * 8..ip * 8 + 8]);
+                ip += 1;
+            }
+            i += 8;
+        }
+        if ip != n_ptr {
+            bail!("ECA2 ptr64 count mismatch ({ip}/{n_ptr})");
         }
     }
     Ok(())
