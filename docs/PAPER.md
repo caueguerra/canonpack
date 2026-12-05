@@ -2,20 +2,21 @@
 
 **Authors:** Caue Guerra (with experimental implementation in [`canonpack`](https://github.com/caueguerra/canonpack))
 **Date:** December 2026
-**Status:** Technical Report & Implementation Evaluation (`v0.1.0`, format `CPX5`)
+**Status:** Technical Report & Implementation Evaluation (`v0.1.1`, format `CPX5`)
 
 ---
 
 ## Abstract
 
-Software distribution today is split between two incompatible models: **static full archives** (`tar.zst`, `tar.xz`) that force clients to redownload unchanged binaries on every update, and **pairwise binary deltas** (`bsdiff`, `courgette`, `zucchini`, `zstd --patch-from`) that require an $O(N)$ matrix of server-side diff files and a cached client copy of the prior archive. Content-defined chunking (CDC) over HTTP Range requests (`casync`, `desync`, OCI `zstd:chunked`) promises version-independent incremental sync from a single static release file, but **breaks down on compiled executables**: when a single function shifts by 64 bytes, thousands of relative branches and address immediates change across the binary, collapsing raw FastCDC chunk reuse on `.text` to 0–6%.
+Software distribution today is split between two incompatible models: **static full archives** (`tar.zst`, `tar.xz`) that force clients to redownload unchanged binaries on every update, and **pairwise binary deltas** (`bsdiff`, `courgette`, `zucchini`, `zstd --patch-from`) that require an $O(N)$ matrix of server-side diff files and a cached client copy of the prior archive. Content-defined chunking (CDC) over HTTP Range requests (`casync`, `desync`, OCI `zstd:chunked`) promises version-independent incremental sync from a single static release file, but **breaks down on compiled executables**: when a single function shifts by 64 bytes, thousands of relative branches, unwind records, and address immediates change across the binary, collapsing raw FastCDC chunk reuse on `.text` to 0–6% and inflating full-archive size when chunks are compressed independently.
 
-We present **`canonpack`**, a single-file content-addressed archive and HTTP Range sync engine that combines two ideas:
+We present **`canonpack`**, a single-file content-addressed archive, HTTP Range sync engine, and zero-cache delta distributor combining three ideas:
 
-1. **Stateless, 100% bijective address-invariant binary canonicalization** for ELF64 (x86-64 and ARM64) and Mach-O 64-bit ARM64 executables applied *prior* to FastCDC chunking, paired with compact exact-recovery sidebands.
-2. **Hybrid per-section trained dictionary zones**, compressing canonical `.text` and `.rodata` chunks independently with per-section 112 KiB Zstd dictionaries (eliminating block amplification on HTTP Range fetches) while packing low-reuse linker metadata and sidebands into solid 8 MiB blocks.
+1. **Stateless, 100% bijective address-invariant binary canonicalization** for ELF64 (x86-64 `ECX3`, ARM64 `ECA2`), Mach-O 64-bit ARM64 (`ECA2`), and DWARF `.eh_frame` unwind tables (`EHF1`), applied *prior* to FastCDC chunking with compact exact-recovery sidebands. On x86-64, keeping intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`, ~94% of branches) verbatim in `.text` while sentinel-masking only far/cold-split branches (`>= 32 KiB`) shrinks sidebands by >58% with zero loss of `.text` chunk reuse.
+2. **Zero-overhead Per-Stripe Predecessor Self-Dictionaries (`FLAG_STRIPE_PREFIX`)**, compressing independent 1-chunk FastCDC blocks across `768 KiB` stripes using up to `6 MiB` of preceding canonical bytes from the same section as a Zstd raw-prefix dictionary (`ZSTD_CDict` / `ZSTD_DCtx_refPrefix`). This eliminates both block amplification on HTTP Range fetches *and* the 10–20% full-archive size penalty of independent chunk compression, with 0 bytes of embedded dictionary overhead.
+3. **RFC 9110 `multipart/byteranges` HTTP batching** (with automatic single-range keep-alive fallback for S3/CDNs) paired with **canonical zero-cache deltas (`XFORM_ELF_CANON`)** for workloads dominated by non-ELF serialized formats.
 
-Evaluated on real stripped Arch Linux packages (`archive.archlinux.org`), **`canonpack` single-file HTTP Range sync beats pairwise cached-tar `zstd -9 --patch-from` on both `llvm-libs` (13.78 MB vs. 21.09 MB; -68.3% vs. the 43.46 MB `.pkg.tar.zst`) and `nodejs` (4.74 MB vs. 5.02 MB; -72.3% vs. 17.08 MB)**—where raw FastCDC transferred 46.98 MB (+8.1% worse) and 15.20 MB (-11.0%), respectively. On modular SDKs (`.NET 8.0.400 → 8.0.402`), the same container cuts first-install size by 11.8% and Linux extraction time by 2.4× (1.40 GB/s) versus `tar.zst -19`, while delivering 81–91% smaller HTTP Range updates (including skipped versions) and 98.9% smaller zero-cache explicit deltas. We also document where the technique does *not* win—notably serialized compiler metadata (`.rmeta`/`.rlib` in `rust`) and register/branch-reordered ARM64 builds—and show how explicit zero-cache installed-tree `diff`/`apply` covers those cases cleanly.
+Evaluated on real stripped Arch Linux packages (`archive.archlinux.org`), **one static `canonpack` `.cpk` file now beats Arch Linux's official `.pkg.tar.zst` on *both* first-install full size (`43.26 MB` vs. `43.46 MB` on `llvm-libs`, `-0.5%`; `16.92 MB` vs. `17.08 MB` on `nodejs`, `-0.9%`) *and* version-independent incremental HTTP Range updates**: `llvm-libs` drops to **`7.65 MB`** (**-82.4% vs. Arch**, **7.5× less than `desync`**, **6 reqs / 1.42 s** at 40 ms WAN RTT vs. `desync`'s `57.21 MB` / `6,780 reqs` / `75.7 s`), skipped-version `llvm-libs 23.1.3 → 23.1.5` drops to **`8.77 MB`** (**-79.8%**), and `nodejs` drops to **`2.53 MB`** (**-85.2% vs. Arch**, **7.4× less than `desync`**, **3 reqs / 0.61 s**)—beating pairwise cached-tar `zstd -9 --patch-from` (`21.09 MB` / `5.02 MB`) by **2.0–2.8×** with zero server-side diffs. On ARM64 Node.js (`v22.14 → v22.15`), single-file sync cuts downloads by **54.2%** on Linux ELF (`13.96 MB`) and **57.9%** on Apple Silicon Mach-O (`10.84 MB`). On modular SDKs (`.NET 8.0.400 → 8.0.402`), the same container cuts first-install size by 11.8% and Linux extraction time by 2.4× (1.40 GB/s) versus `tar.zst -19`, while delivering 81–91% smaller HTTP Range updates. We also document where stateless CDC does *not* win—specifically Rust `.rmeta` (`LazyValue` file offsets) and `.rlib` (83% bit-packed `.llvmbc` LLVM bitcode)—and show that canonical zero-cache `diff`/`apply` (`XFORM_ELF_CANON`) cuts `rust 1.99.0 → 1.99.1` to **`19.07 MB`** (**-77.3% vs. Arch**, **3.1× smaller than cached-tar `zstd --patch-from`**), `llvm-libs` to **`3.08 MB`** (`-92.9%`), and `nodejs` to **`0.73 MB`** (`-95.7%`).
 
 ---
 
@@ -49,59 +50,72 @@ On stripped Arch Linux `llvm-libs 23.1.4-1 → 23.1.5-1` (172.9 MB raw across fo
 
 Rather than matching two versions on a build server (as in Courgette or Zucchini), `canonpack` canonicalizes each executable **independently and statelessly** into two streams: a **canonical body** (identical length to the original binary, with shifting address operands neutralized) and a **recovery sideband** (the exact removed operands). Because canonicalization depends *only* on the binary itself, a client holding *any* older installed version can run the exact same stateless transform locally to recover matching chunk hashes.
 
-#### ELF64 x86-64 (`e_machine == 62`)
+#### ELF64 x86-64 (`e_machine == 62`, `ECX3`)
 An early surprise in our experiments was that masking only relative branch/RIP-relative displacements (`E8`/`E9` `CALL`/`JMP`, `0F 80..8F` `Jcc`, and `ModRM mod=00 rm=101`) barely improved `.text` reuse on non-PIE `bin/node` (**6.02% → 8.51%**). Inspecting differing same-size functions revealed **185,260 absolute 32-bit virtual addresses** embedded in instructions such as `MOV esi, imm32` (`BE`), `PUSH imm32` (`68`), `MOV r/m, imm32` (`C7`), and `SIB`/`disp32` memory operands.
 
-Our x86-64 canonicalizer (`src/elf_canon.rs`) uses a compact, deterministic instruction-length and operand-offset decoder covering legacy prefixes, REX, 2/3-byte VEX, 1/2/3-byte opcodes, ModRM/SIB, and immediates:
+A second major finding emerged when dissecting `v0.1.0` (`ECX1`) sync traffic on `llvm-libs` (`13.80 MB`): **5.58 MB (40%)** of the sync download was the x86-64 sideband itself, dominated by 1.25M `Jcc` and 660K `JMP` instructions. Over **94%** of those branches are *intra-function* (`|rel32| < 32 KiB`) whose relative displacements never change when a function is unchanged; only ~5–8% are far cold-split (`.text.unlikely`) or tail-call jumps that shift across releases. Unconditionally moving all `JMP`/`Jcc` into the sideband forced every sync to redownload ~3.0 MB of unchanged intra-function branch offsets.
 
-1. **Relative 32-bit displacements (`rel32`):** Always zeroed in-place in `.text`; their resolved 32-bit absolute target `(va + ip + inst_len + rel32)` is appended to `rel32_sb`. Because masking is unconditional on instruction opcode/ModRM, the decoder needs zero extra metadata bits to locate them.
-2. **Absolute 32-bit addresses (`abs32`):** Any `imm32`/`disp32` operand whose value falls within the binary's loadable virtual address span `[va_lo, va_hi)` (or equals the reserved sentinel `ABS_SENTINEL32 = 0x00400001`) is replaced in-place with `ABS_SENTINEL32`, and its original value is pushed to `abs32_sb`. Escaping literal occurrences of the sentinel guarantees **100% bijectivity without an auxiliary bitmap**.
-3. **Read-only 64-bit pointers (`.rodata`):** Every 8-byte aligned `u64` in `.rodata` falling in `[va_lo, va_hi)` (or equal to `ABS_SENTINEL64 = 0x0000000000400001`) is replaced with `ABS_SENTINEL64` and saved to `ptr64_sb`.
+Our `ECX3` x86-64 canonicalizer (`src/elf_canon.rs`) resolves both issues with a deterministic instruction-length and operand-offset decoder covering legacy prefixes, REX, 2/3-byte VEX, 1/2/3-byte opcodes, ModRM/SIB, and immediates:
 
-**Impact on `bin/node` (36.05 MB `.text`):**
-- Adding `abs32` masking jumped `.text` FastCDC reuse **13×**: from **6.02% → 77.78%** at 16 KiB average chunks (**80.93%** at 8 KiB).
-- Compressed missing `.text` bytes dropped **81.7%** (`11.06 MB → 2.02 MB`).
-- Even for a full first-time download, canonical `.text` + sidebands compressed **11.6% smaller** than raw `.text` at `zstd -19` (`10.31 MB` vs. `11.65 MB`).
-- Bit-exact round-trip was verified across all 36.05 MB of `.text` and 52.69 MB of `.rodata`.
+1. **`CALL` (`0xE8`) and RIP-relative `ModRM` (`mod=00 rm=101`):** Always zeroed in-place in `.text`; their resolved 32-bit absolute targets `(va + ip + inst_len + rel32)` are written to two separate homogeneous sideband streams (`call_sb`, `rip_sb`).
+2. **Near-branch preservation + sentinel-masked far `JMP`/`Jcc` (`0xE9`, `0x0F 0x80..8F`):** Intra-function branches with `|rel32| < 32 KiB` remain **verbatim inside `.text`** (zero sideband bytes, 100% reused whenever the enclosing `.text` chunk matches). Far/cold-split/tail-call branches with `|rel32| >= 32 KiB` (or literal occurrences of `FAR_BR_SENTINEL32 = 0x7FFF_FFFF`) are replaced in-place with `FAR_BR_SENTINEL32` and their absolute targets pushed to `far_jmp_sb` / `far_jcc_sb`.
+3. **Absolute 32-bit addresses (`abs32`):** Any `imm32`/`disp32` operand whose value falls within `[va_lo, va_hi)` (or equals `ABS_SENTINEL32 = 0x00400001`) is replaced in-place with `ABS_SENTINEL32`, with the original pushed to `abs32_sb`.
+4. **Read-only 64-bit pointers (`.rodata`):** Every 8-byte aligned `u64` in `.rodata` falling in `[va_lo, va_hi)` (or equal to `ABS_SENTINEL64 = 0x0000000000400001`) is replaced with `ABS_SENTINEL64` and saved to `ptr64_sb`.
 
-#### ELF64 ARM64 (`e_machine == 183`) and Mach-O 64-bit ARM64 (`0xfeedfacf` / `0x0100000c`)
-ARM64 instructions are fixed 32-bit width, allowing exact instruction boundaries with no disassembler synchronization risk. Our ARM64 canonicalizer masks:
+**Impact:**
+- On `Node.js v22.14 → v22.15` (`36.05 MB` `.text`), adding `abs32` masking jumped `.text` FastCDC reuse **13×** (`6.02% → 77.78%` at 16 KiB).
+- Upgrading from `ECX1` → `ECX3` cut the `libLLVM.so.23.1` sideband from **`5.58 MB → 1.73 MB`** (core) and `nodejs` from **`2.00 MB → 0.79 MB`**, with **zero loss** of `.text` 16 KiB FastCDC reuse (`93.4%` on `llvm-libs`, `98.5%` on `nodejs`). Legacy `ECX1` and `ECX2` decoders remain supported for backward compatibility.
 
-1. **Branch targets (`B`/`BL`, 26-bit PC-relative):** Zeroes `imm26`, storing the absolute word target `(pc >> 2) + imm26` in `bl_sb`.
-2. **Page addresses (`ADRP`, 21-bit page-relative):** Zeroes `immhi`/`immlo`, storing the absolute 4 KiB page `(pc >> 12) + imm21` in `adrp_sb`.
-3. **Paired page offsets (`ADD` imm12 / unsigned-offset `LDR`/`STR`):** Tracks a 16-instruction per-register age window after each `ADRP Rd`. Any subsequent `ADD`/`LDR`/`STR` using `Rn == Rd` has its 12-bit page offset zeroed and saved to `lo12_sb`. Because tracking depends solely on unmasked opcode/register bits, forward and inverse passes execute identically.
+#### ELF64 ARM64 (`e_machine == 183`) and Mach-O 64-bit ARM64 (`0xfeedfacf` / `0x0100000c`, `ECA2`)
+ARM64 instructions are fixed 32-bit width, allowing exact instruction boundaries with no disassembler synchronization risk. Forensic ablation on Linux ARM64 Node.js and Apple Silicon Mach-O Node.js / `libLLVM` drove `ECA2`:
+
+1. **Split `BL` vs. `B` targets (26-bit PC-relative):** Both zero `imm26` in `.text`, but `BL` calls store absolute target word addresses `(pc >> 2) + imm26` in `bl_sb` (high-frequency hot functions), whereas `B` branches store signed `imm26` displacements in `b_sb` encoded as **zigzag byte planes**—cutting ARM64 sidebands by **~20%** across Linux and macOS.
+2. **Page addresses (`ADRP`, 21-bit page-relative) with 64-instruction SIMD-safe tracking:** Zeroes `immhi`/`immlo`, storing the absolute 4 KiB page `(pc >> 12) + imm21` in `adrp_sb`. Widening the per-register age window from `16 → 64` instructions and invalidating `adrp_age[rn]` only on GPR writes (`(ins & 0x0400_0000) == 0 && Rd == Rn`)—so SIMD/FP loads (`LDR qN/dN, [xN, #imm12]`) do not clobber the GPR page base—lifted `.text` 16 KiB reuse from **`60.0% → 68.4%`** on Linux ARM64 Node.js and **`72.2% → 75.0%`** on Mach-O ARM64 Node.js.
+3. **Paired page offsets (`ADD` imm12 / unsigned-offset `LDR`/`STR`):** Any instruction referencing an active `ADRP` register has its 12-bit page offset zeroed and saved to `lo12_sb`.
 4. **Aligned 64-bit pointers** in `.rodata` (ELF) or `__TEXT,__const` (Mach-O) via `ABS_SENTINEL64`.
+5. **Ablation-rejected branches:** Masking local `B.cond`/`CBZ`/`TBZ` and `ADR`/`LDR_lit` was tested and explicitly rejected—it added `+0.5–0.7 MB` of sideband bytes while regressing Node.js sync size by `+0.4 MB`. Legacy `ECA1` remains decoded for `v0.1.0` golden compatibility.
 
-### 2.2 Eliminating Block Amplification: Hybrid Per-Section Trained Dictionary Zones
+#### Lossless DWARF `.eh_frame` FDE Canonicalization (`EHF1`)
+In stripped Linux ELF binaries, `.eh_frame` unwind tables are the single largest non-code section (`6.14 MB` raw / `1.96 MB` compressed on `llvm-libs`; `3.36 MB` / `0.98 MB` on `nodejs`; `4.44 MB` / `1.10 MB` on Linux ARM64 Node.js) and achieve **0.0% raw FastCDC reuse** because every Frame Description Entry (FDE) embeds a 4-byte back-offset `cie_id` and a 4-byte PC-relative `pc_begin` into `.text`.
 
-Packing 16 KiB FastCDC chunks into standard 256 KiB–1 MiB Zstd blocks introduces severe **block amplification**: if one 16 KiB chunk changes inside a 512 KiB block, the client must download all 512 KiB. On `bin/node`, packing canonical chunks into 256 KiB blocks inflated sync traffic by ~6 MB over the true missing-chunk sum.
+`EHF1` validates `.eh_frame` (`>= 64 KiB`) read-only first, then canonicalizes in-place:
+1. Replaces each FDE's back-offset `cie_id` with an invariant 1-based CIE index (`1, 2, ...`).
+2. For CIEs with 4-byte PC-relative `pc_begin` (`0x03`/`0x0B` low nibble in the `'R'` augmentation), zeroes `pc_begin` in-place and records monotonic `abs_pc` deltas as zigzag byte planes in a self-delimited `"EHF1"` trailer appended to the binary's sideband (`0.18 MB` on `llvm-libs`, `0.10 MB` on `nodejs`).
+3. Places canonical `.eh_frame` into Per-Stripe CDC (Zone 2), recovering **`93.3%`** of `.eh_frame` on `llvm-libs` (`-1.66 MB` sync), **`100.0%`** on `nodejs` (`-0.98 MB` sync), and **`68.6%`** on Linux ARM64 Node.js (`-0.70 MB` sync), while also shrinking full solid size (`1.96 → 1.39 MB` on `llvm-libs`).
 
-Conversely, compressing every 16 KiB chunk independently without a dictionary hurts compression ratio—especially on low-reuse linker metadata (`.strtab`, `.dynstr`, `.symtab`, `.eh_frame`), where independent 16 KiB chunks ballooned from `5.80 MB` (solid) to `9.19 MB`.
+### 2.2 Zero-Overhead Per-Stripe Predecessor Self-Dictionaries (`FLAG_STRIPE_PREFIX`)
 
-`canonpack --dict-chunks` resolves both sides with a **hybrid zone layout**:
+Packing 16 KiB FastCDC chunks into standard 256 KiB–1 MiB Zstd blocks causes severe **block amplification**. Conversely, compressing every 16 KiB chunk independently with a 112 KiB trained Zstd dictionary (our `v0.1.0` design) solved block amplification but paid a **+11.7% to +20.2% full-archive size penalty** vs. Arch's solid `.pkg.tar.zst` (`48.56 MB` vs. `43.46 MB` on `llvm-libs`; `20.53 MB` vs. `17.08 MB` on `nodejs`), because 112 KiB cannot capture multi-megabyte repetitive code/string locality (especially in `.rodata`).
 
-- **Zone 1 (canonical `.text`) and Zone 2 (canonical `.rodata` / `__const`):** Chunked with normalized FastCDC (default 16 KiB average) and stored as **independent 1-chunk blocks**, each compressed with a **per-section 112 KiB Zstd dictionary** trained via `ZDICT_trainFromBuffer` on an 8 MiB stride sample of that section. Prepared `EncoderDictionary`/`DecoderDictionary` handles keep parallel encode and decode fast, and each missing chunk is fetchable with **zero block amplification**.
-- **Zone 3 (all other ELF sections + recovery sidebands):** Packed into **solid 8 MiB blocks** (no dictionary overhead, full cross-string compression).
-- **Zone 0 (non-ELF files):** Packed into standard locality-sorted blocks (`1 MiB` for CDC sync, `8 MiB` for first-install archives), sorted by `(category, lower_basename, rel_path)` so near-duplicate binaries across subdirectories share the same compression window.
+`v0.1.1` eliminates that tradeoff completely with **Per-Stripe Predecessor Self-Dictionaries (`FLAG_STRIPE_PREFIX`)**:
 
-### 2.3 Single-File HTTP Range Sync & CoW Materialization
+- **Zone 1 (canonical `.text`) and Zone 2 (canonical `.rodata`/`__const`, canonical `.eh_frame`, large `.dynstr` / `__TEXT,__cstring` `>= 512 KiB`, and large GNU `ar` `.a` static archives `>= 512 KiB`):** Cut with normalized FastCDC (default 16 KiB average) and stored as **independent 1-chunk blocks** (zero block amplification). Chunks within each section are grouped into **`768 KiB` stripes**.
+  - Stripe `0` uses a small 64 KiB fallback trained dictionary (`FLAG_DICTS`) when needed.
+  - Every stripe `j >= 1` builds **one** `ZSTD_CDict` from up to **`6 MiB`** of preceding canonical bytes `[stripe_start - 6 MiB .. stripe_start)` in the same section, recording a 16-byte `BlockPrefixRef { entry_idx, pref_off, pref_len }` per block in the compressed manifest.
+  - **Zero dictionary bytes** are stored in the archive; encoding builds only one `CDict` per `768 KiB` stripe (~40–50 chunks) in parallel; decoding attaches `pref_buf` in $O(1)$ via `ZSTD_DCtx_refPrefix` and decodes all chunks within a stripe in parallel!
+  - During HTTP Range `sync`, all missing remote blocks are fetched concurrently first; because preceding bytes are already materialized on disk (from local canonical hits and earlier stripes), stripes decode cleanly in ascending order with zero extra HTTP fetches.
+  - *(Note: We also tested RFC 8878 formatted `ZDICT_finalizeDictionary` headers to share Huffman/FSE tables across 16 KiB chunks, but ablation showed a `-0.6%` to `-0.8%` regression vs. raw-content prefixes because per-chunk adaptive entropy tables beat static stripe-wide tables.)*
+- **Zone 3 (remaining low-reuse ELF linker sections + recovery sidebands):** Packed into **solid 8 MiB blocks**.
+- **Zone 0 (non-ELF files):** Packed into standard locality-sorted blocks (`1 MiB` for CDC sync, `8 MiB` for first-install archives), sorted by `(category, lower_basename, rel_path)`.
 
-A `CPX5` archive places its 64-byte header, compressed manifest, embedded dictionaries, block table, and optional 100-byte Ed25519 signature contiguously at offset `0`. During `canonpack sync --base <old_dir> <url> <out_dir>`:
+### 2.3 Single-File HTTP Range Sync, RFC 9110 Multi-Range Batching & CoW Materialization
 
-1. The client fetches offset `0..64`, then the contiguous metadata+signature region in **2 small HTTP Range requests** (~100–400 KB).
+A `CPX5` archive places its 64-byte header, compressed manifest, block table, and optional 100-byte Ed25519 signature contiguously at offset `0`. During `canonpack sync --base <old_dir> <url> <out_dir>`:
+
+1. The client prefetches `0..64 KiB` in a single request (1 RTT when metadata fits, 2 RTTs otherwise) to read header + manifest + block table + signature.
 2. If `--pubkey` is provided, the **Ed25519 signature** over `BLAKE3("CPX5-ED25519-V1\0" || header || manifest || delta_table || block_table)` is verified *before* trusting any block offset, chunk hash, or path.
-3. The client indexes `<old_dir>` locally: whole files are hashed with SIMD `BLAKE3` (reused instantaneously via OS copy-on-write reflinks: `clonefile` on APFS, `FICLONE` on Btrfs/XFS), while large ELF/Mach-O binaries are canonicalized in-place one at a time (keeping peak RSS near 1× the largest binary) to index canonical chunks.
-4. Needed remote blocks are coalesced across tiny gaps (`<= 8 KiB` in dict mode, `<= 16 KiB` otherwise, capped at `8 MiB` per span) and fetched in parallel via HTTP `206 Partial Content`.
-5. Every chunk is verified against its `BLAKE3` hash on decode; canonical binaries are reconstructed in-place and verified against their full-file `BLAKE3`; `--atomic` stages everything in a sibling temp directory and swaps atomically into `<out_dir>`.
+3. The client indexes `<old_dir>` locally: whole files are hashed with SIMD `BLAKE3` (reused instantaneously via OS copy-on-write reflinks: `clonefile` on APFS, `FICLONE` on Btrfs/XFS), while large ELF/Mach-O binaries are canonicalized in-place one at a time (keeping peak RSS near 1× the largest binary) to index canonical `.text`, `.rodata`, `.eh_frame`, and large string sections.
+4. Needed remote blocks are coalesced across tiny gaps (`<= 8 KiB` in dict/stripe mode, `<= 16 KiB` otherwise, capped at `8 MiB` per span) and batched into **RFC 9110 `multipart/byteranges`** requests (up to 64 disjoint spans / 4 MiB per request). Servers that reject multi-range (e.g., S3 returning `200`/`501`) trigger automatic fallback to concurrent keep-alive single-range GETs.
+5. Every chunk is verified against its `BLAKE3` hash on decode; stripe-prefixed chunks decode in ascending stripe order against materialized predecessor slices; canonical binaries are reconstructed in-place (`reconstruct_elf`) and verified against their full-file `BLAKE3`; `--atomic` stages everything in a sibling temp directory and swaps atomically into `<out_dir>`.
 
-### 2.4 Zero-Cache Installed-Tree Delta Mode (`diff` / `apply`)
+### 2.4 Canonical Zero-Cache Installed-Tree Delta Mode (`diff` / `apply`, `XFORM_ELF_CANON`)
 
 For workloads dominated by non-ELF serialized formats (e.g., Rust `.rmeta`/`.rlib`) or where minimum patch size outweighs single-file hosting, `canonpack diff` produces an explicit delta archive requiring **no cached tarball on the client**:
 
 1. Matches exact files anywhere in `old_dir` by `BLAKE3` (reusing renamed files across versioned directories).
 2. Matches changed files `>= 64 KiB` to unambiguous counterparts via exact path, then normalized path replacing both dotted versions (`8.0.401 → {v}`) and build-hash suffixes (`librustc_driver-972b46a09083d334.so → librustc_driver-{h}.so`), then unambiguous basename.
-3. Encodes matched files as independent `8 MiB` chunks using `ZSTD_CCtx_refPrefix` (with per-chunk x86-64 BCJ on ELF binaries), falling back to literal storage unless `(delta + 256) <= 0.80 * standalone`.
-4. `apply` verifies the entire installed base tree's `BLAKE3` fingerprint *before* creating `<out_dir>`, preventing partial writes on mismatched versions.
+3. **Canonical binary deltas (`XFORM_ELF_CANON = 2`):** Paired `>= 1 MiB` ELF64/Mach-O binaries are canonicalized into `(canon_body, sideband)` (`ECX3`/`ECA2` + `EHF1`) before running parallel `8 MiB` `ZSTD_CCtx_refPrefix` deltas on `body` and `sideband` separately—respecting `-l1..-l22` (fast `-l9` or ultra-compact `-l19`). Non-ELF files use standard `8 MiB` chunked prefix-deltas, falling back to literal storage unless `(delta + 256) <= 0.80 * standalone`.
+4. `apply` verifies the entire installed base tree's `BLAKE3` fingerprint *before* creating `<out_dir>`, streams canonical binaries sequentially across files (parallel across chunks) to keep peak RSS bounded, and verifies every output file's `BLAKE3`.
 
 ---
 
@@ -123,18 +137,19 @@ We downloaded real consecutive **and skipped-version** Arch Linux x86-64 package
 
 We compared directly against **`desync` v1.1.5** (the production Go implementation of `casync`, configured with 16 KiB average chunks `-m 4:16:64` and local seed index over HTTP), pairwise cached-tar `zstd -9 --long=29 --patch-from`, and official `.pkg.tar.zst`—at both `0 ms` loopback and `40 ms` simulated WAN RTT:
 
-| Package Transition | Official `.pkg.tar.zst` | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | **`canonpack --dict-chunks` Multi-Range HTTP Sync (1 file)** | **`canonpack diff`/`apply` (zero cache)** |
-|---|---:|---:|---:|---:|---:|
-| **`llvm-libs` `23.1.4 → 23.1.5`** | 43.46 MB | 57.21 MB *(6,780 reqs; 2.89 s / **75.7 s @ 40 ms**)* | 21.09 MB | **13.80 MB** (**-68.2%**, **8 reqs**; 1.29 s / **1.51 s @ 40 ms**) | **11.00 MB** (**-74.7%**, 0.35 s, 20.3 MiB) |
-| **`llvm-libs` `23.1.3 → 23.1.5` (SKIP)** | 43.46 MB | 57.40 MB *(6,815 reqs; 1.73 s / **75.9 s @ 40 ms**)* | 21.93 MB | **14.69 MB** (**-66.2%**, **9 reqs**; 1.33 s / **1.48 s @ 40 ms**) | **10.91 MB** (**-74.9%**, 0.34 s, 20.3 MiB) |
-| **`nodejs` `26.8.1 → 26.8.2`** | 17.08 MB | 18.70 MB *(2,299 reqs; 0.59 s / **25.7 s @ 40 ms**)* | 5.02 MB | **4.74 MB** (**-72.2%**, **4 reqs**; 0.47 s / **0.65 s @ 40 ms**) | **1.87 MB** (**-89.1%**, 0.15 s, 19.8 MiB) |
-| **`rust` `1.99.0 → 1.99.1`** | 83.84 MB | — *(raw CDC: 96.37 MB)* | 58.23 MB | 85.61 MB (+2.1%, 376 reqs) | **39.48 MB** (**-52.9%**, 0.29 s, 108.8 MiB) |
+| Package Transition | Official `.pkg.tar.zst` | **`canonpack` Full (1 file)** | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | **`canonpack --dict-chunks` Multi-Range HTTP Sync (1 file)** | **`canonpack diff`/`apply` (`-l9` / `-l19`, zero cache)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **`llvm-libs` `23.1.4 → 23.1.5`** | 43.46 MB | **43.26 MB** (**-0.5%**) | 57.21 MB *(6,780 reqs; **75.7 s @ 40 ms**)* | 21.09 MB | **7.65 MB** (**-82.4%**, **6 reqs**; **1.42 s @ 40 ms**, 218.6 MiB) | **3.86 MB** (**-91.1%**, 0.64 s) / **3.08 MB** (**-92.9%**) |
+| **`llvm-libs` `23.1.3 → 23.1.5` (SKIP)** | 43.46 MB | **43.26 MB** (**-0.5%**) | 57.40 MB *(6,815 reqs; **75.9 s @ 40 ms**)* | 21.93 MB | **8.77 MB** (**-79.8%**, **7 reqs**; **1.45 s @ 40 ms**, 227.1 MiB) | **4.12 MB** (**-90.5%**, 0.67 s) / **3.20 MB** (**-92.6%**) |
+| **`nodejs` `26.8.1 → 26.8.2`** | 17.08 MB | **16.92 MB** (**-0.9%**) | 18.70 MB *(2,299 reqs; **25.7 s @ 40 ms**)* | 5.02 MB | **2.53 MB** (**-85.2%**, **3 reqs**; **0.61 s @ 40 ms**, 88.2 MiB) | **0.89 MB** (**-94.8%**, 0.26 s) / **0.73 MB** (**-95.7%**) |
+| **`rust` `1.99.0 → 1.99.1`** | 83.84 MB | 87.98 MB | — *(raw CDC: 96.37 MB)* | 58.23 MB | 77.93 MB (-7.0%, 19 reqs) | **26.35 MB** (**-68.6%**) / **19.07 MB** (**-77.3%**, **3.1× smaller than cached-tar patch**) |
 
 **Key findings:**
-1. **4× less bandwidth and 40–50× faster over 40 ms WAN than `desync`:** On `llvm-libs` (both consecutive and skipped-version), `desync` transferred **57.2–57.4 MB across ~6,800 HTTP requests** (taking **75.7–75.9 s** at 40 ms RTT)—32% *more* than downloading Arch's full 43.46 MB tarball—because raw chunking cannot survive ELF address shifts. `canonpack --dict-chunks` transferred **13.80–14.69 MB in 8–9 multi-range HTTP requests** (**1.48–1.51 s** at 40 ms RTT), beating even pairwise cached-tar `zstd -9 --patch-from` (`21.09–21.93 MB`) by >7 MB with zero server-side diffs.
-2. **Multi-range batching impact over WAN:** On `llvm-libs` at 40 ms RTT, RFC 9110 `multipart/byteranges` cut HTTP requests from **228 → 8** and wall time **2.9×** (`4.33 s → 1.51 s`); on `nodejs`, requests dropped **37 → 4** and wall time **3.2×** (`2.10 s → 0.65 s`). On servers that reject multi-range (e.g. S3 returning `501`/`200`), `canonpack` automatically falls back to concurrent keep-alive single-range GETs.
-3. **Zero-cache explicit delta covers non-ELF metadata (`rust`):** Hex-hash filename normalization (`librustc_driver-<hex>.so`, `libcore-<hex>.rmeta`) cut `rust` explicit `diff` from `84.51 MB → 39.48 MB` (-52.9% vs. Arch, -32.2% vs. cached-tar `zstd --patch-from`).
-4. **In-place RSS reduction:** Streaming canonical base binaries one at a time reduced `llvm-libs` sync peak RSS from **378.8 MiB → 211–221 MiB**.
+1. **No first-install penalty:** One single `--cdc=16 --dict-chunks` `.cpk` archive beats Arch's solid `.pkg.tar.zst` on first-install size (`-0.5%` on `llvm-libs`, `-0.9%` on `nodejs`) while serving incremental HTTP Range updates from the exact same immutable file.
+2. **6.5–7.5× less bandwidth and 40–50× faster over 40 ms WAN than `desync`:** On `llvm-libs` (both consecutive and skipped-version), `desync` transferred **57.2–57.4 MB across ~6,800 HTTP requests** (taking **75.7–75.9 s** at 40 ms RTT)—32% *more* than downloading Arch's full 43.46 MB tarball—because raw chunking cannot survive ELF address shifts. `canonpack --dict-chunks` transferred **7.65–8.77 MB in 6–7 multi-range HTTP requests** (**1.42–1.45 s** at 40 ms RTT), beating pairwise cached-tar `zstd -9 --patch-from` (`21.09–21.93 MB`) by **2.5–2.8×** with zero server-side diffs.
+3. **Multi-range batching impact over WAN:** On `llvm-libs` at 40 ms RTT, RFC 9110 `multipart/byteranges` cut HTTP requests from **242 → 6** and wall time **3.1×** (`4.42 s → 1.42 s`); on `nodejs`, requests dropped **37 → 3** and wall time **3.7×** (`2.23 s → 0.61 s`). On servers that reject multi-range (e.g. S3), `canonpack` automatically falls back to concurrent keep-alive single-range GETs.
+4. **Why `rust` resists stateless CDC—and how `XFORM_ELF_CANON` `diff` cracks it:** Byte-level anatomy of Arch `rust 1.99.0 → 1.99.1` revealed that `.rlib` (`35.2 MB`) is **83% bit-packed LLVM bitcode** (`.llvmbc = 29.1 MB`, only `1.3 MB` `.text`), `.rmeta` (`112.9 MB`) embeds dense absolute `LazyValue` file offsets that cascade by `+6..+18 B` across all `68 MB` of `libcore.rmeta` (leaving `10.5%` stateless 16K CDC reuse), and `librustc_driver-*.so` suffers heavy LTO/CGU function reordering (`81.0%` function-level match vs. `23.4%` 16K CDC). Adding Per-Stripe CDC for `.a` static archives (`17.1 MB`) brought single-file `sync` down to `77.93 MB` (`-7.0%` vs. Arch), while `XFORM_ELF_CANON` explicit `diff`/`apply` (with hex-hash filename normalization and unclamped `-l19`) shrank the patch to **`19.07 MB`** (**-77.3% vs. Arch**, **3.1× smaller than cached-tar `zstd --patch-from`**).
+5. **In-place RSS reduction:** Streaming canonical base binaries one at a time keeps `llvm-libs` sync peak RSS at **218–227 MiB** (vs. `378.8 MiB` naive) and `nodejs` at **88 MiB**.
 
 ### 3.2 Modular Multi-File SDKs (`.NET 8.0.400 → 8.0.401 → 8.0.402`, 579.2 MB, 4,631 files)
 
@@ -150,20 +165,20 @@ Measured on Linux aarch64 static musl (7 vCPU VM, Ed25519 verified + `--reflink 
 
 Intra-archive exact deduplication (`527` duplicate files, `48.35 MB` raw) plus `(category, basename, rel_path)` locality sorting cut first-install archive size by **18.1 MB** (`153.40 → 135.32 MB`) while parallel block decoding with `BLAKE3` extracted at **1.40 GB/s**.
 
-### 3.3 Unstripped Monolithic & ARM64 Binaries (Boundary Conditions)
+### 3.3 ARM64 Linux, Apple Silicon Mach-O & Unstripped Binaries (Boundary Conditions)
 
-Testing unstripped upstream releases and ARM64 binaries exposed important limits:
+Testing unstripped upstream releases and ARM64 ELF/Mach-O binaries demonstrates both the gains from `ECA2` + `EHF1` + Per-Stripe string sections and the remaining boundary conditions:
 
-| Workload | Raw Size | `zstd -19` | Pairwise `zstd -9 --patch-from` | Raw FastCDC HTTP Sync | **`canonpack --dict-chunks` HTTP Sync** |
-|---|---:|---:|---:|---:|---:|
-| Upstream `Node.js 22.14 → 22.15` (x86-64, *unstripped*, 4,807 files) | 185.7 MB | 33.41 MB | ~14.2 MB | 27.24 MB | **17.75–17.88 MB** (`-34.8%` vs. raw CDC) |
-| Upstream `Node.js 22.14 → 22.15` `bin/node` (Linux ARM64, *unstripped*) | 118.3 MB | 30.50 MB | 12.39 MB | 23.94–25.26 MB | **19.82 MB** (`-21.5%` vs. raw 16K CDC) |
-| Homebrew `libLLVM.23.1.dylib` `23.1.5 → 23.1.6` (macOS ARM64 Mach-O) | 169.3 MB | 39.53 MB | 22.09 MB | 40.10 MB | **35.61 MB** (`-11.2%` vs. raw CDC) |
+| Workload | Raw Size | `zstd -19` | `canonpack` Full (`--dict-chunks`) | Raw FastCDC HTTP Sync | **`canonpack` Multi-Range Sync (`ECA2`+`EHF1`)** | **`canonpack diff -l9` / `-l19`** |
+|---|---:|---:|---:|---:|---:|---:|
+| Upstream `Node.js 22.14 → 22.15` `bin/node` (Linux ARM64 ELF, *unstripped*) | 118.3 MB | 30.50 MB | 31.40 MB | 23.94–25.26 MB | **13.96 MB** (**-54.2% vs. `zstd -19`**, 6 reqs) | **8.96 MB** / **7.53 MB** (**-75.3%**) |
+| Upstream `Node.js 22.14 → 22.15` `bin/node` (Apple Silicon Mach-O ARM64) | 109.4 MB | 25.77 MB | 26.78 MB | ~23 MB | **10.84 MB** (**-57.9% vs. `zstd -19`**, 5 reqs) | **8.36 MB** / **7.50 MB** (**-70.9%**) |
+| Homebrew `libLLVM.23.1.dylib` `23.1.5 → 23.1.6` (Apple Silicon Mach-O ARM64) | 169.3 MB | 39.53 MB | 40.41 MB | 40.10 MB | **30.37 MB** (**-23.2% vs. `zstd -19`**, 9 reqs) | **6.40 MB** / **5.35 MB** (**-86.5%**) |
 
-**Why these three trailed stripped Arch x86-64:**
-1. **Unstripped linker metadata:** Upstream `bin/node` ships `32.5 MB` of unstripped `.strtab`, `.dynstr`, `.symtab`, `.dynsym`, `.eh_frame`, and DWARF debug sections (`5.80 MB` solid zstd-19) plus `2.33 MB` of address sidebands, creating an ~8.1 MB non-reusable floor. Stripped distro packages remove `.symtab`/`.strtab`/`.debug_*`.
-2. **ARM64 compiler codegen churn (`libLLVM` Mach-O):** Even after masking `B`/`BL`/`ADRP`+`lo12` (which lifted 8 KiB `__text` reuse from **0.00% → 17.37%**), inspecting mismatching instruction anchors showed that `B.cond`/`CBZ`/`TBZ` conditional branch displacements and register-allocator choices (`MOV`/`ADD` register indices) accounted for the majority of remaining differences across the 23.1.5 → 23.1.6 rebuild.
-3. **Full-archive density tradeoff:** Independent 16 KiB dictionary chunks add ~8–12% overhead to the *full* archive size compared to solid `zstd -19` (e.g., `llvm-libs` 48.56 MB vs. 43.46 MB). When most downloads are updates (rolling Linux distros, CI caches), saving 68–72% per update pays that back immediately; for first-install-only archives, `-b8 --elf-canon` is *smaller* than solid `tar.zst -19` (`33.07 MB` vs. `33.41 MB` on Node.js).
+**What drove the ARM64 improvement—and what limits remain:**
+1. **`ECA2` + `EHF1` + `__cstring`/`.dynstr`:** Widening `ADRP` tracking (`16 → 64`, SIMD-safe), splitting `BL`/`B` sidebands, canonicalizing `.eh_frame`, and placing `__TEXT,__cstring`/`.dynstr` in Per-Stripe CDC cut Linux ARM64 Node.js sync from `19.82 → 13.96 MB` (`-29.6%` further) and Apple Silicon Mach-O `libLLVM` sync from `35.61 → 30.37 MB`.
+2. **Unstripped linker metadata:** Upstream `Node.js` Linux ARM64 ships `20+ MB` of unstripped `.symtab`, `.strtab`, and `.debug_*` sections that do not appear in stripped distro packages, creating a ~5 MB non-reusable floor on single-file sync.
+3. **Compiler codegen churn on Mach-O `libLLVM`:** Even after `ECA2` (`__text` 16K reuse `0.1% → 20.0%`), `B.cond`/`CBZ`/`TBZ` branch offsets and register-allocator choices account for most remaining mismatches across the `23.1.5 → 23.1.6` rebuild; `XFORM_ELF_CANON` `diff -l19` still compresses the full `169.3 MB` dylib upgrade to **`5.35 MB`** (`-86.5%` vs. `zstd -19`).
 
 ---
 
@@ -187,9 +202,10 @@ Testing unstripped upstream releases and ARM64 binaries exposed important limits
 ## 6. Future Work
 
 1. **Native bare-metal Linux x86-64 & cold-cache timings** using `benchmarks/repro.py` (CI already validates static Linux x86-64 musl correctness).
-2. **PE/COFF (Windows x86-64/ARM64) canonicalization** and optional `.eh_frame`/`.dynsym` canonicalization for unstripped ELF binaries.
-3. **Streaming `canonpack mount <url>` (FUSE / EROFS)** exploiting `CPX5`'s byte-0 manifest and independent blocks for sub-second cold-start execution from remote archives.
-4. **Hardlinks, `mtime`, and xattr metadata** for drop-in Linux package manager integration.
+2. **PE/COFF (Windows x86-64/ARM64) canonicalization** and Mach-O `__DATA_CONST` chained-fixup canonicalization.
+3. **Section-by-section streaming local indexing** during `sync` (hashing `.text`, `.rodata`, `.eh_frame` sequentially without holding the entire binary in RAM) to further reduce peak sync RSS.
+4. **Streaming `canonpack mount <url>` (FUSE / EROFS)** exploiting `CPX5`'s byte-0 manifest and independent blocks for sub-second cold-start execution from remote archives.
+5. **Hardlinks, `mtime`, and xattr metadata** for drop-in Linux package manager integration.
 
 ---
 
