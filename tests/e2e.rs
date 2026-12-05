@@ -539,10 +539,35 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
         let tx_sz = 1_600_000usize;
         let ro_off = tx_off + tx_sz;
         let ro_sz = 800_000usize;
-        let shstr_off = ro_off + ro_sz;
-        let shstr = b"\0.text\0.rodata\0.shstrtab\0";
+        let tx_va = 0x40_1000u64;
+        let ro_va = tx_va + tx_sz as u64;
+        // Populate .eh_frame with a real DWARF CIE (version 1, "zR", enc=0x1B) + 2,500 FDE records (> 64 KiB)
+        // so EHF1 canonicalization + Per-Stripe .eh_frame CDC are exercised end-to-end!
+        let eh_off = ro_off + ro_sz;
+        let eh_va = ro_va + ro_sz as u64;
+        let mut eh = Vec::new();
+        // CIE (len=20, cie_id=0, ver=1, aug="zR\0", code_align=1, data_align=-8(0x78), ret_reg=16, aug_len=1, R=0x1B, pad)
+        let cie_body: [u8; 20] = [0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1B, 0x0C, 7, 8, 0x90, 1, 0, 0];
+        eh.extend_from_slice(&(cie_body.len() as u32).to_le_bytes());
+        eh.extend_from_slice(&cie_body);
+        for fi in 0..3200u32 {
+            let rec_pos = eh.len();
+            let cie_id = (rec_pos + 4) as u32;
+            let fde_pc = tx_va + (fi as u64) * 320 + shift_bytes as u64;
+            let pc_field_va = eh_va + (rec_pos + 8) as u64;
+            let pc_rel = (fde_pc as i64 - pc_field_va as i64) as i32;
+            eh.extend_from_slice(&20u32.to_le_bytes());
+            eh.extend_from_slice(&cie_id.to_le_bytes());
+            eh.extend_from_slice(&pc_rel.to_le_bytes());
+            eh.extend_from_slice(&320u32.to_le_bytes()); // pc_range
+            eh.extend_from_slice(&[0u8; 8]);             // aug_len=0 + CFA ops
+        }
+        eh.extend_from_slice(&0u32.to_le_bytes()); // terminator
+        let eh_sz = eh.len();
+        let shstr_off = eh_off + eh_sz;
+        let shstr = b"\0.text\0.rodata\0.eh_frame\0.shstrtab\0";
         let shoff = (shstr_off + shstr.len() + 15) & !15;
-        let total = shoff + 4 * 64;
+        let total = shoff + 5 * 64;
         let mut b = vec![0u8; total];
         b[0..4].copy_from_slice(b"\x7fELF");
         b[4] = 2; b[5] = 1; b[6] = 1;
@@ -550,12 +575,10 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
         b[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
         b[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
         b[58..60].copy_from_slice(&64u16.to_le_bytes());
-        b[60..62].copy_from_slice(&4u16.to_le_bytes());
-        b[62..64].copy_from_slice(&3u16.to_le_bytes());
-        // Populate .text with CALL (0xE8), JMP (0xE9), Jcc (0x0F 0x84), RIP-rel LEA (48 8D 05), and realistic ALU ops!
-        // Make only 1 in 4 blocks carry a unique CALL/RIP so the ECX2 sideband is small (~10% of full archive, like real binaries!).
-        let tx_va = 0x40_1000u64;
-        let ro_va = tx_va + tx_sz as u64;
+        b[60..62].copy_from_slice(&5u16.to_le_bytes());
+        b[62..64].copy_from_slice(&4u16.to_le_bytes());
+        b[eh_off..eh_off + eh_sz].copy_from_slice(&eh);
+        // Populate .text with CALL (0xE8), JMP (0xE9 near + far), Jcc (0x0F 0x84 near + far), RIP-rel LEA (48 8D 05), and safe ALU ops!
         for k in 0..shift_bytes {
             b[tx_off + k] = 0x90;
         }
@@ -569,12 +592,14 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
             b[p] = 0xE8;
             let rel = (tgt as i64 - (cur_va + 5) as i64) as i32;
             b[p + 1..p + 5].copy_from_slice(&rel.to_le_bytes());
-            // Jcc local branch (+48 bytes)
+            // Jcc: alternate near (+48B, stays in .text) and far (+80000B, sentinel-masked in ECX3!)
             b[p + 5] = 0x0F; b[p + 6] = 0x84;
-            b[p + 7..p + 11].copy_from_slice(&48i32.to_le_bytes());
-            // JMP local branch (-32 bytes)
+            let jcc_rel = if (x & 7) == 0 { 80_000i32 } else { 48i32 };
+            b[p + 7..p + 11].copy_from_slice(&jcc_rel.to_le_bytes());
+            // JMP: alternate near (-32B) and far (-90000B)
             b[p + 11] = 0xE9;
-            b[p + 12..p + 16].copy_from_slice(&(-32i32).to_le_bytes());
+            let jmp_rel = if (x & 7) == 1 { -90_000i32 } else { -32i32 };
+            b[p + 12..p + 16].copy_from_slice(&jmp_rel.to_le_bytes());
             // RIP-rel LEA rax, [rip + disp] -> .rodata
             b[p + 16..p + 19].copy_from_slice(&[0x48, 0x8D, 0x05]);
             let r_tgt = ro_va + ((x & 0x3FF) as u64) * 8;
@@ -623,7 +648,7 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
         b[po + 32..po + 40].copy_from_slice(&((tx_sz + ro_sz) as u64).to_le_bytes());
         b[po + 40..po + 48].copy_from_slice(&((tx_sz + ro_sz) as u64).to_le_bytes());
         b[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
-        // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.shstrtab
+        // Section headers: 0=NULL, 1=.text, 2=.rodata, 3=.eh_frame, 4=.shstrtab
         let mut put_sh = |idx: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
             let o = shoff + idx * 64;
             b[o..o + 4].copy_from_slice(&name.to_le_bytes());
@@ -635,7 +660,8 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
         };
         put_sh(1, 1, 1, 6, tx_va, tx_off as u64, tx_sz as u64);
         put_sh(2, 7, 1, 2, ro_va, ro_off as u64, ro_sz as u64);
-        put_sh(3, 15, 3, 0, 0, shstr_off as u64, shstr.len() as u64);
+        put_sh(3, 15, 1, 2, eh_va, eh_off as u64, eh_sz as u64);
+        put_sh(4, 25, 3, 0, 0, shstr_off as u64, shstr.len() as u64);
         b
     };
 

@@ -260,8 +260,8 @@ fn zstd_compress_with_cdict(raw: &[u8], cdict: &zstd::dict::EncoderDictionary<'_
     Ok(c.compress(raw)?)
 }
 
-const STRIPE_BYTES: usize = 512 * 1024;
-const STRIPE_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+const STRIPE_BYTES: usize = 768 * 1024;
+const STRIPE_PREFIX_BYTES: usize = 6 * 1024 * 1024;
 
 fn zstd_decompress_block(
     comp: &[u8],
@@ -411,9 +411,17 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                         if ce.ro_size > 0 {
                             special.push((ce.ro_off, ce.ro_off + ce.ro_size, 2));
                         }
+                        for &(eo, esz) in &ce.extra_cdc {
+                            if esz > 0 {
+                                special.push((eo, eo + esz, 2));
+                            }
+                        }
                         special.sort_by_key(|x| x.0);
                         let mut cur = 0usize;
                         for (s, end, z) in special {
+                            if s < cur {
+                                continue;
+                            }
                             if s > cur {
                                 segs.push((cur, s, 3));
                             }
@@ -1544,8 +1552,12 @@ pub fn sync_from_source(
                 if let Some(ce) = try_canonicalize_elf_owned(data) {
                     if use_cdc {
                         if arch.hdr.has_dicts() || arch.hdr.has_stripe_prefix() {
-                            for (s, sz) in [(ce.tx_off, ce.tx_size), (ce.ro_off, ce.ro_size)] {
-                                if sz > 0 {
+                            let mut seg_list: Vec<(usize, usize)> = Vec::with_capacity(2 + ce.extra_cdc.len());
+                            if ce.tx_size > 0 { seg_list.push((ce.tx_off, ce.tx_size)); }
+                            if ce.ro_size > 0 { seg_list.push((ce.ro_off, ce.ro_size)); }
+                            seg_list.extend_from_slice(&ce.extra_cdc);
+                            for (s, sz) in seg_list {
+                                if sz > 0 && s + sz <= ce.body.len() {
                                     for (ro, len) in chunk_ranges(&ce.body[s..s + sz], cdc_cfg) {
                                         let off = s + ro;
                                         let ch = *blake3::hash(&ce.body[off..off + len]).as_bytes();

@@ -133,14 +133,17 @@ Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice o
 
 Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `sideband` from `sideband_chunk_ids`, then applies the inverse transform selected by the first 4 bytes of `sideband`:
 
-- **x86-64 ELF64 v2 (`sideband[0..4] == "ECX2"`, current default):**
+- **x86-64 ELF64 v3 (`sideband[0..4] == "ECX3"`, current default):**
+  - 72-byte header: `magic[4] = "ECX3"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_far_jmp, n_far_jcc, n_abs, n_ptr]`
+  - Intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) stay verbatim in `.text` (0 sideband bytes); far/cold-split/tail-call `JMP`/`Jcc` (`|rel32| >= 32 KiB`, or literal sentinel `0x7FFF_FFFF`) are sentinel-masked in `.text` and stored as absolute targets `u32[n_far_jmp]` / `u32[n_far_jcc]`.
+  - Followed by `call_targets: u32[n_call]`, `rip_targets: u32[n_rip]`, `far_jmp_targets: u32[n_far_jmp]`, `far_jcc_targets: u32[n_far_jcc]`, `abs32_origs: u32[n_abs]`, `ptr64_origs: u64[n_ptr]`.
+- **x86-64 ELF64 v2 (`sideband[0..4] == "ECX2"`, legacy compatibility):**
   - 72-byte header: `magic[4] = "ECX2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_jmp, n_jcc, n_abs, n_ptr]`
-  - Followed by 6 homogeneous streams:
-    - `call_targets: u32[n_call]` (`0xE8` CALL absolute target VA)
-    - `rip_targets: u32[n_rip]` (ModRM RIP-relative absolute target VA)
-    - `jmp_planes: [u8; 4 * n_jmp]` (`0xE9` JMP raw signed `rel32` → zigzag `u32` → 4 byte planes `[b0..][b1..][b2..][b3..]`)
-    - `jcc_planes: [u8; 4 * n_jcc]` (`0x0F 0x80..0x8F` Jcc raw signed `rel32` → zigzag `u32` → 4 byte planes)
-    - `abs32_origs: u32[n_abs]`, `ptr64_origs: u64[n_ptr]`.
+  - Followed by `call_targets`, `rip_targets`, zigzag byte-planed `jmp_rel`/`jcc_rel`, `abs32`, `ptr64`.
+- **Optional `.eh_frame` FDE Canonicalization Trailer (`"EHF1"`):**
+  - When an ELF64 binary contains a valid `.eh_frame` (`>= 64 KiB`), FDE `cie_id` back-offsets are replaced in place with invariant 1-based CIE indices, 4-byte PC-relative `pc_begin` fields are zeroed, and an `"EHF1"` trailer is appended at EOF of `sideband`:
+    `magic="EHF1"(4B)`, `n_pc: u32`, `eh_addr: u64`, `eh_off: u64`, `eh_size: u64`, `zigzag_byte_planes(pc_deltas: i32[n_pc])`, `trailer_len: u32`, `magic="EHF1"(4B)`.
+  - On `reconstruct_elf`, the trailer is peeled and applied before dispatching the core `ECX*`/`ECA*` sideband.
 - **x86-64 ELF64 v1 (legacy v0.1.0 compatibility, no `"ECA1"`/`"ECX2"` prefix):**
   - 64-byte header: 8 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size, nr, na, np]`
   - Followed by `rel32_targets: u32[nr]`, `abs32_origs: u32[na]`, `ptr64_origs: u64[np]`.
