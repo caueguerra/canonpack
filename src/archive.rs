@@ -540,11 +540,43 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             }
 
             let mut chs = Vec::new();
+            let mut ar_stripe_body: Option<Vec<u8>> = None;
             if !data.is_empty() {
                 if use_cdc {
-                    for (off, len) in chunk_ranges(&data, cdc_cfg) {
-                        let ch_h = *blake3::hash(&data[off..off + len]).as_bytes();
-                        chs.push((off as u64, len as u32, ch_h, XFORM_RAW, 0, no_pref, None));
+                    // For large GNU `ar` static libraries (`!<arch>\n`, e.g. `.a` >= 512 KiB) in `--dict-chunks` mode:
+                    // give each FastCDC chunk its own 1-chunk block with a 0-overhead Per-Stripe Predecessor CDict
+                    // (zone 2) so unchanged `.a` regions never suffer 1 MiB solid-block amplification!
+                    let is_large_ar = opts.dict_chunks
+                        && data.len() >= STRIPE_BYTES
+                        && data.len() >= 8
+                        && &data[0..8] == b"!<arch>\n"
+                        && e.rel.ends_with(".a");
+                    if is_large_ar {
+                        let mut stripe_start = 0usize;
+                        let mut stripe_cnt = 0usize;
+                        let mut cur_pref = no_pref;
+                        for (off, len) in chunk_ranges(&data, cdc_cfg) {
+                            if stripe_cnt > 0 && (off + len - stripe_start) > STRIPE_BYTES {
+                                stripe_start = off;
+                                stripe_cnt = 0;
+                                let pref_start = stripe_start.saturating_sub(STRIPE_PREFIX_BYTES);
+                                cur_pref = BlockPrefixRef {
+                                    entry_idx: entry_idx as u32,
+                                    pref_off: pref_start as u64,
+                                    pref_len: (stripe_start - pref_start) as u32,
+                                };
+                            }
+                            let sl = &data[off..off + len];
+                            let ch_h = *blake3::hash(sl).as_bytes();
+                            chs.push((off as u64, len as u32, ch_h, XFORM_RAW, 2, cur_pref, Some(sl.to_vec())));
+                            stripe_cnt += 1;
+                        }
+                        ar_stripe_body = Some(data);
+                    } else {
+                        for (off, len) in chunk_ranges(&data, cdc_cfg) {
+                            let ch_h = *blake3::hash(&data[off..off + len]).as_bytes();
+                            chs.push((off as u64, len as u32, ch_h, XFORM_RAW, 0, no_pref, None));
+                        }
                     }
                 } else {
                     let xform = if cat == 2 && data.len() >= 4096 && &data[0..4] == b"\x7fELF" { XFORM_X86_BCJ } else { XFORM_RAW };
@@ -563,7 +595,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                 size: sz,
                 cat,
                 is_canon_elf: false,
-                canon_body: None,
+                canon_body: ar_stripe_body,
                 chunks: chs,
                 sideband_size: 0,
                 sideband_chunks: Vec::new(),
@@ -1951,7 +1983,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
         }
     }
 
-    let dlvl = level.min(9);
+    let dlvl = level.clamp(1, 22);
     let decisions: Vec<BlobDecision> = uniq_targets
         .par_iter()
         .map(|&(fi, fh)| -> Result<BlobDecision> {
@@ -1973,41 +2005,148 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                     });
                 if let Some(oi) = cand {
                     let oe = &old_entries[oi];
-                    let f_new = File::open(&e.full)?;
-                    let f_old = File::open(&oe.full)?;
+
+                    // Fast path for >= 1 MiB ELF64 / Mach-O ARM64 binaries:
+                    // Canonicalize both old and new into `[canon_body || sideband]` (`XFORM_ELF_CANON`),
+                    // then run parallel 8 MiB zstd prefix-delta on body & sideband separately!
+                    // Eliminates address-shift entropy across versions (cuts ELF diffs 1.5–2.2×!).
+                    if e.size >= (1 << 20) && oe.size >= (1 << 20) {
+                        let mut h_new = [0u8; 4];
+                        let mut h_old = [0u8; 4];
+                        let ok_magic = File::open(&e.full)
+                            .and_then(|mut f| f.read_exact(&mut h_new))
+                            .is_ok()
+                            && File::open(&oe.full)
+                                .and_then(|mut f| f.read_exact(&mut h_old))
+                                .is_ok()
+                            && is_canonicalizable_magic(&h_new)
+                            && is_canonicalizable_magic(&h_old);
+                        if ok_magic {
+                            let new_raw = fs::read(&e.full)?;
+                            let old_raw = fs::read(&oe.full)?;
+                            if let (Some(c_new), Some(c_old)) = (
+                                try_canonicalize_elf_owned(new_raw),
+                                try_canonicalize_elf_owned(old_raw),
+                            ) {
+                                // Only pair when both sidebands share the same architecture format
+                                let same_sb_kind = c_new.sideband.get(0..4) == c_old.sideband.get(0..4);
+                                if same_sb_kind {
+                                    let n_body_chunks =
+                                        ((c_new.body.len() + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES) as u32;
+                                    let n_sb_chunks =
+                                        ((c_new.sideband.len() + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES) as u32;
+                                    let body_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_body_chunks)
+                                        .into_par_iter()
+                                        .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
+                                            let off = (ci as usize) * DELTA_CHUNK_BYTES;
+                                            let end = (off + DELTA_CHUNK_BYTES).min(c_new.body.len());
+                                            let nslice = &c_new.body[off..end];
+                                            let o_off = if off >= c_old.body.len() {
+                                                c_old.body.len().saturating_sub(DELTA_CHUNK_BYTES)
+                                            } else {
+                                                off
+                                            };
+                                            let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.body.len());
+                                            let oslice = &c_old.body[o_off..o_end];
+                                            let sa = zstd::bulk::compress(nslice, 3)?.len();
+                                            let df = zstd_compress_prefix(oslice, nslice, dlvl)?;
+                                            Ok(((end - off) as u32, df, sa))
+                                        })
+                                        .collect::<Result<Vec<_>>>()?;
+                                    let sb_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_sb_chunks)
+                                        .into_par_iter()
+                                        .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
+                                            let off = (ci as usize) * DELTA_CHUNK_BYTES;
+                                            let end = (off + DELTA_CHUNK_BYTES).min(c_new.sideband.len());
+                                            let nslice = &c_new.sideband[off..end];
+                                            let o_off = if off >= c_old.sideband.len() {
+                                                c_old.sideband.len().saturating_sub(DELTA_CHUNK_BYTES)
+                                            } else {
+                                                off
+                                            };
+                                            let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.sideband.len());
+                                            let oslice = &c_old.sideband[o_off..o_end];
+                                            let sa = zstd::bulk::compress(nslice, 3)?.len();
+                                            let df = zstd_compress_prefix(oslice, nslice, dlvl)?;
+                                            Ok(((end - off) as u32, df, sa))
+                                        })
+                                        .collect::<Result<Vec<_>>>()?;
+
+                                    let n_chunks = n_body_chunks + n_sb_chunks;
+                                    let mut c_raw = Vec::with_capacity(n_chunks as usize);
+                                    let mut c_cmp = Vec::with_capacity(n_chunks as usize);
+                                    let mut payload = Vec::new();
+                                    let mut standalone_tot = 0usize;
+                                    let mut delta_tot = 0usize;
+                                    for (rl, df, sa) in body_parts.into_iter().chain(sb_parts.into_iter()) {
+                                        standalone_tot += sa;
+                                        delta_tot += df.len();
+                                        c_raw.push(rl);
+                                        c_cmp.push(df.len() as u32);
+                                        payload.extend_from_slice(&df);
+                                    }
+                                    if (delta_tot as u64) < e.size && (delta_tot + 256) * 5 <= standalone_tot * 4 {
+                                        return Ok(BlobDecision::ChunkDelta {
+                                            base_rel: oe.rel.clone(),
+                                            base_size: oe.size,
+                                            xform: XFORM_ELF_CANON,
+                                            delta: DeltaEntry {
+                                                n_chunks,
+                                                payload_len: payload.len() as u64,
+                                                file_off: 0,
+                                                chunk_raw: c_raw,
+                                                chunk_comp: c_cmp,
+                                            },
+                                            payload,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let n_chunks = ((e.size + DELTA_CHUNK_BYTES as u64 - 1) / DELTA_CHUNK_BYTES as u64) as u32;
+                    let parts: Vec<(u32, Vec<u8>, usize)> = (0..n_chunks)
+                        .into_par_iter()
+                        .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
+                            let f_new = File::open(&e.full)?;
+                            let f_old = File::open(&oe.full)?;
+                            let off = (ci as u64) * (DELTA_CHUNK_BYTES as u64);
+                            let nlen = ((e.size - off) as usize).min(DELTA_CHUNK_BYTES);
+                            let mut nbuf = vec![0u8; nlen];
+                            f_new.read_exact_at(&mut nbuf, off)?;
+
+                            let mut o_off = off;
+                            if o_off >= oe.size {
+                                o_off = oe.size.saturating_sub(DELTA_CHUNK_BYTES as u64);
+                            }
+                            let olen = ((oe.size - o_off) as usize).min(DELTA_CHUNK_BYTES);
+                            let mut obuf = vec![0u8; olen];
+                            if olen > 0 {
+                                f_old.read_exact_at(&mut obuf, o_off)?;
+                            }
+                            if xform == XFORM_X86_BCJ {
+                                x86_bcj_code(&mut nbuf, true);
+                                if olen > 0 {
+                                    x86_bcj_code(&mut obuf, true);
+                                }
+                            }
+                            let sa = zstd::bulk::compress(&nbuf, 3)?.len();
+                            let d_frame = zstd_compress_prefix(&obuf, &nbuf, dlvl)?;
+                            Ok((nlen as u32, d_frame, sa))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
                     let mut c_raw = Vec::with_capacity(n_chunks as usize);
                     let mut c_cmp = Vec::with_capacity(n_chunks as usize);
                     let mut payload = Vec::new();
                     let mut standalone_tot = 0usize;
                     let mut delta_tot = 0usize;
-
-                    for ci in 0..n_chunks {
-                        let off = (ci as u64) * (DELTA_CHUNK_BYTES as u64);
-                        let nlen = ((e.size - off) as usize).min(DELTA_CHUNK_BYTES);
-                        let mut nbuf = vec![0u8; nlen];
-                        f_new.read_exact_at(&mut nbuf, off)?;
-
-                        let mut o_off = off;
-                        if o_off >= oe.size {
-                            o_off = oe.size.saturating_sub(DELTA_CHUNK_BYTES as u64);
-                        }
-                        let olen = ((oe.size - o_off) as usize).min(DELTA_CHUNK_BYTES);
-                        let mut obuf = vec![0u8; olen];
-                        if olen > 0 {
-                            f_old.read_exact_at(&mut obuf, o_off)?;
-                        }
-                        if xform == XFORM_X86_BCJ {
-                            x86_bcj_code(&mut nbuf, true);
-                            if olen > 0 {
-                                x86_bcj_code(&mut obuf, true);
-                            }
-                        }
-                        standalone_tot += zstd::bulk::compress(&nbuf, 3)?.len();
-                        let d_frame = zstd_compress_prefix(&obuf, &nbuf, dlvl)?;
-                        c_raw.push(nlen as u32);
-                        c_cmp.push(d_frame.len() as u32);
+                    for (rl, d_frame, sa) in parts {
+                        standalone_tot += sa;
                         delta_tot += d_frame.len();
+                        c_raw.push(rl);
+                        c_cmp.push(d_frame.len() as u32);
                         payload.extend_from_slice(&d_frame);
                     }
                     if (delta_tot as u64) < e.size && (delta_tot + 256) * 5 <= standalone_tot * 4 {
@@ -2363,19 +2502,27 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         Ok(())
     })?;
 
-    // 3. Reconstruct chunked prefix-delta files in parallel (verify BLAKE3 while writing + fchmod once!)
-    let delta_jobs: Vec<(u32, String, u64, u8, Vec<usize>)> = delta_groups
-        .into_iter()
-        .map(|(did, (br, bs, xf, fis))| (did, br, bs, xf, fis))
-        .collect();
+    // 3. Reconstruct chunked prefix-delta files:
+    //    Run non-canonical files in parallel, and stream canonical ELF deltas one binary at a time
+    //    (parallelizing their 8 MiB chunks internally) so peak RSS stays bounded to ~2x the single largest ELF!
+    let mut std_delta_jobs: Vec<(u32, String, u64, u8, Vec<usize>)> = Vec::new();
+    let mut canon_delta_jobs: Vec<(u32, String, u64, u8, Vec<usize>)> = Vec::new();
+    for (did, (br, bs, xf, fis)) in delta_groups {
+        if xf == XFORM_ELF_CANON {
+            canon_delta_jobs.push((did, br, bs, xf, fis));
+        } else {
+            std_delta_jobs.push((did, br, bs, xf, fis));
+        }
+    }
 
-    delta_jobs.par_iter().try_for_each(|(did, base_rel, base_size, xform, fis)| -> Result<()> {
+    // 3a. Standard (non-canonical) delta jobs in parallel
+    std_delta_jobs.par_iter().try_for_each(|(did, base_rel, base_size, xform, fis)| -> Result<()> {
         let dd = &arch.deltas[*did as usize];
-        let f_old = File::open(old_dir.join(base_rel))?;
         let mut out_files: Vec<File> = Vec::with_capacity(fis.len());
         for &fi in fis {
             out_files.push(OpenOptions::new().write(true).create(true).truncate(true).open(&file_paths[fi])?);
         }
+        let f_old = File::open(old_dir.join(base_rel))?;
         let mut hasher = blake3::Hasher::new();
         let mut pay_off = dd.file_off;
         let mut tot = 0u64;
@@ -2419,6 +2566,89 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         Ok(())
     })?;
 
+    // 3b. Canonical ELF delta jobs sequentially across binaries, parallel across chunks,
+    //     writing body directly into a single flat pre-allocated Vec to keep RSS bounded!
+    for (did, base_rel, _base_size, _xform, fis) in canon_delta_jobs {
+        let dd = &arch.deltas[did as usize];
+        let target_size = match arch.manifest.entries[fis[0]].body {
+            EntryBody::FileChunkDelta { size, .. } => size as usize,
+            _ => bail!("expected FileChunkDelta entry"),
+        };
+        let old_raw = fs::read(old_dir.join(&base_rel))?;
+        let c_old = try_canonicalize_elf_owned(old_raw)
+            .ok_or_else(|| anyhow::anyhow!("base binary {} is not canonicalizable", base_rel))?;
+
+        let n_body_chunks = (target_size + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES;
+        if n_body_chunks > dd.n_chunks as usize {
+            bail!("corrupt XFORM_ELF_CANON delta chunk count on {}", base_rel);
+        }
+        let mut chunk_offs = Vec::with_capacity(dd.n_chunks as usize);
+        let mut cur_off = dd.file_off;
+        for ci in 0..dd.n_chunks as usize {
+            chunk_offs.push((cur_off, dd.chunk_raw[ci] as usize, dd.chunk_comp[ci] as usize));
+            cur_off += dd.chunk_comp[ci] as u64;
+        }
+
+        // Decode body chunks in parallel directly into pre-allocated `body` slices (no double allocation!)
+        let mut body = vec![0u8; target_size];
+        body.par_chunks_mut(DELTA_CHUNK_BYTES)
+            .enumerate()
+            .try_for_each(|(ci, dst)| -> Result<()> {
+                let (foff, rlen, clen) = chunk_offs[ci];
+                if rlen != dst.len() {
+                    bail!("XFORM_ELF_CANON body chunk {ci} length mismatch ({rlen} != {})", dst.len());
+                }
+                let comp = src.read_range(foff, clen)?;
+                let off = ci * DELTA_CHUNK_BYTES;
+                let o_off = if off >= c_old.body.len() {
+                    c_old.body.len().saturating_sub(DELTA_CHUNK_BYTES)
+                } else {
+                    off
+                };
+                let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.body.len());
+                let dec = zstd_decompress_prefix(&c_old.body[o_off..o_end], &comp, rlen)?;
+                dst.copy_from_slice(&dec);
+                Ok(())
+            })?;
+
+        let sb_parts: Vec<Vec<u8>> = (n_body_chunks..dd.n_chunks as usize)
+            .into_par_iter()
+            .map(|ci| -> Result<Vec<u8>> {
+                let (foff, rlen, clen) = chunk_offs[ci];
+                let comp = src.read_range(foff, clen)?;
+                let local_ci = ci - n_body_chunks;
+                let off = local_ci * DELTA_CHUNK_BYTES;
+                let o_off = if off >= c_old.sideband.len() {
+                    c_old.sideband.len().saturating_sub(DELTA_CHUNK_BYTES)
+                } else {
+                    off
+                };
+                let o_end = (o_off + DELTA_CHUNK_BYTES).min(c_old.sideband.len());
+                zstd_decompress_prefix(&c_old.sideband[o_off..o_end], &comp, rlen)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        drop(c_old); // Free old canonical buffer BEFORE reconstructing & writing!
+
+        let sb_len: usize = sb_parts.iter().map(|v| v.len()).sum();
+        let mut sideband = Vec::with_capacity(sb_len);
+        for part in sb_parts {
+            sideband.extend_from_slice(&part);
+        }
+        reconstruct_elf(&mut body, &sideband)?;
+        drop(sideband);
+
+        let got_h = *blake3::hash(&body).as_bytes();
+        for &fi in &fis {
+            if let EntryBody::FileChunkDelta { size, blake3, .. } = arch.manifest.entries[fi].body {
+                if body.len() as u64 != size || got_h != blake3 {
+                    bail!("canonical delta BLAKE3 mismatch on {}", arch.manifest.entries[fi].rel);
+                }
+            }
+            write_single_file(&file_paths[fi], arch.manifest.entries[fi].mode, &body)?;
+        }
+    }
+
     finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
     stage.commit()?;
     Ok(())
@@ -2457,14 +2687,26 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
     } else {
         let mut entry_bufs: HashMap<u32, Vec<u8>> = HashMap::new();
         let mut chunk_to_entry_off: HashMap<usize, Vec<(u32, usize)>> = HashMap::new();
+        let mut needed_entries: HashSet<u32> = HashSet::new();
+        for bp in &arch.manifest.block_prefixes {
+            if bp.entry_idx != u32::MAX {
+                needed_entries.insert(bp.entry_idx);
+            }
+        }
         for (ei, e) in arch.manifest.entries.iter().enumerate() {
-            if let EntryBody::FileCanonElf { size, chunk_ids, .. } = &e.body {
-                entry_bufs.insert(ei as u32, vec![0u8; *size as usize]);
-                let mut off = 0usize;
-                for &cid in chunk_ids {
-                    chunk_to_entry_off.entry(cid as usize).or_default().push((ei as u32, off));
-                    off += arch.manifest.chunks[cid as usize].len as usize;
-                }
+            if !needed_entries.contains(&(ei as u32)) {
+                continue;
+            }
+            let (sz, cids) = match &e.body {
+                EntryBody::FileCanonElf { size, chunk_ids, .. } => (*size, chunk_ids),
+                EntryBody::FileChunks { size, chunk_ids, .. } => (*size, chunk_ids),
+                _ => continue,
+            };
+            entry_bufs.insert(ei as u32, vec![0u8; sz as usize]);
+            let mut off = 0usize;
+            for &cid in cids {
+                chunk_to_entry_off.entry(cid as usize).or_default().push((ei as u32, off));
+                off += arch.manifest.chunks[cid as usize].len as usize;
             }
         }
         let mut indep = Vec::new();

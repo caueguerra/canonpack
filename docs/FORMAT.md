@@ -101,7 +101,7 @@ entries     : ManifestEntry[n_entries]
 - `len: u32` — uncompressed chunk byte length
 - `block_id: u32` — index into Block Table (`< n_blocks`)
 - `block_off: u32` — byte offset within uncompressed block `block_id`
-- `xform: u8` — `0 = XFORM_RAW`, `1 = XFORM_X86_BCJ` (7-Zip/XZ bijective E8/E9 filter)
+- `xform: u8` — `0 = XFORM_RAW`, `1 = XFORM_X86_BCJ` (7-Zip/XZ bijective E8/E9 filter), `2 = XFORM_ELF_CANON` (`FileChunkDelta` only: old & new ELF64/Mach-O binaries are canonicalized into `[canon_body || sideband]` before 8 MiB chunked prefix-delta; `apply` decodes body + sideband chunks and runs exact inverse `reconstruct_elf`).
 
 ### 3.2 `ManifestEntry`
 - `kind: u8` (`0 = FILE`, `1 = DIR`, `2 = SYMLINK`)
@@ -125,7 +125,7 @@ For each `d in 0..n_deltas`:
 - `payload_len: u64` — total compressed payload bytes (`== sum(chunk_comp)`)
 - `pairs: (chunk_raw: u32, chunk_comp: u32)[n_chunks]`
 
-Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice of `base_rel` at offset `ci * 8 MiB` (clamped near EOF if `base_size` is smaller) via `ZSTD_CCtx_refPrefix` / `ZSTD_DCtx_refPrefix`.
+Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice of `base_rel` at offset `ci * 8 MiB` (clamped near EOF if `base_size` is smaller) via `ZSTD_CCtx_refPrefix` / `ZSTD_DCtx_refPrefix`. When `xform == XFORM_ELF_CANON (2)`, `base_rel` and the target file are canonicalized with `try_canonicalize_elf_owned` into `(canon_body, sideband)` (`ECX2` on x86-64, `ECA1` on ARM64); the first `ceil(size / 8 MiB)` delta chunks encode `canon_body` against `old.canon_body`, and the remaining delta chunks encode `sideband` against `old.sideband`. On `apply`, `reconstruct_elf(&mut body, &sideband)` restores the exact original binary before BLAKE3 verification.
 
 ---
 

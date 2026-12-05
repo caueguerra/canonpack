@@ -679,5 +679,19 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
         assert!(dl < fsz / 2, "expected stripe-prefixed sync to reuse shifted ELF chunks (dl={dl}, full={fsz}): {stdout}");
     }
 
+    // Also test Canonical ELF `diff` / `apply` (`XFORM_ELF_CANON`) on the same 2.4 MiB shifted ELF64 binary!
+    let upd = td.join("v1_to_v2_canon.cpk");
+    assert!(Command::new(bin())
+        .args(["-l9", "-t2", "diff"])
+        .arg(&d1).arg(&d2).arg(&upd).status().unwrap().success());
+    let out_a = td.join("out_apply_canon");
+    assert!(Command::new(bin())
+        .args(["-t2", "--atomic", "apply"])
+        .arg(&d1).arg(&upd).arg(&out_a).status().unwrap().success());
+    assert_eq!(dir_snapshot(&out_a), dir_snapshot(&d2));
+    let upd_sz = fs::metadata(&upd).unwrap().len();
+    let fsz = fs::metadata(&arc).unwrap().len();
+    assert!(upd_sz < fsz / 2, "expected XFORM_ELF_CANON diff to shrink shifted ELF (upd={upd_sz}, full={fsz})");
+
     let _ = fs::remove_dir_all(&td);
 }
