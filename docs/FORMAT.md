@@ -134,9 +134,9 @@ Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice o
 Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `sideband` from `sideband_chunk_ids`, then applies the inverse transform selected by the first 4 bytes of `sideband`:
 
 - **x86-64 ELF64 v3 (`sideband[0..4] == "ECX3"`, current default):**
-  - 72-byte header: `magic[4] = "ECX3"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_far_jmp, n_far_jcc, n_abs, n_ptr]`
+  - 72-byte header: `magic[4] = "ECX3"`, `n_ckpts: u32` (`0` = serial decode; `>= 2` = instruction-aligned parallel decode checkpoints appended at tail), 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_far_jmp, n_far_jcc, n_abs, n_ptr]`
   - Intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) stay verbatim in `.text` (0 sideband bytes); far/cold-split/tail-call `JMP`/`Jcc` (`|rel32| >= 32 KiB`, or literal sentinel `0x7FFF_FFFF`) are sentinel-masked in `.text` and stored as absolute targets `u32[n_far_jmp]` / `u32[n_far_jcc]`.
-  - Followed by `call_targets: u32[n_call]`, `rip_targets: u32[n_rip]`, `far_jmp_targets: u32[n_far_jmp]`, `far_jcc_targets: u32[n_far_jcc]`, `abs32_origs: u32[n_abs]`, `ptr64_origs: u64[n_ptr]`.
+  - Followed by `call_targets: u32[n_call]`, `rip_targets: u32[n_rip]`, `far_jmp_targets: u32[n_far_jmp]`, `far_jcc_targets: u32[n_far_jcc]`, `abs32_origs: u32[n_abs]`, `ptr64_origs: u64[n_ptr]`, and optional `ckpts: [u32; 6][n_ckpts]` (`[pos, ic, irip, ijmp, ijcc, ia]` every 4 MiB of `.text` for lock-free multi-core reconstruction).
 - **x86-64 ELF64 v2 (`sideband[0..4] == "ECX2"`, legacy compatibility):**
   - 72-byte header: `magic[4] = "ECX2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_jmp, n_jcc, n_abs, n_ptr]`
   - Followed by `call_targets`, `rip_targets`, zigzag byte-planed `jmp_rel`/`jcc_rel`, `abs32`, `ptr64`.

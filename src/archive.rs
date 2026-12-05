@@ -313,19 +313,32 @@ fn zstd_compress_prefix(prefix: &[u8], target: &[u8], level: i32) -> Result<Vec<
     Ok(out)
 }
 
-fn zstd_decompress_prefix(prefix: &[u8], comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-    let mut dctx = zstd::zstd_safe::DCtx::create();
+fn zstd_decompress_prefix_into<'a>(
+    dctx: &mut zstd::zstd_safe::DCtx<'a>,
+    prefix: &'a [u8],
+    comp: &[u8],
+    out: &mut [u8],
+) -> Result<()> {
     if !prefix.is_empty() {
         dctx.ref_prefix(prefix)
             .map_err(|e| anyhow::anyhow!("zstd dctx ref_prefix: {}", zstd::zstd_safe::get_error_name(e)))?;
+    } else {
+        dctx.ref_prefix(&[])
+            .map_err(|e| anyhow::anyhow!("zstd dctx ref_prefix: {}", zstd::zstd_safe::get_error_name(e)))?;
     }
-    let mut out = vec![0u8; raw_len];
     let n = dctx
-        .decompress(&mut out, comp)
+        .decompress(out, comp)
         .map_err(|e| anyhow::anyhow!("zstd decompress: {}", zstd::zstd_safe::get_error_name(e)))?;
-    if n != raw_len {
-        bail!("delta chunk decompressed {n} bytes, expected {raw_len}");
+    if n != out.len() {
+        bail!("prefix chunk decompressed {n} bytes, expected {}", out.len());
     }
+    Ok(())
+}
+
+fn zstd_decompress_prefix(prefix: &[u8], comp: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    let mut out = vec![0u8; raw_len];
+    zstd_decompress_prefix_into(&mut dctx, prefix, comp, &mut out)?;
     Ok(out)
 }
 
@@ -1268,7 +1281,9 @@ fn finalize_multi_and_dirs(
             let mut body = fs::read(&file_paths[i])?;
             reconstruct_elf(&mut body, &sb)?;
             drop(sb);
-            if body.len() as u64 != *size || *blake3::hash(&body).as_bytes() != *blake3 {
+            let mut fh = blake3::Hasher::new();
+            fh.update_rayon(&body);
+            if body.len() as u64 != *size || *fh.finalize().as_bytes() != *blake3 {
                 bail!("canonical binary reconstruction BLAKE3 mismatch on {}", e.rel);
             }
             write_single_file(&file_paths[i], e.mode, &body)?;
@@ -1320,7 +1335,6 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
     let stage = AtomicTarget::new(out_dir, opts.atomic)?;
     let work_dir = stage.path();
     let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest)?;
-    let is_multi = precreate_multi_chunk_files(&arch.manifest, &file_paths)?;
 
     let mut chunk_writes: Vec<Vec<ChunkWrite>> = vec![Vec::new(); arch.manifest.chunks.len()];
     for (fi, e) in arch.manifest.entries.iter().enumerate() {
@@ -1355,18 +1369,341 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
     let ddicts = prepare_ddicts(&arch.manifest);
     let has_pref = arch.hdr.has_stripe_prefix();
 
-    let mut indep_blocks: Vec<usize> = Vec::new();
-    let mut pref_by_stripe: HashMap<(u32, u64, u32), Vec<usize>> = HashMap::new();
-    for bi in 0..arch.blocks.len() {
-        if has_pref && arch.manifest.block_prefixes[bi].entry_idx != u32::MAX {
+    // Fast path for stripe-prefixed archives (`--dict-chunks`):
+    // Stream stripe-prefixed entries ONE ENTRY AT A TIME directly into an in-memory buffer with
+    // per-thread reused `ZSTD_DCtx` (zero per-chunk open/pwrite/close, zero per-stripe disk re-reads,
+    // zero double-write for canonical ELF reconstruction!).
+    if has_pref {
+        let mut stripe_entries: HashSet<usize> = HashSet::new();
+        let mut entry_stripes: HashMap<usize, HashMap<(u64, u32), Vec<usize>>> = HashMap::new();
+        let mut entry_indep: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut global_indep: Vec<usize> = Vec::new();
+
+        for bi in 0..arch.blocks.len() {
             let bp = arch.manifest.block_prefixes[bi];
-            pref_by_stripe.entry((bp.entry_idx, bp.pref_off, bp.pref_len)).or_default().push(bi);
-        } else {
-            indep_blocks.push(bi);
+            if bp.entry_idx != u32::MAX {
+                let ei = bp.entry_idx as usize;
+                stripe_entries.insert(ei);
+                entry_stripes.entry(ei).or_default().entry((bp.pref_off, bp.pref_len)).or_default().push(bi);
+            }
         }
+        // Any independent block that ONLY writes into a single stripe_entry can be decoded right
+        // alongside that entry (eliminating all disk I/O for stripe-0 chunks too!).
+        for bi in 0..arch.blocks.len() {
+            if arch.manifest.block_prefixes[bi].entry_idx != u32::MAX {
+                continue;
+            }
+            let mut single_owner: Option<usize> = None;
+            let mut mixed = false;
+            for &cid in &block_chunks[bi] {
+                for w in &chunk_writes[cid] {
+                    if w.is_sideband || !stripe_entries.contains(&w.file_idx) {
+                        mixed = true;
+                        break;
+                    }
+                    match single_owner {
+                        None => single_owner = Some(w.file_idx),
+                        Some(prev) if prev != w.file_idx => {
+                            mixed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if mixed {
+                    break;
+                }
+            }
+            if !mixed {
+                if let Some(ei) = single_owner {
+                    entry_indep.entry(ei).or_default().push(bi);
+                    continue;
+                }
+            }
+            global_indep.push(bi);
+        }
+
+        // Precreate multi-chunk files: any entry whose chunks are written via `global_indep` or
+        // via cross-entry deduplication needs its target file pre-created on disk.
+        let mut is_multi = vec![false; arch.manifest.entries.len()];
+        let mut stripe_entry_has_disk_chunks: HashSet<usize> = HashSet::new();
+        for &bi in &global_indep {
+            for &cid in &block_chunks[bi] {
+                for w in &chunk_writes[cid] {
+                    if !w.is_sideband && stripe_entries.contains(&w.file_idx) {
+                        stripe_entry_has_disk_chunks.insert(w.file_idx);
+                    }
+                }
+            }
+        }
+        // Check if any stripe block of entry `ei` ALSO writes a deduplicated chunk into another entry `ej`!
+        let mut extra_write_targets: HashSet<usize> = HashSet::new();
+        for (&ei, smap) in &entry_stripes {
+            for bis in smap.values() {
+                for &bi in bis {
+                    for &cid in &block_chunks[bi] {
+                        for w in &chunk_writes[cid] {
+                            if !w.is_sideband && w.file_idx != ei {
+                                extra_write_targets.insert(w.file_idx);
+                                if stripe_entries.contains(&w.file_idx) {
+                                    stripe_entry_has_disk_chunks.insert(w.file_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (i, e) in arch.manifest.entries.iter().enumerate() {
+            match &e.body {
+                EntryBody::FileChunks { size, chunk_ids, .. } if chunk_ids.len() > 1 || extra_write_targets.contains(&i) => {
+                    if !stripe_entries.contains(&i) || stripe_entry_has_disk_chunks.contains(&i) {
+                        is_multi[i] = true;
+                        let f = OpenOptions::new().write(true).create(true).truncate(true).open(&file_paths[i])?;
+                        if *size > 0 { f.set_len(*size)?; }
+                    }
+                }
+                EntryBody::FileCanonElf { size, sideband_size, .. } => {
+                    if !stripe_entries.contains(&i) || stripe_entry_has_disk_chunks.contains(&i) {
+                        is_multi[i] = true;
+                        let f = OpenOptions::new().write(true).create(true).truncate(true).open(&file_paths[i])?;
+                        if *size > 0 { f.set_len(*size)?; }
+                    }
+                    let sbf = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(sideband_tmp_path(&file_paths[i]))?;
+                    if *sideband_size > 0 { sbf.set_len(*sideband_size)?; }
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Decode all global independent blocks (Zone 0 + Zone 3 metadata/sidebands) in parallel!
+        global_indep.par_iter().try_for_each(|&bi| -> Result<()> {
+            let blk = arch.blocks[bi];
+            let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
+            let mut raw = zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?;
+            let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
+            for &cid in &block_chunks[bi] {
+                let cm = &arch.manifest.chunks[cid];
+                let s = cm.block_off as usize;
+                let slice = &mut raw[s..s + cm.len as usize];
+                if cm.xform == XFORM_X86_BCJ {
+                    x86_bcj_code(slice, false);
+                }
+                if *blake3::hash(slice).as_bytes() != cm.blake3 {
+                    bail!("chunk {cid} BLAKE3 mismatch in block {bi}");
+                }
+                let mut first_written: Option<PathBuf> = None;
+                for w in &chunk_writes[cid] {
+                    if !is_multi[w.file_idx] && !w.is_sideband && !stripe_entries.contains(&w.file_idx) {
+                        if let EntryBody::FileChunks { blake3: fhash, .. } = arch.manifest.entries[w.file_idx].body {
+                            if fhash != cm.blake3 {
+                                bail!("single-chunk file hash mismatch on {}", arch.manifest.entries[w.file_idx].rel);
+                            }
+                        }
+                        let dst = &file_paths[w.file_idx];
+                        let mode = arch.manifest.entries[w.file_idx].mode;
+                        if opts.reflink {
+                            if let Some(ref prev) = first_written {
+                                if try_reflink_file(prev, dst)? {
+                                    fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+                                    continue;
+                                }
+                            }
+                        }
+                        write_single_file(dst, mode, slice)?;
+                        if first_written.is_none() {
+                            first_written = Some(dst.clone());
+                        }
+                    } else {
+                        let key = (w.file_idx, w.is_sideband);
+                        let f = match multi_fds.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                let target_p = if w.is_sideband {
+                                    sideband_tmp_path(&file_paths[w.file_idx])
+                                } else {
+                                    file_paths[w.file_idx].clone()
+                                };
+                                v.insert(OpenOptions::new().write(true).open(target_p)?)
+                            }
+                        };
+                        f.write_all_at(slice, w.file_off)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        // 2. Materialize each stripe-prefixed entry IN MEMORY one binary at a time!
+        //    - Reuses 1 ZSTD_DCtx per Rayon thread across all chunks in a stripe
+        //    - Zero per-chunk file open/pwrite/close syscalls
+        //    - Zero per-stripe pread from disk (prefix slices directly out of `&buf[poff..poff+plen]`)
+        //    - Reconstructs canonical ELF & verifies BLAKE3 directly in memory, then writes file ONCE!
+        let mut sorted_entries: Vec<usize> = stripe_entries.iter().copied().collect();
+        sorted_entries.sort_unstable();
+        for ei in sorted_entries {
+            let e = &arch.manifest.entries[ei];
+            let (file_sz, expected_h, is_canon) = match &e.body {
+                EntryBody::FileCanonElf { size, blake3, .. } => (*size as usize, *blake3, true),
+                EntryBody::FileChunks { size, blake3, .. } => (*size as usize, *blake3, false),
+                _ => continue,
+            };
+            let mut buf = if stripe_entry_has_disk_chunks.contains(&ei) {
+                // Already contains Zone-3 ELF headers/metadata written by global_indep
+                fs::read(&file_paths[ei])?
+            } else {
+                vec![0u8; file_sz]
+            };
+            if buf.len() != file_sz {
+                bail!("unexpected staged size on {}", e.rel);
+            }
+
+            // 2a. Decode entry-owned independent blocks (stripe 0) in parallel
+            if let Some(indep_bis) = entry_indep.get(&ei) {
+                let decoded: Vec<(usize, Vec<u8>)> = indep_bis
+                    .par_iter()
+                    .map(|&bi| -> Result<(usize, Vec<u8>)> {
+                        let blk = arch.blocks[bi];
+                        let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
+                        let mut raw = zstd_decompress_block(
+                            &comp,
+                            blk.raw_size as usize,
+                            ddict_for_block(&arch.manifest, &ddicts, bi),
+                        )?;
+                        for &cid in &block_chunks[bi] {
+                            let cm = &arch.manifest.chunks[cid];
+                            let s = cm.block_off as usize;
+                            let slice = &mut raw[s..s + cm.len as usize];
+                            if cm.xform == XFORM_X86_BCJ {
+                                x86_bcj_code(slice, false);
+                            }
+                            if *blake3::hash(slice).as_bytes() != cm.blake3 {
+                                bail!("chunk {cid} BLAKE3 mismatch in block {bi}");
+                            }
+                        }
+                        Ok((bi, raw))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for (bi, raw) in decoded {
+                    for &cid in &block_chunks[bi] {
+                        let cm = &arch.manifest.chunks[cid];
+                        let s = cm.block_off as usize;
+                        let slice = &raw[s..s + cm.len as usize];
+                        for w in &chunk_writes[cid] {
+                            if !w.is_sideband && w.file_idx == ei {
+                                let o = w.file_off as usize;
+                                buf[o..o + slice.len()].copy_from_slice(slice);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2b. Decode all stripes of `ei` in ascending `(pref_off, pref_len)` order:
+            //     1 contiguous pread per stripe (or direct per-block read), reused per-thread DCtx,
+            //     zero-copy prefix reference directly into `&buf[poff..poff+plen]`!
+            if let Some(smap) = entry_stripes.remove(&ei) {
+                let mut stripes: Vec<((u64, u32), Vec<usize>)> = smap.into_iter().collect();
+                stripes.sort_by_key(|&((po, pl), _)| (po, pl));
+                for ((poff, plen), mut bis) in stripes {
+                    bis.sort_unstable();
+                    // Read all blocks in this stripe in 1 contiguous read when adjacent!
+                    let first_off = arch.blocks[bis[0]].file_off;
+                    let last_blk = arch.blocks[*bis.last().unwrap()];
+                    let span_end = last_blk.file_off + last_blk.comp_size;
+                    let span_len = (span_end - first_off) as usize;
+                    let stripe_comp = if span_len <= 4 * 1024 * 1024 {
+                        Some(src.read_range(first_off, span_len)?)
+                    } else {
+                        None
+                    };
+
+                    let pref_slice = &buf[poff as usize..poff as usize + plen as usize];
+                    let decoded: Vec<(usize, Vec<u8>)> = bis
+                        .par_iter()
+                        .map_init(
+                            || zstd::zstd_safe::DCtx::create(),
+                            |dctx, &bi| -> Result<(usize, Vec<u8>)> {
+                                let blk = arch.blocks[bi];
+                                let comp_owned: Vec<u8>;
+                                let comp: &[u8] = if let Some(ref sc) = stripe_comp {
+                                    let ro = (blk.file_off - first_off) as usize;
+                                    &sc[ro..ro + blk.comp_size as usize]
+                                } else {
+                                    comp_owned = src.read_range(blk.file_off, blk.comp_size as usize)?;
+                                    &comp_owned
+                                };
+                                let mut raw = vec![0u8; blk.raw_size as usize];
+                                zstd_decompress_prefix_into(dctx, pref_slice, comp, &mut raw)?;
+                                for &cid in &block_chunks[bi] {
+                                    let cm = &arch.manifest.chunks[cid];
+                                    let s = cm.block_off as usize;
+                                    let slice = &mut raw[s..s + cm.len as usize];
+                                    if cm.xform == XFORM_X86_BCJ {
+                                        x86_bcj_code(slice, false);
+                                    }
+                                    if *blake3::hash(slice).as_bytes() != cm.blake3 {
+                                        bail!("chunk {cid} BLAKE3 mismatch in stripe block {bi}");
+                                    }
+                                }
+                                Ok((bi, raw))
+                            },
+                        )
+                        .collect::<Result<Vec<_>>>()?;
+
+                    // Scatter decoded chunks into `buf` (and any secondary duplicate target files)
+                    let mut extra_fds: HashMap<usize, File> = HashMap::new();
+                    for (bi, raw) in decoded {
+                        for &cid in &block_chunks[bi] {
+                            let cm = &arch.manifest.chunks[cid];
+                            let s = cm.block_off as usize;
+                            let slice = &raw[s..s + cm.len as usize];
+                            for w in &chunk_writes[cid] {
+                                if !w.is_sideband && w.file_idx == ei {
+                                    let o = w.file_off as usize;
+                                    buf[o..o + slice.len()].copy_from_slice(slice);
+                                } else if !w.is_sideband {
+                                    let f = match extra_fds.entry(w.file_idx) {
+                                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                        std::collections::hash_map::Entry::Vacant(v) => {
+                                            v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
+                                        }
+                                    };
+                                    f.write_all_at(slice, w.file_off)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_canon {
+                let sb_p = sideband_tmp_path(&file_paths[ei]);
+                let sb = fs::read(&sb_p)?;
+                let _ = fs::remove_file(&sb_p);
+                reconstruct_elf(&mut buf, &sb)?;
+                drop(sb);
+            }
+            let mut fh = blake3::Hasher::new();
+            fh.update_rayon(&buf);
+            if buf.len() != file_sz || *fh.finalize().as_bytes() != expected_h {
+                bail!("integrity verification failed on {}", e.rel);
+            }
+            write_single_file(&file_paths[ei], e.mode, &buf)?;
+            is_multi[ei] = false; // already verified & written!
+        }
+
+        finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
+        stage.commit()?;
+        return Ok(());
     }
 
-    indep_blocks.par_iter().try_for_each(|&bi| -> Result<()> {
+    let is_multi = precreate_multi_chunk_files(&arch.manifest, &file_paths)?;
+    (0..arch.blocks.len()).into_par_iter().try_for_each(|bi| -> Result<()> {
         let blk = arch.blocks[bi];
         let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
         let mut raw = zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?;
@@ -1422,46 +1759,6 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
         }
         Ok(())
     })?;
-
-    let mut stripes: Vec<((u32, u64, u32), Vec<usize>)> = pref_by_stripe.into_iter().collect();
-    stripes.sort_by_key(|&((ei, po, pl), _)| (ei, po, pl));
-    for ((eidx, poff, plen), bis) in stripes {
-        let mut pref_buf = vec![0u8; plen as usize];
-        File::open(&file_paths[eidx as usize])?.read_exact_at(&mut pref_buf, poff)?;
-        bis.par_iter().try_for_each(|&bi| -> Result<()> {
-            let blk = arch.blocks[bi];
-            let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
-            let mut raw = zstd_decompress_prefix(&pref_buf, &comp, blk.raw_size as usize)?;
-            let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
-            for &cid in &block_chunks[bi] {
-                let cm = &arch.manifest.chunks[cid];
-                let s = cm.block_off as usize;
-                let slice = &mut raw[s..s + cm.len as usize];
-                if cm.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(slice, false);
-                }
-                if *blake3::hash(slice).as_bytes() != cm.blake3 {
-                    bail!("chunk {cid} BLAKE3 mismatch in stripe block {bi}");
-                }
-                for w in &chunk_writes[cid] {
-                    let key = (w.file_idx, w.is_sideband);
-                    let f = match multi_fds.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            let target_p = if w.is_sideband {
-                                sideband_tmp_path(&file_paths[w.file_idx])
-                            } else {
-                                file_paths[w.file_idx].clone()
-                            };
-                            v.insert(OpenOptions::new().write(true).open(target_p)?)
-                        }
-                    };
-                    f.write_all_at(slice, w.file_off)?;
-                }
-            }
-            Ok(())
-        })?;
-    }
 
     finalize_multi_and_dirs(work_dir, &arch.manifest, &file_paths, &is_multi, &dirs)?;
     stage.commit()?;
@@ -1892,20 +2189,35 @@ pub fn sync_from_source(
         for ((eidx, poff, plen), bids) in stripes {
             let mut pref_buf = vec![0u8; plen as usize];
             File::open(&file_paths[eidx as usize])?.read_exact_at(&mut pref_buf, poff)?;
-            bids.par_iter().try_for_each(|&bid| -> Result<()> {
-                let blk = arch.blocks[bid as usize];
-                let mut raw = zstd_decompress_prefix(&pref_buf, &comp_map[&bid], blk.raw_size as usize)?;
-                let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
+            let decoded: Vec<(u32, Vec<u8>)> = bids
+                .par_iter()
+                .map_init(
+                    || zstd::zstd_safe::DCtx::create(),
+                    |dctx, &bid| -> Result<(u32, Vec<u8>)> {
+                        let blk = arch.blocks[bid as usize];
+                        let mut raw = vec![0u8; blk.raw_size as usize];
+                        zstd_decompress_prefix_into(dctx, &pref_buf, &comp_map[&bid], &mut raw)?;
+                        for &cid in &needed_blocks_map[&bid] {
+                            let cm = &arch.manifest.chunks[cid];
+                            let s = cm.block_off as usize;
+                            let slice = &mut raw[s..s + cm.len as usize];
+                            if cm.xform == XFORM_X86_BCJ {
+                                x86_bcj_code(slice, false);
+                            }
+                            if *blake3::hash(slice).as_bytes() != cm.blake3 {
+                                bail!("synced stripe chunk {cid} BLAKE3 mismatch");
+                            }
+                        }
+                        Ok((bid, raw))
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+            let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
+            for (bid, raw) in decoded {
                 for &cid in &needed_blocks_map[&bid] {
                     let cm = &arch.manifest.chunks[cid];
                     let s = cm.block_off as usize;
-                    let slice = &mut raw[s..s + cm.len as usize];
-                    if cm.xform == XFORM_X86_BCJ {
-                        x86_bcj_code(slice, false);
-                    }
-                    if *blake3::hash(slice).as_bytes() != cm.blake3 {
-                        bail!("synced stripe chunk {cid} BLAKE3 mismatch");
-                    }
+                    let slice = &raw[s..s + cm.len as usize];
                     for w in &chunk_writes[cid] {
                         let key = (w.file_idx, w.is_sideband);
                         let f = match multi_fds.entry(key) {
@@ -1918,8 +2230,7 @@ pub fn sync_from_source(
                         f.write_all_at(slice, w.file_off)?;
                     }
                 }
-                Ok(())
-            })?;
+            }
         }
     }
 
@@ -2650,7 +2961,9 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         reconstruct_elf(&mut body, &sideband)?;
         drop(sideband);
 
-        let got_h = *blake3::hash(&body).as_bytes();
+        let mut fh = blake3::Hasher::new();
+        fh.update_rayon(&body);
+        let got_h = *fh.finalize().as_bytes();
         for &fi in &fis {
             if let EntryBody::FileChunkDelta { size, blake3, .. } = arch.manifest.entries[fi].body {
                 if body.len() as u64 != size || got_h != blake3 {
