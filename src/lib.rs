@@ -33,6 +33,7 @@ pub mod crypto_fs;
 pub mod elf_canon;
 pub mod format;
 pub mod source;
+pub mod tensor_canon;
 
 use anyhow::Result;
 use std::path::Path;

@@ -2,7 +2,7 @@
 
 **Authors:** Caue Guerra (with experimental implementation in [`canonpack`](https://github.com/caueguerra/canonpack))
 **Date:** December 2026
-**Status:** Technical Report & Implementation Evaluation (`v0.3.0`, format `CPX5`)
+**Status:** Technical Report & Implementation Evaluation (`v0.4.0`, format `CPX5`)
 
 ---
 
@@ -198,13 +198,27 @@ Evaluated end-to-end (Ed25519 verified + `--atomic`, 100% SHA-256 bit-exact) on 
 
 | Binary (`1.99.0 → 1.99.1`) | Raw Size | `zstd -19` | Raw FastCDC 16K Sync | Linear `ECX3` Full / Sync | **`OFS1` (`--fn-order`, 8K) Full / Sync** |
 |---|---:|---:|---:|---:|---:|
-| **`cargo`** *(34,913 funcs, 98.6% exact)* | 26.7 MB | 7.89 MB | 9.36 MB (+18.7%) | 7.37 MB / 5.25 MB (-33.5%) | **7.31 MB (-7.3%, 58 ms)** / **3.00 MB (-62.0%, -42.9% vs. linear, 4 reqs)** |
-| **`clippy-driver`** *(14,000 funcs, 99.1% exact)* | 12.3 MB | 3.31 MB | 3.77 MB (+13.7%) | 3.14 MB / 1.99 MB (-40.1%) | **3.18 MB (-3.9%, 32 ms)** / **1.27 MB (-61.5%, -35.8% vs. linear, 3 reqs)** |
-| **`rustdoc`** *(10,830 funcs, 97.3% exact)* | 11.4 MB | 4.31 MB | 3.27 MB (-24.3%) | 4.26 MB / 1.91 MB (-55.8%) | **4.32 MB (+0.2%, 29 ms)** / **1.08 MB (-75.0%, -43.4% vs. linear, 3 reqs)** |
-| **`librustc_driver.so`** *(173,574 funcs, 80.6% exact)* | 97.8 MB | 29.21 MB | 35.46 MB (+21.4%) | 26.96 MB / 22.92 MB (-21.5%) | **26.54 MB (-9.2%, 114 ms)** / **19.71 MB (-32.5%, -14.0% vs. linear, 10 reqs)** |
-| **All 10 Rust ELFs combined** | 158.4 MB | — | ~52 MB | 44.10 MB / 33.97 MB (12 reqs) | **43.86 MB** / **26.30 MB (-7.67 MB vs. linear, 12 reqs)** |
+| **`cargo`** *(34,913 funcs, 98.6% exact)* | 26.7 MB | 7.89 MB | 9.36 MB (+18.7%) | 7.37 MB / 5.25 MB (-33.5%) | **7.97 MB (55 ms)** / **2.91 MB (-63.1%, -44.6% vs. linear, 4 reqs)** |
+| **`clippy-driver`** *(14,000 funcs, 99.1% exact)* | 12.3 MB | 3.31 MB | 3.77 MB (+13.7%) | 3.14 MB / 1.99 MB (-40.1%) | **3.18 MB (32 ms)** / **1.27 MB (-61.5%, -35.8% vs. linear, 3 reqs)** |
+| **`rustdoc`** *(10,830 funcs, 97.3% exact)* | 11.4 MB | 4.31 MB | 3.27 MB (-24.3%) | 4.26 MB / 1.91 MB (-55.8%) | **4.32 MB (29 ms)** / **1.08 MB (-75.0%, -43.4% vs. linear, 3 reqs)** |
+| **`librustc_driver.so`** *(173,574 funcs, 80.6% exact)* | 97.8 MB | 29.21 MB | 35.46 MB (+21.4%) | 26.96 MB / 22.92 MB (-21.5%) | **28.26 MB (-3.3%, 150 ms)** / **17.13 MB (-41.4%, -25.3% vs. linear, 12 reqs)** |
 
-On the full 324 MB Arch `rust` package (including `.rmeta`/`.rlib`/`.a`), `--fn-order` cuts single-file HTTP Range sync from `85.61 MB` (`v0.1.0`) → `77.93 MB` (linear `ECX3`) → **`69.74 MB`** (`-16.8%` vs. Arch, `19 reqs`), while shrinking full archives (`-7.3%` on `cargo`, `-9.2%` on `librustc_driver` vs. `zstd -19`) thanks to BWT-style function clustering and duplicate-function deduplication. On non-reordered builds (`libLLVM.so`, `nodejs`), linear `ECX3` (`--dict-chunks`) remains the default because it avoids the ~0.5 MB `OFS1` permutation/gap trailer.
+Upgrading `OFS1` Zone 1 from fixed 8K FastCDC to **Content-Defined 2-Tier Function-Aligned Chunking** (giving every function `>= 1024 B` its own solo chunk to break birthday-paradox collisions, while grouping smaller functions at ~4 KiB average) dropped `librustc_driver.so` single-file sync from `19.71 → 17.13 MB` (`-41.4%` vs. `zstd -19`, `-25.3%` vs. linear `ECX3`) and `cargo` to **`2.91 MB`** (`-63.1%`). *(We also prototyped and ablated GF(256) Cauchy Reed-Solomon erasure parity over uncompressed vs. compressed function stripes: raw-domain RS parity is incompressible and exceeded direct compressed fetch on `node.exe` [`11.31 MB` vs. `4.69 MB`] and `librustc_driver` [`13.57 MB` vs. `4.62 MB`], whereas 2-Tier function-aligned chunks capture most of the birthday-paradox win with zero parity storage overhead.)*
+
+### 3.5 Real OCI Container Images, AI/ML BF16 Checkpoints & Cross-Platform Determinism
+
+1. **Real OCI Container Image Update (`docker.io/library/node:22.14-bookworm-slim → 22.15-bookworm-slim`, linux/amd64, `224.2 MB` raw, `6,152` files, `43` changed):**
+   - Standard Docker `tar.gz`: `76.35 MB` | OCI `tar.zst -19`: `52.86 MB`
+   - OCI `zstd:chunked` (exact file-level dedup lower bound): `33.53 MB` (forced to redownload the entire `121 MB` `bin/node` ELF)
+   - **`canonpack` single-file HTTP multi-range `sync`:** **`18.41 MB`** (**-75.9% vs. `tar.gz`**, **-45.1% vs. `zstd:chunked`**, `8 reqs`, `6,084` CoW reflinks, `1.97 s`); **`canonpack diff`/`apply -l9`:** **`9.36 MB`** (`-87.7%`).
+2. **Real HuggingFace BF16 LLM Checkpoint (`SmolLM2-135M` Base → Instruct, `269.06 MB` `.safetensors`, 272 BF16 tensors):**
+   - Raw `.safetensors` (HF / Xet / Git-LFS): `269.06 MB` | `zstd -9`: `208.47 MB` (`77.5%`)
+   - `zstd -9 --long=29 --patch-from` (Base → Instruct): `208.54 MB` (`77.5%` — **0.0% delta gain**, because every fine-tuned weight shifted by a few ULPs!)
+   - **`canonpack` full (`XFORM_TENSOR_BF16`, `rol16(w, 1)` exponent-plane split):** **`186.96 MB`** (**-30.5% vs. raw**, `0.64 s` encode, `177 ms` / **`1,519 MB/s`** verified extract)
+   - **`canonpack diff`/`apply` (`XFORM_TENSOR_BF16_DELTA`, Ordered-BF16 Zigzag-Sub):** **`138.05 MB`** (**-48.7% vs. raw**, **-33.8% vs. `zstd --patch-from`**, `0.62 s` diff, `317 ms` / **`849 MB/s`** verified apply).
+3. **Cross-Platform Round-Trip & Byte-Exact Archive Parity (`macOS arm64 ↔ Linux aarch64 musl`):**
+   - Packed and diffed `llvm-libs` (`ECX3`+`EHF1`+Per-Stripe), `cargo` (`OFS1` 2-Tier), Windows `node.exe` (PE32+), and `SmolLM2-135M` (BF16 `.safetensors`) on **macOS arm64** and verified/extracted/synced/applied on **Linux aarch64 static musl**, and vice versa (`nodejs`, `cargo`, `SmolLM2` packed on Linux → verified/extracted/synced/applied on macOS).
+   - Every cross-OS path produced **100% bit-identical SHA-256 outputs**, and cross-OS archive sizes matched **to the exact byte** (`cargo OFS1`: `7,974,757 B` on both macOS and Linux; `SmolLM2`: `186,957,673 B` on both).
 
 ---
 

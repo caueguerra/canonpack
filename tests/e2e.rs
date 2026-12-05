@@ -1148,5 +1148,48 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
     assert!(err.to_string().contains("ETag") || err.to_string().contains("mid-sync"), "expected ETag error, got: {err}");
     assert!(!out_fail.exists(), "failed sync must not leave partial output dir");
 
+    // 5. Lossless BF16 `.safetensors` AI weight full archive (XFORM_TENSOR_BF16) + fine-tune delta (XFORM_TENSOR_BF16_DELTA)!
+    let make_bf16_st = |delta_ulp: i16| -> Vec<u8> {
+        let hdr_json = br#"{"w":{"dtype":"BF16","shape":[600000],"data_offsets":[0,1200000]}}"#;
+        let mut b = Vec::with_capacity(8 + hdr_json.len() + 1_200_000);
+        b.extend_from_slice(&(hdr_json.len() as u64).to_le_bytes());
+        b.extend_from_slice(hdr_json);
+        let mut x = 0x1357_9BDFu32;
+        for _ in 0..600_000 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let sign = ((x >> 31) as u16) << 15;
+            let exp = (0x3Bu16 + ((x >> 29) as u16 & 3)) << 7;
+            let mant = ((x >> 20) as u16) & 0x7F;
+            let base_w = sign | exp | mant;
+            let ord = if (base_w & 0x8000) != 0 { !base_w } else { base_w | 0x8000 };
+            let adj = ord.wrapping_add(delta_ulp as u16);
+            let w = if (adj & 0x8000) != 0 { adj & 0x7FFF } else { !adj };
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b
+    };
+    let st1 = td.join("st_v1");
+    let st2 = td.join("st_v2");
+    fs::create_dir_all(&st1).unwrap();
+    fs::create_dir_all(&st2).unwrap();
+    fs::write(st1.join("model.safetensors"), make_bf16_st(0)).unwrap();
+    fs::write(st2.join("model.safetensors"), make_bf16_st(2)).unwrap();
+
+    let st_arc = td.join("st_v2.cpk");
+    pack(&st2, &st_arc, CreateOpts { level: 3, block_bytes: 8 << 20, ..Default::default() }).unwrap();
+    let st_out_d = td.join("st_out_d");
+    unpack(&st_arc, &st_out_d, &ExtractOpts { atomic: true, ..Default::default() }).unwrap();
+    assert_eq!(dir_snapshot(&st_out_d), dir_snapshot(&st2));
+
+    let st_upd = td.join("st_diff.cpk");
+    diff(&st1, &st2, &st_upd, 3, Some(&sk)).unwrap();
+    let st_out_a = td.join("st_out_a");
+    apply(&st1, &st_upd, &st_out_a, &ExtractOpts { pubkey: Some(pk.clone()), atomic: true, ..Default::default() }).unwrap();
+    assert_eq!(dir_snapshot(&st_out_a), dir_snapshot(&st2));
+    assert!(
+        fs::metadata(&st_upd).unwrap().len() < fs::metadata(&st_arc).unwrap().len() / 5,
+        "expected BF16 ordered-sub delta to be << full archive"
+    );
+
     let _ = fs::remove_dir_all(&td);
 }

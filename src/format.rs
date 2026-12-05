@@ -43,10 +43,16 @@ pub const ENT_SYMLINK: u8 = 2;
 pub const XFORM_RAW: u8 = 0;
 pub const XFORM_X86_BCJ: u8 = 1;
 /// Canonical binary delta transform for `FileChunkDelta`:
-/// old and new ELF64/Mach-O files are canonicalized into `[canon_body || sideband]`
+/// old and new ELF64/Mach-O/PE32+ files are canonicalized into `[canon_body || sideband]`
 /// before 8 MiB chunked zstd prefix-delta; `apply` splits `[body(size) || sideband]`
 /// and calls `reconstruct_elf` to recover the exact original binary.
 pub const XFORM_ELF_CANON: u8 = 2;
+/// Lossless BF16/FP16 tensor exponent-plane split (`rol16(w, 1)` -> `[exp || sign_mant]`)
+/// for `.safetensors` weights in full archives & literal delta chunks.
+pub const XFORM_TENSOR_BF16: u8 = 3;
+/// Lossless Ordered-BF16 Zigzag-Subtraction delta (`[hi_plane || lo_plane]`) for
+/// `.safetensors` fine-tune / RLHF weight updates (`diff` / `apply`).
+pub const XFORM_TENSOR_BF16_DELTA: u8 = 4;
 
 pub const FILE_CHUNKS: u8 = 0;
 pub const FILE_BASE_COPY: u8 = 1;

@@ -527,6 +527,51 @@ pub struct CanonicalElf {
     /// Additional high-reuse canonical/string sections (e.g. `.eh_frame`, `.dynstr`, `__TEXT,__cstring`)
     /// to place in Per-Stripe Predecessor CDC (Zone 2) so they suffer zero solid-block amplification!
     pub extra_cdc: Vec<(usize, usize)>,
+    /// When `order_invariant` (`OFS1`) is active, holds the exact `(rel_off, len)` spans of the
+    /// deduplicated, lexicographically-sorted unique functions inside `body[tx_off..tx_off+tx_size]`
+    /// so Zone 1 can use birthday-paradox-resistant 2-Tier Function-Aligned Chunking!
+    pub oifs_fn_spans: Vec<(usize, usize)>,
+}
+
+/// Content-defined 2-Tier function-aligned chunker for `OFS1` sorted unique functions:
+/// - Any function `>= solo_bytes` (default `1024 B`) becomes its own independent chunk (0% birthday-paradox loss!).
+/// - Smaller functions accumulate until a content-defined cut (`blake3(fn)[0..4] < (len << 32) / small_avg`)
+///   or `small_avg * 4` max length.
+pub fn chunk_oifs_two_tier(
+    sorted_text: &[u8],
+    fn_spans: &[(usize, usize)],
+    solo_bytes: usize,
+    small_avg: usize,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(fn_spans.len() / 4);
+    let mut cur_s = 0usize;
+    let mut cur_l = 0usize;
+    let small_max = (small_avg * 4).max(solo_bytes);
+    for &(off, l) in fn_spans {
+        if l >= solo_bytes {
+            if cur_l > 0 {
+                out.push((cur_s, cur_l));
+                cur_l = 0;
+            }
+            out.push((off, l));
+            continue;
+        }
+        if cur_l == 0 {
+            cur_s = off;
+        }
+        cur_l += l;
+        let h = blake3::hash(&sorted_text[off..off + l]);
+        let r = u32::from_le_bytes(h.as_bytes()[0..4].try_into().unwrap()) as u64;
+        let thresh = ((l as u64) << 32) / (small_avg as u64).max(1);
+        if r < thresh || cur_l >= small_max {
+            out.push((cur_s, cur_l));
+            cur_l = 0;
+        }
+    }
+    if cur_l > 0 {
+        out.push((cur_s, cur_l));
+    }
+    out
 }
 
 /// Quick magic sniff to check if a file may be canonicalizable (ELF64 LE, Mach-O 64-bit ARM64, or Windows PE32+).
@@ -874,7 +919,7 @@ fn read_uvar(buf: &[u8], pos: &mut usize) -> Result<u32> {
 ///
 /// Survives PGO / ThinLTO / BOLT / Rust CGU function reordering completely, while shrinking full `.text`
 /// compression via BWT-like lexicographic grouping and identical-function deduplication!
-fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) -> Option<(usize, Vec<u8>)> {
+fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) -> Option<(usize, Vec<(usize, usize)>, Vec<u8>)> {
     use std::collections::HashMap;
     let tx_off = tx.off as usize;
     let tx_sz = tx.size as usize;
@@ -887,9 +932,12 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     uniq.dedup();
     let mut idx_map: HashMap<&[u8], u32> = HashMap::with_capacity(uniq.len());
     let mut sorted_text = Vec::with_capacity(tx_sz);
+    let mut fn_spans: Vec<(usize, usize)> = Vec::with_capacity(uniq.len());
     for (i, &sl) in uniq.iter().enumerate() {
         idx_map.insert(sl, i as u32);
+        let so = sorted_text.len();
         sorted_text.extend_from_slice(sl);
+        fn_spans.push((so, sl.len()));
     }
     let sorted_len = sorted_text.len();
     if sorted_len > tx_sz {
@@ -937,7 +985,7 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     // Overwrite `body[tx_off..tx_off+tx_sz]` in place with `[sorted_text || zeros]`
     body[tx_off..tx_off + sorted_len].copy_from_slice(&sorted_text);
     body[tx_off + sorted_len..tx_off + tx_sz].fill(0);
-    Some((sorted_len, tr))
+    Some((sorted_len, fn_spans, tr))
 }
 
 /// Inverse of `apply_oifs_in_place`: peels `"OFS1"` trailer (if present at EOF of `sideband`) and
@@ -1068,11 +1116,12 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
         }
     }
     if let Some(funcs) = funcs_opt {
-        if let Some((sorted_len, ofs_tr)) = apply_oifs_in_place(&mut ce.body, pb.tx, &funcs) {
+        if let Some((sorted_len, fn_spans, ofs_tr)) = apply_oifs_in_place(&mut ce.body, pb.tx, &funcs) {
             ce.sideband.extend_from_slice(&ofs_tr);
             // Only the active sorted function range `[tx_off..tx_off+sorted_len)` is Zone 1;
             // the zero-padded tail compresses to ~20 bytes in Zone 3!
             ce.tx_size = sorted_len;
+            ce.oifs_fn_spans = fn_spans;
         }
     }
     ce.extra_cdc = extra;
@@ -1263,6 +1312,7 @@ fn canonicalize_x64_in_place(
         ro_off: ro_off as usize,
         ro_size: ro_sz as usize,
         extra_cdc: Vec::new(),
+        oifs_fn_spans: Vec::new(),
     })
 }
 
@@ -1381,6 +1431,7 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
         ro_off: ro_off as usize,
         ro_size: ro_sz as usize,
         extra_cdc: Vec::new(),
+        oifs_fn_spans: Vec::new(),
     })
 }
 

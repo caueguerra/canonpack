@@ -102,7 +102,7 @@ entries     : ManifestEntry[n_entries]
 - `len: u32` — uncompressed chunk byte length
 - `block_id: u32` — index into Block Table (`< n_blocks`)
 - `block_off: u32` — byte offset within uncompressed block `block_id`
-- `xform: u8` — `0 = XFORM_RAW`, `1 = XFORM_X86_BCJ` (7-Zip/XZ bijective E8/E9 filter), `2 = XFORM_ELF_CANON` (`FileChunkDelta` only: old & new ELF64/Mach-O binaries are canonicalized into `[canon_body || sideband]` before 8 MiB chunked prefix-delta; `apply` decodes body + sideband chunks and runs exact inverse `reconstruct_elf`).
+- `xform: u8` — `0 = XFORM_RAW`, `1 = XFORM_X86_BCJ` (7-Zip/XZ bijective E8/E9 filter), `2 = XFORM_ELF_CANON` (`FileChunkDelta` only: old & new ELF64/Mach-O/PE32+ binaries are canonicalized into `[canon_body || sideband]` before 8 MiB chunked prefix-delta; `apply` decodes body + sideband chunks and runs exact inverse `reconstruct_elf`), `3 = XFORM_TENSOR_BF16` (lossless BF16/FP16 exponent-plane split `rol16(w, 1)` -> `[exp || sign_mant]` for `.safetensors` weights), `4 = XFORM_TENSOR_BF16_DELTA` (`FileChunkDelta` only: Chunk 0 = JSON header prefix-delta, Chunks 1..N = 8 MiB Ordered-BF16 Zigzag-Subtraction `[hi || lo]` planes for `.safetensors` fine-tunes).
 
 ### 3.2 `ManifestEntry`
 - `kind: u8` (`0 = FILE`, `1 = DIR`, `2 = SYMLINK`)

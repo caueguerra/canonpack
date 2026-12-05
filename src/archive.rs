@@ -13,10 +13,29 @@ use crate::crypto_fs::{
     verify_block, SIG_BLOCK_LEN,
 };
 use crate::elf_canon::{
-    is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned, try_canonicalize_elf_with_opts,
+    chunk_oifs_two_tier, is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned,
+    try_canonicalize_elf_with_opts,
 };
 use crate::format::*;
 use crate::source::{batch_spans, coalesce_ranges, FileRangeSource, HttpRangeSource, RangeSource};
+use crate::tensor_canon::{
+    bf16_exp_plane_decode, bf16_exp_plane_encode, bf16_ordered_sub_decode, bf16_ordered_sub_encode,
+    detect_safetensors_f16_header, detect_safetensors_f16_payload,
+};
+
+#[inline]
+fn apply_chunk_xform(slice: &mut [u8], xform: u8, encode: bool) {
+    if xform == XFORM_X86_BCJ {
+        x86_bcj_code(slice, encode);
+    } else if xform == XFORM_TENSOR_BF16 {
+        let tmp = if encode {
+            bf16_exp_plane_encode(slice)
+        } else {
+            bf16_exp_plane_decode(slice)
+        };
+        slice.copy_from_slice(&tmp);
+    }
+}
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -507,7 +526,14 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                         }
                         for (s, end, z) in segs {
                             if z == 1 || z == 2 {
-                                let ranges = chunk_ranges(&ce.body[s..end], cdc_cfg);
+                                let ranges = if z == 1 && !ce.oifs_fn_spans.is_empty() {
+                                    // 2-Tier Function-Aligned Chunking for `OFS1`:
+                                    // Large functions (>= 1024 B) become solo chunks (zero birthday paradox!);
+                                    // small functions group via content-defined function cuts (~4 KiB avg).
+                                    chunk_oifs_two_tier(&ce.body[s..end], &ce.oifs_fn_spans, 1024, 4096)
+                                } else {
+                                    chunk_ranges(&ce.body[s..end], cdc_cfg)
+                                };
                                 let mut ri = 0usize;
                                 while ri < ranges.len() {
                                     let stripe_rel_start = ranges[ri].0;
@@ -657,6 +683,20 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                             let ch_h = *blake3::hash(&data[off..off + len]).as_bytes();
                             chs.push((off as u64, len as u32, ch_h, XFORM_RAW, 0, no_pref, None));
                         }
+                    }
+                } else if let Some(pay_off) = detect_safetensors_f16_payload(&e.rel, &data) {
+                    // Lossless BF16/FP16 `.safetensors` archive encoding:
+                    // keep JSON header verbatim (`XFORM_RAW`) and apply `XFORM_TENSOR_BF16`
+                    // (exponent-plane split `rol16(w, 1)`) to 8 MiB payload chunks!
+                    let step = opts.block_bytes.max(1 << 20);
+                    let hdr_h = *blake3::hash(&data[..pay_off]).as_bytes();
+                    chs.push((0u64, pay_off as u32, hdr_h, XFORM_RAW, 0, no_pref, None));
+                    let mut off = pay_off;
+                    while off < data.len() {
+                        let len = (data.len() - off).min(step);
+                        let ch_h = *blake3::hash(&data[off..off + len]).as_bytes();
+                        chs.push((off as u64, len as u32, ch_h, XFORM_TENSOR_BF16, 0, no_pref, None));
+                        off += len;
                     }
                 } else {
                     let xform = if cat == 2 && data.len() >= 4096 && &data[0..4] == b"\x7fELF" { XFORM_X86_BCJ } else { XFORM_RAW };
@@ -911,9 +951,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                     let f = File::open(ch.path.as_ref().unwrap())?;
                     file_read_exact_at(&f, dst, ch.file_off)?;
                 }
-                if ch.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(dst, true);
-                }
+                apply_chunk_xform(dst, ch.xform, true);
             }
             let c = if dict_id > 0 {
                 zstd_compress_with_cdict(&raw, &prepared_cdicts[(dict_id - 1) as usize])?
@@ -1556,9 +1594,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                 let cm = &arch.manifest.chunks[cid];
                 let s = cm.block_off as usize;
                 let slice = &mut raw[s..s + cm.len as usize];
-                if cm.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(slice, false);
-                }
+                apply_chunk_xform(slice, cm.xform, false);
                 if *blake3::hash(slice).as_bytes() != cm.blake3 {
                     bail!("chunk {cid} BLAKE3 mismatch in block {bi}");
                 }
@@ -1644,9 +1680,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                             let cm = &arch.manifest.chunks[cid];
                             let s = cm.block_off as usize;
                             let slice = &mut raw[s..s + cm.len as usize];
-                            if cm.xform == XFORM_X86_BCJ {
-                                x86_bcj_code(slice, false);
-                            }
+                            apply_chunk_xform(slice, cm.xform, false);
                             if *blake3::hash(slice).as_bytes() != cm.blake3 {
                                 bail!("chunk {cid} BLAKE3 mismatch in block {bi}");
                             }
@@ -1709,9 +1743,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                                     let cm = &arch.manifest.chunks[cid];
                                     let s = cm.block_off as usize;
                                     let slice = &mut raw[s..s + cm.len as usize];
-                                    if cm.xform == XFORM_X86_BCJ {
-                                        x86_bcj_code(slice, false);
-                                    }
+                                    apply_chunk_xform(slice, cm.xform, false);
                                     if *blake3::hash(slice).as_bytes() != cm.blake3 {
                                         bail!("chunk {cid} BLAKE3 mismatch in stripe block {bi}");
                                     }
@@ -1781,9 +1813,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
             let cm = &arch.manifest.chunks[cid];
             let s = cm.block_off as usize;
             let slice = &mut raw[s..s + cm.len as usize];
-            if cm.xform == XFORM_X86_BCJ {
-                x86_bcj_code(slice, false);
-            }
+            apply_chunk_xform(slice, cm.xform, false);
             if *blake3::hash(slice).as_bytes() != cm.blake3 {
                 bail!("chunk {cid} BLAKE3 mismatch in block {bi}");
             }
@@ -1938,7 +1968,12 @@ pub fn sync_from_source(
                             seg_list.extend_from_slice(&ce.extra_cdc);
                             for (s, sz) in seg_list {
                                 if sz > 0 && s + sz <= ce.body.len() {
-                                    for (ro, len) in chunk_ranges(&ce.body[s..s + sz], cdc_cfg) {
+                                    let ranges = if s == ce.tx_off && !ce.oifs_fn_spans.is_empty() {
+                                        chunk_oifs_two_tier(&ce.body[s..s + sz], &ce.oifs_fn_spans, 1024, 4096)
+                                    } else {
+                                        chunk_ranges(&ce.body[s..s + sz], cdc_cfg)
+                                    };
+                                    for (ro, len) in ranges {
                                         let off = s + ro;
                                         let ch = *blake3::hash(&ce.body[off..off + len]).as_bytes();
                                         local_chunks.entry(ch).or_insert_with(|| LocalChunkSrc::CanonBinSlice(p.clone(), off, len));
@@ -2183,9 +2218,7 @@ pub fn sync_from_source(
                         let cm = &arch.manifest.chunks[cid];
                         let s = cm.block_off as usize;
                         let slice = &mut raw[s..s + cm.len as usize];
-                        if cm.xform == XFORM_X86_BCJ {
-                            x86_bcj_code(slice, false);
-                        }
+                        apply_chunk_xform(slice, cm.xform, false);
                         if *blake3::hash(slice).as_bytes() != cm.blake3 {
                             bail!("synced chunk {cid} BLAKE3 mismatch");
                         }
@@ -2269,9 +2302,7 @@ pub fn sync_from_source(
                 let cm = &arch.manifest.chunks[cid];
                 let s = cm.block_off as usize;
                 let slice = &mut raw[s..s + cm.len as usize];
-                if cm.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(slice, false);
-                }
+                apply_chunk_xform(slice, cm.xform, false);
                 if *blake3::hash(slice).as_bytes() != cm.blake3 {
                     bail!("synced chunk {cid} BLAKE3 mismatch");
                 }
@@ -2311,9 +2342,7 @@ pub fn sync_from_source(
                             let cm = &arch.manifest.chunks[cid];
                             let s = cm.block_off as usize;
                             let slice = &mut raw[s..s + cm.len as usize];
-                            if cm.xform == XFORM_X86_BCJ {
-                                x86_bcj_code(slice, false);
-                            }
+                            apply_chunk_xform(slice, cm.xform, false);
                             if *blake3::hash(slice).as_bytes() != cm.blake3 {
                                 bail!("synced stripe chunk {cid} BLAKE3 mismatch");
                             }
@@ -2539,6 +2568,95 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                         }
                     }
 
+                    // Fast path for >= 1 MiB BF16/FP16 `.safetensors` AI weight checkpoints:
+                    // Use `XFORM_TENSOR_BF16_DELTA` (Ordered-BF16 Zigzag-Subtraction byte planes)!
+                    // Chunk 0 stores the raw JSON header + initial payload prefix via zstd prefix-delta;
+                    // chunks 1..N store exact 8 MiB aligned Ordered-BF16 Zigzag-Sub planes (34%+ smaller than zstd --patch-from!).
+                    if e.rel.ends_with(".safetensors") && e.size >= (1 << 20) && oe.size >= (1 << 20) {
+                        let mut head_new = vec![0u8; (64 * 1024).min(e.size as usize)];
+                        let mut head_old = vec![0u8; (64 * 1024).min(oe.size as usize)];
+                        let ok_st = File::open(&e.full)
+                            .and_then(|mut f| f.read_exact(&mut head_new))
+                            .is_ok()
+                            && File::open(&oe.full)
+                                .and_then(|mut f| f.read_exact(&mut head_old))
+                                .is_ok();
+                        if ok_st {
+                            if let (Some(pay_new), Some(pay_old)) = (
+                                detect_safetensors_f16_header(&e.rel, &head_new, e.size),
+                                detect_safetensors_f16_header(&oe.rel, &head_old, oe.size),
+                            ) {
+                                let new_pay_len = e.size as usize - pay_new;
+                                let old_pay_len = oe.size as usize - pay_old;
+                                let n_pay_chunks = (new_pay_len + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES;
+                                // Chunk 0: JSON header (`0..pay_new`) compressed against old JSON header (`0..pay_old`)
+                                let mut hdr_new = vec![0u8; pay_new];
+                                let mut hdr_old = vec![0u8; pay_old];
+                                file_read_exact_at(&File::open(&e.full)?, &mut hdr_new, 0)?;
+                                file_read_exact_at(&File::open(&oe.full)?, &mut hdr_old, 0)?;
+                                let hdr_sa = zstd::bulk::compress(&hdr_new, 3)?.len();
+                                let hdr_df = zstd_compress_prefix(&hdr_old, &hdr_new, dlvl)?;
+
+                                let pay_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_pay_chunks)
+                                    .into_par_iter()
+                                    .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
+                                        let f_new = File::open(&e.full)?;
+                                        let f_old = File::open(&oe.full)?;
+                                        let rel_off = ci * DELTA_CHUNK_BYTES;
+                                        let nlen = (new_pay_len - rel_off).min(DELTA_CHUNK_BYTES);
+                                        let mut nbuf = vec![0u8; nlen];
+                                        file_read_exact_at(&f_new, &mut nbuf, (pay_new + rel_off) as u64)?;
+                                        let olen = if rel_off < old_pay_len {
+                                            (old_pay_len - rel_off).min(nlen)
+                                        } else {
+                                            0
+                                        };
+                                        let mut obuf = vec![0u8; olen];
+                                        if olen > 0 {
+                                            file_read_exact_at(&f_old, &mut obuf, (pay_old + rel_off) as u64)?;
+                                        }
+                                        let exp_sa = zstd::bulk::compress(&bf16_exp_plane_encode(&nbuf), 3)?.len();
+                                        let sub_planes = bf16_ordered_sub_encode(&obuf, &nbuf);
+                                        let df = zstd_compress_block(&sub_planes, dlvl)?;
+                                        Ok((nlen as u32, df, exp_sa))
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+
+                                let n_chunks = 1 + n_pay_chunks as u32;
+                                let mut c_raw = Vec::with_capacity(n_chunks as usize);
+                                let mut c_cmp = Vec::with_capacity(n_chunks as usize);
+                                let mut payload = Vec::new();
+                                let mut standalone_tot = hdr_sa;
+                                let mut delta_tot = hdr_df.len();
+                                c_raw.push(pay_new as u32);
+                                c_cmp.push(hdr_df.len() as u32);
+                                payload.extend_from_slice(&hdr_df);
+                                for (rl, df, sa) in pay_parts {
+                                    standalone_tot += sa;
+                                    delta_tot += df.len();
+                                    c_raw.push(rl);
+                                    c_cmp.push(df.len() as u32);
+                                    payload.extend_from_slice(&df);
+                                }
+                                if (delta_tot as u64) < e.size && (delta_tot + 256) * 20 <= standalone_tot * 19 {
+                                    return Ok(BlobDecision::ChunkDelta {
+                                        base_rel: oe.rel.clone(),
+                                        base_size: oe.size,
+                                        xform: XFORM_TENSOR_BF16_DELTA,
+                                        delta: DeltaEntry {
+                                            n_chunks,
+                                            payload_len: payload.len() as u64,
+                                            file_off: 0,
+                                            chunk_raw: c_raw,
+                                            chunk_comp: c_cmp,
+                                        },
+                                        payload,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
                     let n_chunks = ((e.size + DELTA_CHUNK_BYTES as u64 - 1) / DELTA_CHUNK_BYTES as u64) as u32;
                     let parts: Vec<(u32, Vec<u8>, usize)> = (0..n_chunks)
                         .into_par_iter()
@@ -2690,9 +2808,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                 let f = File::open(ch.path.as_ref().unwrap())?;
                 let dst = &mut raw[ch.block_off as usize..ch.block_off as usize + ch.len as usize];
                 file_read_exact_at(&f, dst, ch.file_off)?;
-                if ch.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(dst, true);
-                }
+                apply_chunk_xform(dst, ch.xform, true);
             }
             zstd_compress_block(&raw, level)
         })
@@ -2888,9 +3004,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
             let cm = &arch.manifest.chunks[cid];
             let s = cm.block_off as usize;
             let slice = &mut raw[s..s + cm.len as usize];
-            if cm.xform == XFORM_X86_BCJ {
-                x86_bcj_code(slice, false);
-            }
+            apply_chunk_xform(slice, cm.xform, false);
             if *blake3::hash(slice).as_bytes() != cm.blake3 {
                 bail!("delta literal chunk {cid} BLAKE3 mismatch");
             }
@@ -2964,6 +3078,84 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         }
         let f_old = File::open(old_dir.join(base_rel))?;
         let mut hasher = blake3::Hasher::new();
+        if *xform == XFORM_TENSOR_BF16_DELTA {
+            // Ordered-BF16 Zigzag-Subtraction `.safetensors` delta reconstruction!
+            // Chunk 0 = JSON header (prefix-delta against old JSON header);
+            // Chunks 1..N = 8 MiB Ordered-BF16 Zigzag-Sub planes decoded in parallel!
+            if dd.n_chunks == 0 {
+                bail!("empty XFORM_TENSOR_BF16_DELTA on {}", base_rel);
+            }
+            let mut tot = 0u64;
+            let mut old_hlen_b = [0u8; 8];
+            file_read_exact_at(&f_old, &mut old_hlen_b, 0)?;
+            let pay_old = 8usize + u64::from_le_bytes(old_hlen_b) as usize;
+            if pay_old as u64 > *base_size {
+                bail!("invalid old safetensors header length on {}", base_rel);
+            }
+            let old_pay_len = (*base_size as usize) - pay_old;
+
+            // Decode Chunk 0 (JSON header)
+            let hdr_rlen = dd.chunk_raw[0] as usize;
+            let hdr_clen = dd.chunk_comp[0] as usize;
+            let hdr_comp = src.read_range(dd.file_off, hdr_clen)?;
+            let mut old_hdr = vec![0u8; pay_old];
+            file_read_exact_at(&f_old, &mut old_hdr, 0)?;
+            let new_hdr = zstd_decompress_prefix(&old_hdr, &hdr_comp, hdr_rlen)?;
+            hasher.update(&new_hdr);
+            for f in &mut out_files {
+                f.write_all(&new_hdr)?;
+            }
+            tot += hdr_rlen as u64;
+
+            // Compute offsets for payload chunks 1..N and decode in bounded parallel batches (8 chunks = 64 MiB)!
+            let mut p_off = dd.file_off + hdr_clen as u64;
+            let mut p_jobs: Vec<(usize, u64, usize, usize)> = Vec::with_capacity((dd.n_chunks as usize) - 1);
+            for ci in 1..dd.n_chunks as usize {
+                let rlen = dd.chunk_raw[ci] as usize;
+                let clen = dd.chunk_comp[ci] as usize;
+                p_jobs.push((ci - 1, p_off, rlen, clen));
+                p_off += clen as u64;
+            }
+            let base_path = old_dir.join(base_rel);
+            for batch in p_jobs.chunks(8) {
+                let decoded: Vec<Vec<u8>> = batch
+                    .par_iter()
+                    .map(|&(p_idx, foff, rlen, clen)| -> Result<Vec<u8>> {
+                        let comp = src.read_range(foff, clen)?;
+                        let delta_planes = zstd::bulk::decompress(&comp, rlen)?;
+                        let rel_off = p_idx * DELTA_CHUNK_BYTES;
+                        let olen = if rel_off < old_pay_len {
+                            (old_pay_len - rel_off).min(rlen)
+                        } else {
+                            0
+                        };
+                        let mut obuf = vec![0u8; olen];
+                        if olen > 0 {
+                            file_read_exact_at(&File::open(&base_path)?, &mut obuf, (pay_old + rel_off) as u64)?;
+                        }
+                        Ok(bf16_ordered_sub_decode(&obuf, &delta_planes))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for nbuf in decoded {
+                    hasher.update(&nbuf);
+                    for f in &mut out_files {
+                        f.write_all(&nbuf)?;
+                    }
+                    tot += nbuf.len() as u64;
+                }
+            }
+            let got_h = *hasher.finalize().as_bytes();
+            for (&fi, f) in fis.iter().zip(out_files.iter()) {
+                if let EntryBody::FileChunkDelta { size, blake3, .. } = arch.manifest.entries[fi].body {
+                    if tot != size || got_h != blake3 {
+                        bail!("tensor delta BLAKE3 mismatch on {}", arch.manifest.entries[fi].rel);
+                    }
+                }
+                set_file_mode(&f, arch.manifest.entries[fi].mode)?;
+            }
+            return Ok(());
+        }
+
         let mut pay_off = dd.file_off;
         let mut tot = 0u64;
         for ci in 0..dd.n_chunks as usize {
@@ -3118,9 +3310,7 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                 let cm = &arch.manifest.chunks[cid];
                 let s = cm.block_off as usize;
                 let slice = &mut raw[s..s + cm.len as usize];
-                if cm.xform == XFORM_X86_BCJ {
-                    x86_bcj_code(slice, false);
-                }
+                apply_chunk_xform(slice, cm.xform, false);
                 if *blake3::hash(slice).as_bytes() != cm.blake3 {
                     bail!("chunk {cid} BLAKE3 mismatch");
                 }
@@ -3172,7 +3362,7 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                     let cm = &arch.manifest.chunks[cid];
                     let s = cm.block_off as usize;
                     let slice = &mut raw[s..s + cm.len as usize];
-                    if cm.xform == XFORM_X86_BCJ { x86_bcj_code(slice, false); }
+                    apply_chunk_xform(slice, cm.xform, false);
                     if *blake3::hash(slice).as_bytes() != cm.blake3 {
                         bail!("chunk {cid} BLAKE3 mismatch");
                     }
@@ -3208,7 +3398,7 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                         let cm = &arch.manifest.chunks[cid];
                         let s = cm.block_off as usize;
                         let slice = &mut raw[s..s + cm.len as usize];
-                        if cm.xform == XFORM_X86_BCJ { x86_bcj_code(slice, false); }
+                        apply_chunk_xform(slice, cm.xform, false);
                         if *blake3::hash(slice).as_bytes() != cm.blake3 {
                             bail!("stripe chunk {cid} BLAKE3 mismatch");
                         }
