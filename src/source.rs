@@ -80,7 +80,36 @@ impl RangeSource for FileRangeSource {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+impl RangeSource for FileRangeSource {
+    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        use std::os::windows::fs::FileExt;
+        let mut buf = vec![0u8; len];
+        let mut done = 0;
+        while done < len {
+            let n = self.file.seek_read(&mut buf[done..], offset + done as u64)?;
+            if n == 0 {
+                bail!("unexpected EOF reading archive at offset {}", offset + done as u64);
+            }
+            done += n;
+        }
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.reqs.fetch_add(1, Ordering::Relaxed);
+        Ok(buf)
+    }
+    fn read_prefix(&self, offset: u64, max_len: usize) -> Result<Vec<u8>> {
+        let avail = self.file_len.saturating_sub(offset) as usize;
+        self.read_range(offset, max_len.min(avail))
+    }
+    fn total_bytes_read(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+    fn total_requests(&self) -> u64 {
+        self.reqs.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 impl RangeSource for FileRangeSource {
     fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         use std::io::{Seek, SeekFrom};

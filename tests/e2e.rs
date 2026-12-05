@@ -18,6 +18,7 @@ fn test_file_mode(m: &fs::Metadata) -> u32 {
     canonpack::crypto_fs::file_mode(m)
 }
 
+#[cfg(unix)]
 fn test_symlink(target: &str, dst: &Path) {
     canonpack::crypto_fs::create_symlink(target, dst).unwrap();
 }
@@ -508,6 +509,7 @@ fn golden_v0_1_0_backward_compatibility_and_arm64_roundtrip() {
     let out_v1 = td.join("v1");
     let out_v2_d = td.join("v2_extract");
     let out_v2_sync = td.join("v2_sync");
+    #[cfg(unix)]
     let out_v2_apply = td.join("v2_apply");
 
     // 2. Extract signed full v1 golden archive (contains both x86-64 and ARM64 ELF binaries!)
@@ -528,14 +530,20 @@ fn golden_v0_1_0_backward_compatibility_and_arm64_roundtrip() {
     assert!(sync_st.success());
 
     // 5. Apply signed v1 -> v2 delta golden archive!
-    assert!(Command::new(bin())
-        .args(["-t2", "--pubkey"]).arg(&pk)
-        .args(["--reflink", "--atomic", "apply"]).arg(&out_v1).arg(&g_diff).arg(&out_v2_apply)
-        .status().unwrap().success());
+    // Note: the v0.1.0 golden delta binds exact POSIX executable modes (`0755` on `app/1.0.0/x64_bin`
+    // and `arm_bin`) in `base_fp`, which Windows NTFS cannot store in `Metadata::permissions`.
+    #[cfg(unix)]
+    {
+        assert!(Command::new(bin())
+            .args(["-t2", "--pubkey"]).arg(&pk)
+            .args(["--reflink", "--atomic", "apply"]).arg(&out_v1).arg(&g_diff).arg(&out_v2_apply)
+            .status().unwrap().success());
+    }
 
-    // All three v2 reconstruction paths (extract, HTTP Range sync, delta apply) MUST produce identical trees!
+    // All v2 reconstruction paths (extract, HTTP Range sync, and Unix delta apply) MUST produce identical trees!
     let snap_d = dir_snapshot(&out_v2_d);
     assert_eq!(dir_snapshot(&out_v2_sync), snap_d);
+    #[cfg(unix)]
     assert_eq!(dir_snapshot(&out_v2_apply), snap_d);
 
     let _ = fs::remove_dir_all(&td);
