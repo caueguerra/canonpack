@@ -107,6 +107,15 @@ Every GitHub Release automatically builds and publishes its own `--cdc=8 --dict-
 canonpack self-update
 ```
 
+**Measured live on `canonpack v0.4.0 → v0.4.1` GitHub Release binaries (100% SHA-256 bit-exact across all 4 platforms):**
+
+| Platform (`v0.4.0 → v0.4.1`) | Raw Binary | Full `.cpk` | **`canonpack` Incremental HTTP Sync** | Chunks Reused |
+|---|---:|---:|---:|---:|
+| **Linux x86-64 static musl** | 4.43 MB | 2.00 MB | **0.48 MB** (**-89.1% vs binary**, **-75.7% vs `.cpk`**) | 1,053 / 1,130 (93.2%) |
+| **Linux aarch64 static musl** | 3.74 MB | 1.85 MB | **0.48 MB** (**-87.1% vs binary**, **-73.8% vs `.cpk`**) | 939 / 1,003 (93.6%) |
+| **macOS ARM64 (Apple Silicon)** | 3.54 MB | 1.56 MB | **0.55 MB** (**-84.5% vs binary**, **-64.9% vs `.cpk`**) | 220 / 259 (84.9%) |
+| **Windows x86-64 (`.exe`)** | 4.00 MB | 1.67 MB | **0.63 MB** (**-84.2% vs binary**, **-62.3% vs `.cpk`**) | 943 / 1,056 (89.3%) |
+
 ### Build & Test from Source
 ```sh
 cargo build --release
