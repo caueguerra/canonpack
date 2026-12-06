@@ -1,0 +1,51 @@
+name: Linux x86-64 Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      rtt_ms:
+        description: "Simulated WAN RTT in ms"
+        required: false
+        default: "40"
+      rounds:
+        description: "Number of benchmark rounds"
+        required: false
+        default: "3"
+
+jobs:
+  bench-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install tools (libarchive-tools, zstd, python3)
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools zstd
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Run benchmarks/repro.py on bare-metal Linux x86-64
+        run: |
+          lscpu | grep -E 'Model name|Architecture|CPU\(s\):' || uname -a
+          mkdir -p bench-out
+          python3 benchmarks/repro.py \
+            --bin ./target/release/canonpack \
+            --rtt-ms "${{ inputs.rtt_ms || '40' }}" \
+            --rounds "${{ inputs.rounds || '3' }}" \
+            --output bench-out/linux_x86_64_rtt40.json
+      - name: Benchmark first-install extraction speed vs bsdtar on Linux x86-64
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, statistics, subprocess, tempfile, time
+          from pathlib import Path
+          d = json.loads(Path("bench-out/linux_x86_64_rtt40.json").read_text())
+          print("\n=== JSON Summary ===")
+          for lbl, t in d["transitions"].items():
+              a = t["arch_pkg_bytes"]
+              m = t["methods"]["canonpack_multi_range"]
+              s = t["methods"]["canonpack_single_range"]
+              df = t["methods"]["canonpack_diff_apply"]
+              print(f"  {lbl:28s}: FULL={m['full_archive_bytes']/1e6:5.2f}MB ({100*(m['full_archive_bytes']/a-1):+5.2f}%) | MULTI={m['http_bytes']/1e6:5.2f}MB (-{m['saved_vs_arch_pct']:.1f}%, {m['http_reqs']} reqs, {m['med_s']:.2f}s, {m['med_rss']:.1f}MiB) | SINGLE={s['http_bytes']/1e6:5.2f}MB ({s['http_reqs']} reqs, {s['med_s']:.2f}s) | DIFF={df['bytes']/1e6:5.2f}MB (-{df['saved_vs_arch_pct']:.1f}%, apply {df['med_s']:.2f}s)")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-benchmark
+          path: bench-out/linux_x86_64_rtt40.json

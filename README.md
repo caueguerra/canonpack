@@ -77,9 +77,15 @@ Measured on Linux aarch64 static musl (7 vCPU VM) and macOS arm64 (full report i
 
 ---
 
-## Build & Usage
+## Install & Build
 
-### Build & Test
+### Prebuilt Binaries (Linux x86-64/aarch64 static musl, macOS ARM64, Windows x86-64)
+Download the latest release binary + `.sha256` from [GitHub Releases](https://github.com/caueguerra/canonpack/releases), or install via Cargo:
+```sh
+cargo install canonpack
+```
+
+### Build & Test from Source
 ```sh
 cargo build --release
 cargo test  --release

@@ -1148,7 +1148,64 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
     assert!(err.to_string().contains("ETag") || err.to_string().contains("mid-sync"), "expected ETag error, got: {err}");
     assert!(!out_fail.exists(), "failed sync must not leave partial output dir");
 
-    // 5. Lossless BF16 `.safetensors` AI weight full archive (XFORM_TENSOR_BF16) + fine-tune delta (XFORM_TENSOR_BF16_DELTA)!
+    // 5. Transient HTTP 503 retry recovery (server returns 503 on first 2 requests, then serves 206!)
+    let retry_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rport = retry_listener.local_addr().unwrap().port();
+    let rdata = fs::read(&arc).unwrap();
+    let rstop = Arc::new(AtomicBool::new(false));
+    let rstop_c = rstop.clone();
+    let r_attempts = Arc::new(AtomicU64::new(0));
+    let r_attempts_c = r_attempts.clone();
+    thread::spawn(move || {
+        retry_listener.set_nonblocking(true).unwrap();
+        while !rstop_c.load(Ordering::Relaxed) {
+            match retry_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let n_try = r_attempts_c.fetch_add(1, Ordering::Relaxed);
+                    let mut req_buf = [0u8; 4096];
+                    let rn = stream.read(&mut req_buf).unwrap_or(0);
+                    if n_try < 2 {
+                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..rn]);
+                    let mut s = 0usize;
+                    let mut e = rdata.len() - 1;
+                    for line in req.lines() {
+                        if let Some(rest) = line.strip_prefix("Range: bytes=").or_else(|| line.strip_prefix("range: bytes=")) {
+                            let first = rest.trim().split(',').next().unwrap_or("");
+                            let parts: Vec<&str> = first.trim().split('-').collect();
+                            if parts.len() == 2 {
+                                s = parts[0].parse().unwrap_or(0);
+                                e = parts[1].parse::<usize>().unwrap_or(rdata.len() - 1).min(rdata.len() - 1);
+                            }
+                        }
+                    }
+                    if req.contains(',') {
+                        let _ = stream.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    } else {
+                        let sl = &rdata[s..=e];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"retry-ok\"\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            rdata.len(), sl.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(sl);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(std::time::Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+    });
+    let out_retry = td.join("out_retry_ok");
+    sync(&format!("http://127.0.0.1:{rport}/win_v2.cpk"), Some(&d1), &out_retry, &ExtractOpts { pubkey: Some(pk.clone()), atomic: true, ..Default::default() }).unwrap();
+    rstop.store(true, Ordering::Relaxed);
+    assert!(r_attempts.load(Ordering::Relaxed) >= 4, "expected retry attempts after initial 503s");
+    assert_eq!(dir_snapshot(&out_retry), dir_snapshot(&d2));
+
+    // 6. Lossless BF16 `.safetensors` AI weight full archive (XFORM_TENSOR_BF16) + fine-tune delta (XFORM_TENSOR_BF16_DELTA)!
     let make_bf16_st = |delta_ulp: i16| -> Vec<u8> {
         let hdr_json = br#"{"w":{"dtype":"BF16","shape":[600000],"data_offsets":[0,1200000]}}"#;
         let mut b = Vec::with_capacity(8 + hdr_json.len() + 1_200_000);

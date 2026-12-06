@@ -229,41 +229,89 @@ impl HttpRangeSource {
         Ok(())
     }
 
+    fn call_with_retry(&self, range_hdr: &str, multi: bool) -> Result<Option<ureq::Response>> {
+        const MAX_ATTEMPTS: usize = 4; // 1 initial + 3 retries
+        let mut backoff_ms = 150u64;
+        for attempt in 0..MAX_ATTEMPTS {
+            let req = self.apply_conditional(self.agent.get(&self.url).set("Range", range_hdr));
+            match req.call() {
+                Ok(r) => return Ok(Some(r)),
+                Err(ureq::Error::Status(412, _)) => {
+                    bail!("remote archive changed mid-sync (HTTP 412 Precondition Failed on If-Match)");
+                }
+                Err(ureq::Error::Status(400 | 416 | 501, _)) if multi => {
+                    self.multi_range_ok.store(false, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                Err(ureq::Error::Status(429 | 500 | 502 | 503 | 504, resp)) => {
+                    let st = resp.status();
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        bail!("HTTP Range GET {} failed after {} attempts (last status {})", self.url, MAX_ATTEMPTS, st);
+                    }
+                }
+                Err(ureq::Error::Transport(e)) => {
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        return Err(anyhow::Error::new(ureq::Error::Transport(e)))
+                            .with_context(|| format!("HTTP Range GET {} ({}) failed after {} attempts", self.url, range_hdr, MAX_ATTEMPTS));
+                    }
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("HTTP Range GET {} ({})", self.url, range_hdr));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(2000);
+        }
+        unreachable!()
+    }
+
     fn fetch_single(&self, offset: u64, len: usize, allow_short: bool) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
         let end = offset + (len as u64) - 1;
         let range_hdr = format!("bytes={offset}-{end}");
-        let req = self.apply_conditional(self.agent.get(&self.url).set("Range", &range_hdr));
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(412, _)) => {
-                bail!("remote archive changed mid-sync (HTTP 412 Precondition Failed on If-Match)");
+        const MAX_BODY_ATTEMPTS: usize = 4;
+        let mut backoff_ms = 150u64;
+        for attempt in 0..MAX_BODY_ATTEMPTS {
+            let resp = self
+                .call_with_retry(&range_hdr, false)?
+                .context("unexpected None on single-range request")?;
+            let status = resp.status();
+            if status != 206 && status != 200 {
+                bail!("unexpected HTTP status {status} for Range request");
             }
-            Err(e) => return Err(e).with_context(|| format!("HTTP Range GET {} ({})", self.url, range_hdr)),
-        };
-        let status = resp.status();
-        if status != 206 && status != 200 {
-            bail!("unexpected HTTP status {status} for Range request");
-        }
-        self.check_and_pin_headers(&resp)?;
-        let mut buf = Vec::with_capacity(len);
-        resp.into_reader().read_to_end(&mut buf)?;
-        self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-        self.reqs.fetch_add(1, Ordering::Relaxed);
-        if status == 200 {
-            let s = offset as usize;
-            if s > buf.len() || (!allow_short && s + len > buf.len()) {
-                bail!("HTTP 200 response shorter than requested range");
+            self.check_and_pin_headers(&resp)?;
+            let mut buf = Vec::with_capacity(len);
+            if let Err(io_err) = resp.into_reader().read_to_end(&mut buf) {
+                if attempt + 1 < MAX_BODY_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(2000);
+                    continue;
+                }
+                return Err(io_err).with_context(|| format!("read HTTP body {} ({})", self.url, range_hdr));
             }
-            let e = (s + len).min(buf.len());
-            return Ok(buf[s..e].to_vec());
+            self.bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.reqs.fetch_add(1, Ordering::Relaxed);
+            if status == 200 {
+                let s = offset as usize;
+                if s > buf.len() || (!allow_short && s + len > buf.len()) {
+                    bail!("HTTP 200 response shorter than requested range");
+                }
+                let e = (s + len).min(buf.len());
+                return Ok(buf[s..e].to_vec());
+            }
+            if !allow_short && buf.len() != len {
+                if attempt + 1 < MAX_BODY_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(2000);
+                    continue;
+                }
+                bail!("HTTP 206 returned {} bytes, expected {len}", buf.len());
+            }
+            return Ok(buf);
         }
-        if !allow_short && buf.len() != len {
-            bail!("HTTP 206 returned {} bytes, expected {len}", buf.len());
-        }
-        Ok(buf)
+        unreachable!()
     }
 
     fn try_fetch_multi(&self, ranges: &[(u64, usize)]) -> Result<Option<Vec<Vec<u8>>>> {
@@ -275,45 +323,57 @@ impl HttpRangeSource {
             let end = off + (len as u64) - 1;
             hdr.push_str(&format!("{off}-{end}"));
         }
-        let req = self.apply_conditional(self.agent.get(&self.url).set("Range", &hdr));
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(412, _)) => {
-                bail!("remote archive changed mid-sync (HTTP 412 Precondition Failed on If-Match)");
-            }
-            Err(ureq::Error::Status(400 | 416 | 501, _)) => {
+        const MAX_BODY_ATTEMPTS: usize = 4;
+        let mut backoff_ms = 150u64;
+        for attempt in 0..MAX_BODY_ATTEMPTS {
+            let resp = match self.call_with_retry(&hdr, true)? {
+                Some(r) => r,
+                None => return Ok(None),
+            };
+            let status = resp.status();
+            let ct = resp.header("Content-Type").unwrap_or("").to_owned();
+            if status != 206 {
+                // Some servers (e.g. S3) reply 200 OK to multi-range; don't read a huge 200 body blindly—
+                // disable multi-range and let caller fall back cleanly to single-range keep-alive!
                 self.multi_range_ok.store(false, Ordering::Relaxed);
                 return Ok(None);
             }
-            Err(e) => return Err(e).with_context(|| format!("HTTP multi-range GET {}", self.url)),
-        };
+            self.check_and_pin_headers(&resp)?;
 
-        let status = resp.status();
-        let ct = resp.header("Content-Type").unwrap_or("").to_owned();
-        if status != 206 {
-            // Some servers (e.g. S3) reply 200 OK to multi-range; don't read a huge 200 body blindly—
-            // disable multi-range and let caller fall back cleanly to single-range keep-alive!
-            self.multi_range_ok.store(false, Ordering::Relaxed);
-            return Ok(None);
+            let boundary = match extract_boundary(&ct) {
+                Some(b) => b,
+                None => {
+                    // Server ignored extra ranges or returned single-part 206; disable multi-range and fall back.
+                    self.multi_range_ok.store(false, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            };
+
+            let mut body = Vec::new();
+            if let Err(io_err) = resp.into_reader().read_to_end(&mut body) {
+                if attempt + 1 < MAX_BODY_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(2000);
+                    continue;
+                }
+                return Err(io_err).with_context(|| format!("read HTTP multi-range body {}", self.url));
+            }
+            self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
+            self.reqs.fetch_add(1, Ordering::Relaxed);
+
+            match parse_multipart_byteranges(&body, &boundary, ranges) {
+                Ok(parts) => return Ok(Some(parts)),
+                Err(e) => {
+                    if attempt + 1 < MAX_BODY_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(2000);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
-        self.check_and_pin_headers(&resp)?;
-
-        let boundary = match extract_boundary(&ct) {
-            Some(b) => b,
-            None => {
-                // Server ignored extra ranges or returned single-part 206; disable multi-range and fall back.
-                self.multi_range_ok.store(false, Ordering::Relaxed);
-                return Ok(None);
-            }
-        };
-
-        let mut body = Vec::new();
-        resp.into_reader().read_to_end(&mut body)?;
-        self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
-        self.reqs.fetch_add(1, Ordering::Relaxed);
-
-        let parts = parse_multipart_byteranges(&body, &boundary, ranges)?;
-        Ok(Some(parts))
+        unreachable!()
     }
 }
 

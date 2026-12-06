@@ -3,10 +3,13 @@ name = "canonpack"
 version = "0.4.0"
 edition = "2021"
 license = "MIT"
+readme = "README.md"
+homepage = "https://github.com/caueguerra/canonpack"
 repository = "https://github.com/caueguerra/canonpack"
 description = "Address-invariant canonical binary archiver, single-file FastCDC HTTP Range sync engine, and signed zero-cache delta distributor"
 keywords = ["compression", "archive", "delta", "http-range", "elf"]
 categories = ["command-line-utilities", "compression"]
+exclude = [".github/", "benchmarks/"]
 
 [lib]
 name = "canonpack"
