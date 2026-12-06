@@ -1387,5 +1387,112 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         assert!(String::from_utf8_lossy(&ver.stdout).contains("canonpack "));
     }
 
+    // 8. Zero-friction `import` bridge (.tar.gz, .tar.zst, .zip -> canonical signed .cpk) + C ABI FFI verification!
+    {
+        let imp_src = td.join("import_src");
+        let imp_wrap = imp_src.join("myapp-1.0");
+        fs::create_dir_all(imp_wrap.join("bin")).unwrap();
+        fs::write(imp_wrap.join("bin/hello.txt"), b"hello from imported archive!\n".repeat(200)).unwrap();
+        fs::write(imp_wrap.join("README.md"), b"# MyApp\n").unwrap();
+
+        // Build a .tar.gz with a single top-level wrapper dir `myapp-1.0/`
+        let tgz_path = td.join("myapp-1.0.tar.gz");
+        {
+            let f = fs::File::create(&tgz_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(enc);
+            tb.append_dir_all("myapp-1.0", &imp_wrap).unwrap();
+            let enc = tb.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        // Build a .tar.zst
+        let tzst_path = td.join("myapp-1.0.tar.zst");
+        {
+            let f = fs::File::create(&tzst_path).unwrap();
+            let enc = zstd::stream::write::Encoder::new(f, 1).unwrap().auto_finish();
+            let mut tb = tar::Builder::new(enc);
+            tb.append_dir_all("myapp-1.0", &imp_wrap).unwrap();
+            tb.finish().unwrap();
+        }
+        // Build a .zip
+        let zip_path = td.join("myapp-1.0.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("myapp-1.0/bin/hello.txt", opts).unwrap();
+            zw.write_all(&b"hello from imported archive!\n".repeat(200)).unwrap();
+            zw.start_file("myapp-1.0/README.md", opts).unwrap();
+            zw.write_all(b"# MyApp\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let imp_opts = CreateOpts {
+            level: 3,
+            block_bytes: 1 << 20,
+            cdc_avg_kb: 16,
+            elf_canon: true,
+            dict_chunks: true,
+            order_invariant: false,
+            sign_key: Some(sk.clone()),
+        };
+
+        for (label, src_arc) in [("tgz", &tgz_path), ("tzst", &tzst_path), ("zip", &zip_path)] {
+            let out_cpk = td.join(format!("imported_{label}.cpk"));
+            let (_fmt, cnt) = canonpack::import_archive(src_arc, &out_cpk, imp_opts.clone(), true).unwrap();
+            assert!(cnt >= 2, "expected entries imported for {label}");
+            let out_dir = td.join(format!("imported_out_{label}"));
+            unpack(
+                &out_cpk,
+                &out_dir,
+                &ExtractOpts { pubkey: Some(pk.clone()), atomic: true, ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(fs::read(out_dir.join("README.md")).unwrap(), b"# MyApp\n");
+            assert_eq!(
+                fs::read(out_dir.join("bin/hello.txt")).unwrap(),
+                b"hello from imported archive!\n".repeat(200)
+            );
+        }
+
+        // Verify C ABI FFI symbols directly (pack, verify, sync with stats, last_error)
+        unsafe {
+            let c_src = std::ffi::CString::new(imp_wrap.to_str().unwrap()).unwrap();
+            let c_cpk = std::ffi::CString::new(td.join("ffi.cpk").to_str().unwrap()).unwrap();
+            let c_sk = std::ffi::CString::new(sk.to_str().unwrap()).unwrap();
+            let c_pk = std::ffi::CString::new(pk.to_str().unwrap()).unwrap();
+            let c_out = std::ffi::CString::new(td.join("ffi_out").to_str().unwrap()).unwrap();
+
+            assert_eq!(
+                canonpack::ffi::canonpack_pack(c_src.as_ptr(), c_cpk.as_ptr(), 3, 16, 1, 0, c_sk.as_ptr()),
+                0
+            );
+            assert_eq!(canonpack::ffi::canonpack_verify(c_cpk.as_ptr(), c_pk.as_ptr()), 0);
+            let mut st = canonpack::ffi::CanonpackSyncStats::default();
+            assert_eq!(
+                canonpack::ffi::canonpack_sync(
+                    c_cpk.as_ptr(),
+                    c_src.as_ptr(),
+                    c_out.as_ptr(),
+                    c_pk.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    1,
+                    &mut st
+                ),
+                0
+            );
+            assert_eq!(st.sig_verified, 1);
+            assert!(st.reused_chunks > 0);
+            assert_eq!(fs::read(td.join("ffi_out/README.md")).unwrap(), b"# MyApp\n");
+
+            // Failure path sets non-empty last_error
+            let bad = std::ffi::CString::new("/nonexistent/does_not_exist.cpk").unwrap();
+            assert_ne!(canonpack::ffi::canonpack_verify(bad.as_ptr(), std::ptr::null()), 0);
+            let err_s = std::ffi::CStr::from_ptr(canonpack::ffi::canonpack_last_error()).to_str().unwrap();
+            assert!(!err_s.is_empty());
+        }
+    }
+
     let _ = fs::remove_dir_all(&td);
 }

@@ -1,0 +1,153 @@
+name: "Canonpack Release Pack & Import"
+description: "Pack a directory or convert an existing .tar.gz/.tar.zst/.zip into a signed, HTTP-Range-syncable CPX5 .cpk archive"
+author: "caueguerra"
+
+branding:
+  icon: "package"
+  color: "blue"
+
+inputs:
+  source:
+    description: "Source directory (mode=pack) or existing .tar/.tar.gz/.tar.zst/.zip archive (mode=import)"
+    required: true
+  output:
+    description: "Output .cpk archive file path"
+    required: true
+  mode:
+    description: "pack (directory) or import (convert existing .tar.gz/.tar.zst/.zip)"
+    required: false
+    default: "pack"
+  cdc-avg-kb:
+    description: "FastCDC average chunk size in KiB (16 for ELF/Mach-O/PE, 8 for --fn-order, 32 for modular trees)"
+    required: false
+    default: "16"
+  dict-chunks:
+    description: "Enable canonical binary transform + per-stripe predecessor self-dictionaries"
+    required: false
+    default: "true"
+  fn-order:
+    description: "Enable OFS1 order-invariant function-level .text sorting (best for LTO/PGO/Rust CGU builds)"
+    required: false
+    default: "false"
+  strip-top:
+    description: "Strip single top-level wrapper directory during mode=import"
+    required: false
+    default: "false"
+  level:
+    description: "Zstd compression level (1..22)"
+    required: false
+    default: "19"
+  sign-key:
+    description: "Optional path to Ed25519 secret key (or use sign-key-b64 with a GitHub Actions Secret)"
+    required: false
+    default: ""
+  sign-key-b64:
+    description: "Optional base64-encoded Ed25519 secret key (written to a 0600 temp file and shredded after signing)"
+    required: false
+    default: ""
+  version:
+    description: "canonpack release tag to download (default: latest)"
+    required: false
+    default: "latest"
+
+outputs:
+  archive-path:
+    description: "Path to the generated .cpk archive"
+    value: ${{ steps.run.outputs.archive_path }}
+  sha256:
+    description: "SHA-256 hex digest of the generated .cpk archive"
+    value: ${{ steps.run.outputs.sha256 }}
+  size-bytes:
+    description: "Size in bytes of the generated .cpk archive"
+    value: ${{ steps.run.outputs.size_bytes }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install canonpack binary
+      id: install
+      shell: bash
+      env:
+        CPK_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        ARCH=$(uname -m)
+        case "$OS/$ARCH" in
+          linux/x86_64)  ASSET="canonpack-linux-x86_64-musl" ;;
+          linux/aarch64) ASSET="canonpack-linux-aarch64-musl" ;;
+          darwin/arm64)  ASSET="canonpack-darwin-arm64" ;;
+          *)
+            echo "::error::Unsupported runner platform $OS/$ARCH for composite action (use cargo install canonpack)"
+            exit 1
+            ;;
+        esac
+        if [ "$CPK_VERSION" = "latest" ]; then
+          BASE_URL="https://github.com/caueguerra/canonpack/releases/latest/download"
+        else
+          BASE_URL="https://github.com/caueguerra/canonpack/releases/download/${CPK_VERSION}"
+        fi
+        BIN_PATH="${RUNNER_TEMP}/canonpack"
+        curl -fsSL "${BASE_URL}/${ASSET}" -o "$BIN_PATH"
+        chmod +x "$BIN_PATH"
+        echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+    - name: Pack or import archive & verify
+      id: run
+      shell: bash
+      env:
+        CPK_BIN: ${{ steps.install.outputs.bin }}
+        CPK_MODE: ${{ inputs.mode }}
+        CPK_SRC: ${{ inputs.source }}
+        CPK_OUT: ${{ inputs.output }}
+        CPK_CDC: ${{ inputs.cdc-avg-kb }}
+        CPK_DICT: ${{ inputs.dict-chunks }}
+        CPK_FN: ${{ inputs.fn-order }}
+        CPK_STRIP: ${{ inputs.strip-top }}
+        CPK_LEVEL: ${{ inputs.level }}
+        CPK_KEY: ${{ inputs.sign-key }}
+        CPK_KEY_B64: ${{ inputs.sign-key-b64 }}
+      run: |
+        set -euo pipefail
+        TMP_KEY=""
+        cleanup() {
+          if [ -n "$TMP_KEY" ] && [ -f "$TMP_KEY" ]; then
+            rm -f "$TMP_KEY"
+          fi
+        }
+        trap cleanup EXIT
+
+        ARGS=("-l${CPK_LEVEL}" "-t4")
+        if [ "$CPK_FN" = "true" ]; then
+          ARGS+=("--fn-order")
+        elif [ "$CPK_DICT" = "true" ]; then
+          ARGS+=("--dict-chunks")
+        fi
+        if [ -n "$CPK_CDC" ] && [ "$CPK_CDC" != "0" ]; then
+          ARGS+=("--cdc=${CPK_CDC}")
+        fi
+        if [ -n "$CPK_KEY_B64" ]; then
+          TMP_KEY="${RUNNER_TEMP}/canonpack-sign.key"
+          umask 077
+          printf '%s' "$CPK_KEY_B64" | base64 -d > "$TMP_KEY"
+          ARGS+=("--sign" "$TMP_KEY")
+        elif [ -n "$CPK_KEY" ]; then
+          ARGS+=("--sign" "$CPK_KEY")
+        fi
+
+        if [ "$CPK_MODE" = "import" ]; then
+          if [ "$CPK_STRIP" = "true" ]; then
+            ARGS+=("--strip-top")
+          fi
+          "$CPK_BIN" "${ARGS[@]}" import "$CPK_SRC" "$CPK_OUT"
+        else
+          "$CPK_BIN" "${ARGS[@]}" c "$CPK_SRC" "$CPK_OUT"
+        fi
+
+        "$CPK_BIN" verify "$CPK_OUT"
+        SHA=$(sha256sum "$CPK_OUT" | awk '{print $1}')
+        SZ=$(wc -c < "$CPK_OUT" | tr -d ' ')
+        echo "${SHA}  $(basename "$CPK_OUT")" > "${CPK_OUT}.sha256"
+        echo "archive_path=${CPK_OUT}" >> "$GITHUB_OUTPUT"
+        echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
+        echo "size_bytes=${SZ}" >> "$GITHUB_OUTPUT"

@@ -19,24 +19,28 @@ jobs:
             rustflags: "-C target-feature=+crt-static -C relocation-model=static"
             musl: true
             ext: ""
+            lib_file: ""
           - name: canonpack-linux-aarch64-musl
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             rustflags: "-C target-feature=+crt-static -C relocation-model=static"
             musl: true
             ext: ""
+            lib_file: ""
           - name: canonpack-darwin-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             rustflags: ""
             musl: false
             ext: ""
+            lib_file: "libcanonpack.dylib"
           - name: canonpack-windows-x86_64.exe
             os: windows-latest
             target: x86_64-pc-windows-msvc
             rustflags: ""
             musl: false
             ext: ".exe"
+            lib_file: "canonpack.dll"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -52,10 +56,26 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           cargo test --release --locked --target ${{ matrix.target }}
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --release --locked --bin canonpack --target ${{ matrix.target }}
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/canonpack${{ matrix.ext }}" "dist/${{ matrix.name }}"
           (cd dist && sha256sum "${{ matrix.name }}" > "${{ matrix.name }}.sha256")
+          if [ -n "${{ matrix.lib_file }}" ]; then
+            cargo build --release --locked --lib --target ${{ matrix.target }}
+            PLAT_TAG="${{ matrix.name }}"
+            PLAT_TAG="${PLAT_TAG%.exe}"
+            cp "target/${{ matrix.target }}/release/${{ matrix.lib_file }}" "dist/${PLAT_TAG}-${{ matrix.lib_file }}"
+            (cd dist && sha256sum "${PLAT_TAG}-${{ matrix.lib_file }}" > "${PLAT_TAG}-${{ matrix.lib_file }}.sha256")
+          fi
+      - name: Build Linux glibc shared library (libcanonpack.so)
+        if: matrix.name == 'canonpack-linux-x86_64-musl' || matrix.name == 'canonpack-linux-aarch64-musl'
+        shell: bash
+        run: |
+          cargo build --release --locked --lib
+          ARCH_TAG="${{ matrix.name }}"
+          ARCH_TAG="${ARCH_TAG%-musl}"
+          cp target/release/libcanonpack.so "dist/${ARCH_TAG}-libcanonpack.so"
+          (cd dist && sha256sum "${ARCH_TAG}-libcanonpack.so" > "${ARCH_TAG}-libcanonpack.so.sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

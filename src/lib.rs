@@ -32,7 +32,9 @@ pub mod archive;
 pub mod cdc;
 pub mod crypto_fs;
 pub mod elf_canon;
+pub mod ffi;
 pub mod format;
+pub mod import;
 pub mod source;
 pub mod tensor_canon;
 
@@ -48,6 +50,7 @@ pub use elf_canon::{
     is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned,
     try_canonicalize_elf_with_opts, CanonicalElf,
 };
+pub use import::{import_archive, ImportFormat};
 pub use source::{FileRangeSource, HttpRangeSource, RangeSource};
 
 /// Create a full `CPX5` archive from `src_dir`.

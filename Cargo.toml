@@ -1,6 +1,6 @@
 [package]
 name = "canonpack"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
@@ -8,11 +8,12 @@ repository = "https://github.com/caueguerra/canonpack"
 description = "Address-invariant canonical binary archiver, single-file FastCDC HTTP Range sync engine, and signed zero-cache delta distributor"
 keywords = ["compression", "archive", "delta", "http-range", "elf"]
 categories = ["command-line-utilities", "compression"]
-exclude = [".github/", "benchmarks/", "docs/assets/"]
+exclude = [".github/", "benchmarks/", "docs/assets/", "action.yml", "bindings/"]
 
 [lib]
 name = "canonpack"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "canonpack"
@@ -22,9 +23,12 @@ path = "src/main.rs"
 anyhow = "1.0"
 blake3 = { version = "1.5", features = ["rayon"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+flate2 = "1.1"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rayon = "1.10"
+tar = "0.4"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]

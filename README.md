@@ -153,6 +153,40 @@ let opts = ExtractOpts {
 let stats = sync("https://releases.example.com/app-v2.cpk", Some(Path::new("/opt/app")), Path::new("/opt/app-new"), &opts)?;
 ```
 
+### Adoption Bridges: GitHub Action, Zero-Friction `import`, and C / Python / Node Bindings
+
+Adopt `canonpack` alongside existing `.tar.gz` / `.tar.zst` / `.zip` releases without breaking legacy consumers:
+
+1. **GitHub Action (`action.yml`) — 5 lines in any release workflow:**
+```yaml
+- uses: caueguerra/canonpack@v0.5.0
+  with:
+    mode: import          # or "pack" for a directory
+    source: dist/myapp-v2.tar.gz
+    output: dist/myapp-v2.cpk
+    strip-top: "true"
+    sign-key-b64: ${{ secrets.CANONPACK_SIGN_KEY_B64 }}
+```
+
+2. **Convert existing `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.pkg.tar.zst`, or `.zip` directly (pure Rust):**
+```sh
+canonpack --cdc=16 --dict-chunks --strip-top --sign release.key import myapp-v2.tar.gz myapp-v2.cpk
+```
+
+3. **C ABI (`bindings/c/canonpack.h`), Python (`bindings/python/canonpack.py`), & Node.js/Electron (`bindings/node/canonpack.mjs`):**
+   - Prebuilt `libcanonpack.so` (Linux x86-64/aarch64), `libcanonpack.dylib` (macOS ARM64), and `canonpack.dll` (Windows x86-64) ship in GitHub Releases.
+   - Zero-dependency Python `ctypes` wrapper:
+     ```python
+     from canonpack import Canonpack
+     cp = Canonpack()
+     stats = cp.sync("https://releases.example.com/app.cpk", "./out", base_dir="./installed", prefix="darwin-arm64")
+     ```
+   - Zero-dependency Node.js/Electron ESM wrapper (`bindings/node/canonpack.mjs`):
+     ```js
+     import { sync } from "./bindings/node/canonpack.mjs";
+     const stats = await sync({ source: "https://releases.example.com/app.cpk", baseDir: "./installed", outDir: "./out" });
+     ```
+
 ### CLI Examples
 ```sh
 # 1. Generate an Ed25519 signing keypair

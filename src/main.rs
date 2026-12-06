@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use canonpack::{
-    apply_diff, create_diff, create_full, extract_full, generate_keypair, sync_from_source,
-    verify_archive, CreateOpts, ExtractOpts,
+    apply_diff, create_diff, create_full, extract_full, generate_keypair, import_archive,
+    sync_from_source, verify_archive, CreateOpts, ExtractOpts,
 };
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,7 @@ fn usage(bin: &str) -> ! {
          Usage:\n\
          \x20 {bin} keygen                                                                <secret.key> <public.pub>\n\
          \x20 {bin} [-lN] [-tN] [-bN] [--cdc[=KB]] [--elf-canon] [--dict-chunks] [--sign KEY] c <src_dir> <arc.cpk>\n\
+         \x20 {bin} [-lN] [-tN] [-bN] [--cdc[=KB]] [--dict-chunks] [--fn-order] [--strip-top] [--sign KEY] import <in.tar.gz|tar.zst|zip> <out.cpk>\n\
          \x20 {bin} [-tN] [--pubkey PUB] [--prefix DIR] [--reflink] [--atomic]              d      <arc.cpk> <out_dir>\n\
          \x20 {bin} [-tN] [--base DIR] [--prefix DIR] [--pubkey PUB] [--reflink] [--atomic] sync   <url_or_path.cpk> <out_dir>\n\
          \x20 {bin} [-lN] [-tN] [--sign KEY]                                              diff   <old_dir> <new_dir> <upd.cpk>\n\
@@ -26,6 +27,7 @@ fn usage(bin: &str) -> ! {
          \x20 --elf-canon   address-invariant ELF64 (x86-64/ARM64), Mach-O ARM64 & PE32+ canonicalization before chunking\n\
          \x20 --dict-chunks hybrid zone layout: per-stripe predecessor self-dicts for .text/.rodata/.eh_frame + solid metadata\n\
          \x20 --fn-order    order-invariant BWT-style function-level .text sorting (OFS1; survives LTO/PGO/BOLT/CGU reordering)\n\
+         \x20 --strip-top   strip single top-level wrapper directory during `import`\n\
          \x20 --base DIR    existing installed directory to reuse chunks from during `sync`\n\
          \x20 --prefix DIR  extract/sync ONLY entries under subtree DIR (stripping DIR/ prefix; enables universal multi-OS .cpk!)\n\
          \x20 --sign KEY    sign archive header + manifest + block table with Ed25519 secret key\n\
@@ -46,6 +48,7 @@ fn main() -> Result<()> {
     let mut elf_canon = false;
     let mut dict_chunks = false;
     let mut order_invariant = false;
+    let mut strip_top = false;
     let mut base_dir: Option<PathBuf> = None;
     let mut prefix: Option<String> = None;
     let mut sign_key: Option<PathBuf> = None;
@@ -89,6 +92,9 @@ fn main() -> Result<()> {
             if cdc_avg_kb == 0 {
                 cdc_avg_kb = 8;
             }
+            i += 1;
+        } else if a == "--strip-top" {
+            strip_top = true;
             i += 1;
         } else if a == "--base" {
             if i + 1 >= args.len() { usage(bin); }
@@ -149,6 +155,24 @@ fn main() -> Result<()> {
                 sign_key,
             };
             create_full(Path::new(src), Path::new(out), opts)?;
+        }
+        ("import", [src_arc, out]) => {
+            let def_blk = if cdc_avg_kb > 0 { 1 << 20 } else { 8 << 20 };
+            let opts = CreateOpts {
+                level: level.unwrap_or(19),
+                block_bytes: block_bytes.unwrap_or(def_blk),
+                cdc_avg_kb,
+                elf_canon,
+                dict_chunks,
+                order_invariant,
+                sign_key,
+            };
+            let (fmt, count) = import_archive(Path::new(src_arc), Path::new(out), opts, strip_top)?;
+            let out_sz = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "IMPORT OK ({fmt:?}, {count} entries) -> {out} ({out_sz} B, {:.2} MB)",
+                out_sz as f64 / 1e6
+            );
         }
         ("d", [arc, out]) => {
             extract_full(Path::new(arc), Path::new(out), &extract_opts)?;
