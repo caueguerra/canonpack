@@ -1,13 +1,14 @@
-//! Stable C ABI (`libcanonpack.dylib` / `libcanonpack.so` / `canonpack.dll`) so C, C++, Python (`ctypes`),
-//! Node.js (`koffi`/`ffi`), Go (`cgo`), Electron, Swift, and Tauri apps can embed `canonpack` directly
-//! with zero subprocess overhead.
+//! C ABI (`libcanonpack.dylib` / `libcanonpack.so` / `canonpack.dll`) for embedding `canonpack`
+//! from C, C++, Python (`ctypes`), Go (`cgo`), Swift, or other native hosts.
 //!
-//! All functions return `0` on success or a non-zero error code on failure; call `canonpack_last_error()`
-//! to inspect the thread-local UTF-8 error message.
+//! All functions return `0` on success, `1` on operational error, or `-1` if an internal panic
+//! is caught at the FFI boundary. Call `canonpack_last_error()` to read the thread-local UTF-8
+//! error message.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
@@ -27,6 +28,31 @@ fn set_last_error(msg: &str) {
 
 fn clear_last_error() {
     LAST_ERR.with(|cell| *cell.borrow_mut() = CString::new("").unwrap());
+}
+
+fn ffi_guard<F>(f: F) -> c_int
+where
+    F: FnOnce() -> anyhow::Result<()>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(&format!("{e:#}"));
+            1
+        }
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                format!("internal panic: {s}")
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                format!("internal panic: {s}")
+            } else {
+                "internal panic in libcanonpack".to_owned()
+            };
+            set_last_error(&msg);
+            -1
+        }
+    }
 }
 
 unsafe fn opt_cstr(ptr: *const c_char) -> Result<Option<String>, String> {
@@ -85,7 +111,10 @@ impl From<SyncStats> for CanonpackSyncStats {
 /// The pointer remains valid until the next `canonpack_*` call on the same thread.
 #[no_mangle]
 pub extern "C" fn canonpack_last_error() -> *const c_char {
-    LAST_ERR.with(|cell| cell.borrow().as_ptr())
+    match catch_unwind(|| LAST_ERR.with(|cell| cell.borrow().as_ptr())) {
+        Ok(ptr) => ptr,
+        Err(_) => b"internal error\0".as_ptr() as *const c_char,
+    }
 }
 
 /// Return a static NUL-terminated UTF-8 version string (e.g. `"0.5.0"`).
@@ -110,8 +139,7 @@ pub unsafe extern "C" fn canonpack_pack(
     fn_order: c_int,
     sign_key_path: *const c_char,
 ) -> c_int {
-    clear_last_error();
-    let res = (|| -> anyhow::Result<()> {
+    ffi_guard(|| {
         let src = req_cstr(src_dir, "src_dir").map_err(anyhow::Error::msg)?;
         let out = req_cstr(out_cpk, "out_cpk").map_err(anyhow::Error::msg)?;
         let sign_key = opt_cstr(sign_key_path).map_err(anyhow::Error::msg)?.map(PathBuf::from);
@@ -136,14 +164,7 @@ pub unsafe extern "C" fn canonpack_pack(
             sign_key,
         };
         create_full(Path::new(&src), Path::new(&out), opts)
-    })();
-    match res {
-        Ok(()) => 0,
-        Err(e) => {
-            set_last_error(&format!("{e:#}"));
-            1
-        }
-    }
+    })
 }
 
 /// Extract a local `CPX5` archive into `out_dir`.
@@ -157,8 +178,7 @@ pub unsafe extern "C" fn canonpack_unpack(
     reflink: c_int,
     atomic: c_int,
 ) -> c_int {
-    clear_last_error();
-    let res = (|| -> anyhow::Result<()> {
+    ffi_guard(|| {
         let arc = req_cstr(arc_path, "arc_path").map_err(anyhow::Error::msg)?;
         let out = req_cstr(out_dir, "out_dir").map_err(anyhow::Error::msg)?;
         let pubkey = opt_cstr(pubkey_path).map_err(anyhow::Error::msg)?.map(PathBuf::from);
@@ -171,14 +191,7 @@ pub unsafe extern "C" fn canonpack_unpack(
             progress: None,
         };
         extract_full(Path::new(&arc), Path::new(&out), &opts)
-    })();
-    match res {
-        Ok(()) => 0,
-        Err(e) => {
-            set_last_error(&format!("{e:#}"));
-            1
-        }
-    }
+    })
 }
 
 /// Incrementally sync a remote (`http://`/`https://`) or local `CPX5` archive into `out_dir`,
@@ -195,8 +208,7 @@ pub unsafe extern "C" fn canonpack_sync(
     atomic: c_int,
     out_stats: *mut CanonpackSyncStats,
 ) -> c_int {
-    clear_last_error();
-    let res = (|| -> anyhow::Result<SyncStats> {
+    ffi_guard(|| {
         let src = req_cstr(url_or_path, "url_or_path").map_err(anyhow::Error::msg)?;
         let base = opt_cstr(base_dir).map_err(anyhow::Error::msg)?.map(PathBuf::from);
         let out = req_cstr(out_dir, "out_dir").map_err(anyhow::Error::msg)?;
@@ -209,20 +221,12 @@ pub unsafe extern "C" fn canonpack_sync(
             prefix: pref,
             progress: None,
         };
-        sync_from_source(&src, base.as_deref(), Path::new(&out), &opts)
-    })();
-    match res {
-        Ok(stats) => {
-            if !out_stats.is_null() {
-                *out_stats = CanonpackSyncStats::from(stats);
-            }
-            0
+        let stats = sync_from_source(&src, base.as_deref(), Path::new(&out), &opts)?;
+        if !out_stats.is_null() {
+            *out_stats = CanonpackSyncStats::from(stats);
         }
-        Err(e) => {
-            set_last_error(&format!("{e:#}"));
-            1
-        }
-    }
+        Ok(())
+    })
 }
 
 /// Create a zero-cache delta archive (`old_dir -> new_dir`) at `out_cpk`.
@@ -234,8 +238,7 @@ pub unsafe extern "C" fn canonpack_diff(
     level: c_int,
     sign_key_path: *const c_char,
 ) -> c_int {
-    clear_last_error();
-    let res = (|| -> anyhow::Result<()> {
+    ffi_guard(|| {
         let old = req_cstr(old_dir, "old_dir").map_err(anyhow::Error::msg)?;
         let new = req_cstr(new_dir, "new_dir").map_err(anyhow::Error::msg)?;
         let out = req_cstr(out_cpk, "out_cpk").map_err(anyhow::Error::msg)?;
@@ -247,14 +250,7 @@ pub unsafe extern "C" fn canonpack_diff(
             if level > 0 { level } else { 9 },
             sk.as_deref(),
         )
-    })();
-    match res {
-        Ok(()) => 0,
-        Err(e) => {
-            set_last_error(&format!("{e:#}"));
-            1
-        }
-    }
+    })
 }
 
 /// Apply an explicit `CPX5` delta archive against `old_dir` into `out_dir`.
@@ -267,8 +263,7 @@ pub unsafe extern "C" fn canonpack_apply(
     reflink: c_int,
     atomic: c_int,
 ) -> c_int {
-    clear_last_error();
-    let res = (|| -> anyhow::Result<()> {
+    ffi_guard(|| {
         let old = req_cstr(old_dir, "old_dir").map_err(anyhow::Error::msg)?;
         let upd = req_cstr(upd_cpk, "upd_cpk").map_err(anyhow::Error::msg)?;
         let out = req_cstr(out_dir, "out_dir").map_err(anyhow::Error::msg)?;
@@ -281,14 +276,7 @@ pub unsafe extern "C" fn canonpack_apply(
             progress: None,
         };
         apply_diff(Path::new(&old), Path::new(&upd), Path::new(&out), &opts)
-    })();
-    match res {
-        Ok(()) => 0,
-        Err(e) => {
-            set_last_error(&format!("{e:#}"));
-            1
-        }
-    }
+    })
 }
 
 /// Verify a local `CPX5` archive's header, Ed25519 signature (if `pubkey_path != NULL`), and all chunks.
@@ -297,17 +285,9 @@ pub unsafe extern "C" fn canonpack_verify(
     arc_path: *const c_char,
     pubkey_path: *const c_char,
 ) -> c_int {
-    clear_last_error();
-    let res = (|| -> anyhow::Result<()> {
+    ffi_guard(|| {
         let arc = req_cstr(arc_path, "arc_path").map_err(anyhow::Error::msg)?;
         let pk = opt_cstr(pubkey_path).map_err(anyhow::Error::msg)?.map(PathBuf::from);
         verify_archive(Path::new(&arc), pk.as_deref()).map(|_| ())
-    })();
-    match res {
-        Ok(()) => 0,
-        Err(e) => {
-            set_last_error(&format!("{e:#}"));
-            1
-        }
-    }
+    })
 }
