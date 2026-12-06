@@ -15,7 +15,9 @@ fn usage(bin: &str) -> ! {
          \x20 {bin} [-tN] [--base DIR] [--pubkey PUB] [--reflink] [--atomic]              sync   <url_or_path.cpk> <out_dir>\n\
          \x20 {bin} [-lN] [-tN] [--sign KEY]                                              diff   <old_dir> <new_dir> <upd.cpk>\n\
          \x20 {bin} [-tN] [--pubkey PUB] [--reflink] [--atomic]                           apply  <old_dir> <upd.cpk> <out_dir>\n\
-         \x20 {bin} [-tN] [--pubkey PUB]                                                  verify <arc.cpk>\n\n\
+         \x20 {bin} [-tN] [--pubkey PUB]                                                  verify <arc.cpk>\n\
+         \x20 {bin} [-tN] [--pubkey PUB] [--reflink]                                      self-update [url_or_path.cpk]\n\
+         \x20 {bin} --version\n\n\
          Options:\n\
          \x20 -lN           zstd compression level (default 19 for c, 9 for diff)\n\
          \x20 -tN           worker threads (default 4)\n\
@@ -104,6 +106,9 @@ fn main() -> Result<()> {
         } else if a == "--atomic" {
             atomic = true;
             i += 1;
+        } else if a == "--version" || a == "-V" {
+            println!("canonpack {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         } else {
             usage(bin);
         }
@@ -168,7 +173,112 @@ fn main() -> Result<()> {
             let msg = verify_archive(Path::new(arc), pubkey.as_deref())?;
             println!("{msg}");
         }
+        ("self-update", []) => {
+            let url = default_self_update_url()?;
+            run_self_update(&url, &extract_opts)?;
+        }
+        ("self-update", [src]) => {
+            run_self_update(src, &extract_opts)?;
+        }
         _ => bail!("invalid command or arguments; run `{bin}` with no args for usage"),
     }
     Ok(())
+}
+
+fn self_update_asset_name() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("canonpack-linux-x86_64-musl.cpk"),
+        ("linux", "aarch64") => Ok("canonpack-linux-aarch64-musl.cpk"),
+        ("macos", "aarch64") => Ok("canonpack-darwin-arm64.cpk"),
+        ("windows", "x86_64") => Ok("canonpack-windows-x86_64.cpk"),
+        (os, arch) => bail!("no prebuilt self-update .cpk asset for {os}/{arch}"),
+    }
+}
+
+fn default_self_update_url() -> Result<String> {
+    let asset = self_update_asset_name()?;
+    Ok(format!(
+        "https://github.com/caueguerra/canonpack/releases/latest/download/{asset}"
+    ))
+}
+
+fn run_self_update(src: &str, opts: &ExtractOpts) -> Result<()> {
+    use anyhow::Context;
+    let exe_path = std::env::current_exe().context("resolve current executable path")?;
+    let exe_canon = exe_path.canonicalize().unwrap_or_else(|_| exe_path.clone());
+    let parent = exe_canon
+        .parent()
+        .context("current executable has no parent directory")?;
+    let bin_name = if cfg!(windows) { "canonpack.exe" } else { "canonpack" };
+
+    // Build a tiny isolated base dir containing only our current binary under its canonical name
+    // so `sync` indexes just the executable (fast, never scans the whole /usr/local/bin!).
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage_root = parent.join(format!(".canonpack-self-update-{pid}-{nonce}"));
+    let base_dir = stage_root.join("base");
+    let out_dir = stage_root.join("new");
+    std::fs::create_dir_all(&base_dir)
+        .with_context(|| format!("create self-update staging dir in {}", parent.display()))?;
+
+    let cleanup = || {
+        let _ = std::fs::remove_dir_all(&stage_root);
+    };
+
+    let res: Result<()> = (|| {
+        // Hardlink (zero-copy) or copy current executable into base_dir/canonpack
+        let base_bin = base_dir.join(bin_name);
+        if std::fs::hard_link(&exe_canon, &base_bin).is_err() {
+            std::fs::copy(&exe_canon, &base_bin).context("copy current binary to staging base")?;
+        }
+
+        let sync_opts = ExtractOpts {
+            pubkey: opts.pubkey.clone(),
+            reflink: opts.reflink,
+            atomic: false,
+            progress: None,
+        };
+        let stats = sync_from_source(src, Some(&base_dir), &out_dir, &sync_opts)?;
+        let new_bin = out_dir.join(bin_name);
+        if !new_bin.is_file() {
+            bail!("self-update archive did not contain `{bin_name}`");
+        }
+
+        // Atomic replace of the running executable (Unix rename replaces inode cleanly; Windows moves old aside first).
+        #[cfg(unix)]
+        {
+            std::fs::rename(&new_bin, &exe_canon)
+                .with_context(|| format!("replace {}", exe_canon.display()))?;
+        }
+        #[cfg(windows)]
+        {
+            let old_backup = parent.join(format!(".canonpack-old-{pid}-{nonce}.exe"));
+            std::fs::rename(&exe_canon, &old_backup)
+                .with_context(|| format!("move old executable aside at {}", exe_canon.display()))?;
+            if let Err(e) = std::fs::rename(&new_bin, &exe_canon) {
+                let _ = std::fs::rename(&old_backup, &exe_canon);
+                return Err(e).with_context(|| format!("install new executable at {}", exe_canon.display()));
+            }
+            let _ = std::fs::remove_file(&old_backup);
+        }
+
+        println!(
+            "SELF-UPDATE OK{}: {} | downloaded={} B ({:.2} MB) in {} reqs | reused={}/{} chunks ({:.2} MB raw)",
+            if stats.sig_verified { " [ED25519 VERIFIED]" } else { "" },
+            exe_canon.display(),
+            stats.archive_bytes_downloaded,
+            stats.archive_bytes_downloaded as f64 / 1e6,
+            stats.http_requests,
+            stats.reused_chunks,
+            stats.total_chunks,
+            stats.reused_raw_bytes as f64 / 1e6,
+        );
+        Ok(())
+    })();
+
+    cleanup();
+    res
 }

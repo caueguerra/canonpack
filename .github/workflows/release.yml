@@ -46,16 +46,24 @@ jobs:
       - name: Install musl-tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build & test
+      - name: Build, test & self-pack (.cpk)
         shell: bash
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           cargo test --release --locked --target ${{ matrix.target }}
           cargo build --release --locked --target ${{ matrix.target }}
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/canonpack${{ matrix.ext }} dist/${{ matrix.name }}
-          (cd dist && sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256)
+          mkdir -p dist stage-pkg
+          BIN="target/${{ matrix.target }}/release/canonpack${{ matrix.ext }}"
+          cp "$BIN" "dist/${{ matrix.name }}"
+          # Dogfood canonpack: pack our own release binary into a single HTTP-Range-syncable .cpk
+          # (--cdc=8 --dict-chunks --fn-order enables incremental `canonpack self-update` across releases!)
+          cp "$BIN" "stage-pkg/canonpack${{ matrix.ext }}"
+          CPK_NAME="${{ matrix.name }}"
+          CPK_NAME="${CPK_NAME%.exe}.cpk"
+          "$BIN" --cdc=8 --dict-chunks --fn-order -b1024 -l19 -t4 c stage-pkg "dist/${CPK_NAME}"
+          "$BIN" verify "dist/${CPK_NAME}"
+          (cd dist && sha256sum "${{ matrix.name }}" > "${{ matrix.name }}.sha256" && sha256sum "${CPK_NAME}" > "${CPK_NAME}.sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

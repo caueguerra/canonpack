@@ -135,6 +135,10 @@ impl RangeSource for FileRangeSource {
 
 pub struct HttpRangeSource {
     url: String,
+    /// Resolved final URL after following any initial redirect (e.g. GitHub Releases 302 → Azure/S3 CDN).
+    /// Pinning the resolved URL avoids paying a `302` round-trip on every subsequent Range request,
+    /// while falling back to `url` if a signed CDN URL ever expires (`401`/`403`).
+    resolved_url: std::sync::RwLock<Option<String>>,
     agent: ureq::Agent,
     bytes: AtomicU64,
     reqs: AtomicU64,
@@ -157,6 +161,7 @@ impl HttpRangeSource {
             .build();
         Self {
             url: url.to_owned(),
+            resolved_url: std::sync::RwLock::new(None),
             agent,
             bytes: AtomicU64::new(0),
             reqs: AtomicU64::new(0),
@@ -164,6 +169,25 @@ impl HttpRangeSource {
             pinned_etag: std::sync::RwLock::new(None),
             pinned_last_mod: std::sync::RwLock::new(None),
             pinned_total_len: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn effective_url(&self) -> String {
+        if let Ok(g) = self.resolved_url.read() {
+            if let Some(ref u) = *g {
+                return u.clone();
+            }
+        }
+        self.url.clone()
+    }
+
+    fn cache_resolved_url(&self, final_url: &str) {
+        if !final_url.is_empty() && final_url != self.url {
+            if let Ok(mut g) = self.resolved_url.write() {
+                if g.is_none() {
+                    *g = Some(final_url.to_owned());
+                }
+            }
         }
     }
 
@@ -233,15 +257,29 @@ impl HttpRangeSource {
         const MAX_ATTEMPTS: usize = 4; // 1 initial + 3 retries
         let mut backoff_ms = 150u64;
         for attempt in 0..MAX_ATTEMPTS {
-            let req = self.apply_conditional(self.agent.get(&self.url).set("Range", range_hdr));
+            let target_url = self.effective_url();
+            let req = self.apply_conditional(self.agent.get(&target_url).set("Range", range_hdr));
             match req.call() {
-                Ok(r) => return Ok(Some(r)),
+                Ok(r) => {
+                    self.cache_resolved_url(r.get_url());
+                    return Ok(Some(r));
+                }
                 Err(ureq::Error::Status(412, _)) => {
                     bail!("remote archive changed mid-sync (HTTP 412 Precondition Failed on If-Match)");
                 }
                 Err(ureq::Error::Status(400 | 416 | 501, _)) if multi => {
                     self.multi_range_ok.store(false, Ordering::Relaxed);
                     return Ok(None);
+                }
+                Err(ureq::Error::Status(401 | 403, _)) if target_url != self.url => {
+                    // Presigned redirect URL may have expired; clear cache and re-resolve via original URL.
+                    if let Ok(mut g) = self.resolved_url.write() {
+                        *g = None;
+                    }
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        bail!("HTTP Range GET {} failed after {} attempts (redirect URL expired)", self.url, MAX_ATTEMPTS);
+                    }
+                    continue;
                 }
                 Err(ureq::Error::Status(429 | 500 | 502 | 503 | 504, resp)) => {
                     let st = resp.status();

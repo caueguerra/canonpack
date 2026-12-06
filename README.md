@@ -1,12 +1,17 @@
 # canonpack
 
-**Address-invariant canonical binary archiver, single-file FastCDC HTTP Range sync engine, and signed zero-cache delta distributor.**
+**One static file on S3, CDN, or GitHub Releases replaces both tarballs and delta-patch servers.**
 
-`canonpack` is a single ~3.4 MB static Rust binary + embeddable library (`BLAKE3` + `zstd` + `Ed25519` + CoW reflinks) designed to solve a core failure mode of existing content-defined chunking distributors (`casync`, `desync`, OCI `zstd:chunked`): **when a compiled binary changes by a few lines, thousands of relative branches and pointers shift, collapsing raw FastCDC chunk reuse to ~6%.**
+`canonpack` is a ~3.4 MB static Rust binary + embeddable library (`BLAKE3` + `zstd` + `Ed25519` + CoW reflinks) built for **self-updating CLIs & desktop apps, edge/robotics OTA fleets, Linux/macOS/Windows binary releases, OCI containers, and lossless BF16 AI checkpoints**.
 
-By reversibly canonicalizing **ELF64 (x86-64/ARM64)**, **Mach-O (ARM64)**, **Windows PE32+ (x86-64/ARM64)** binaries, and **BF16/FP16 `.safetensors` AI checkpoints** *before* chunking—and pairing zero-overhead per-stripe predecessor self-dictionaries with a self-describing `CPX5` header—**one single static file on a plain HTTP/S3/CDN server** serves both fast multi-core first installs *and* version-independent incremental HTTP Range updates, with **zero server-side diff files**, **zero cached tarballs**, and **100% bit-exact recovery**.
+Existing chunked sync tools (`casync`, `desync`, OCI `zstd:chunked`) fail on compiled binaries: **change 10 bytes in an executable and thousands of relative branches and pointers shift, collapsing raw FastCDC chunk reuse to ~6%.** `canonpack` reversibly canonicalizes **ELF64 (x86-64/ARM64)**, **Mach-O (ARM64)**, **Windows PE32+ (x86-64/ARM64)** binaries, and **BF16/FP16 `.safetensors`** *before* chunking, paired with zero-overhead per-stripe predecessor self-dictionaries.
 
-- **Technical paper:** [`docs/PAPER.md`](docs/PAPER.md) — design, canonicalization algorithms, full evaluation, and honest ablations.
+Upload **one static `.cpk` file** per release—no server-side $O(N^2)$ diff matrix, no cached tarballs:
+- **Cold first install:** Smaller (`-0.5%` to `-0.9%`) and **1.15–1.18× faster** than Arch Linux `.pkg.tar.zst` (`bsdtar`).
+- **Incremental update from *any* prior version:** **-80% to -85%** less wire traffic in **3–8 HTTP Range requests** (`Ed25519` + `BLAKE3` + `ETag` + `--atomic`, 100% bit-exact).
+- **Dogfooded in its own releases:** Every `canonpack` GitHub Release ships a `.cpk` built by `canonpack` itself, powering `canonpack self-update` over live GitHub Releases HTTPS Range requests.
+
+- **Technical paper:** [`docs/PAPER.md`](docs/PAPER.md) — algorithms, cross-domain evaluation, and honest ablations (what worked & what failed).
 - **Wire format specification:** [`docs/FORMAT.md`](docs/FORMAT.md) — exact byte-level `CPX5` container, signature, and sideband spec.
 
 <p align="center">
@@ -91,10 +96,15 @@ Measured on Linux aarch64 static musl (7 vCPU VM) and macOS arm64 (full report i
 
 ## Install & Build
 
-### Prebuilt Binaries (Linux x86-64/aarch64 static musl, macOS ARM64, Windows x86-64)
-Download the latest release binary + `.sha256` from [GitHub Releases](https://github.com/caueguerra/canonpack/releases), or install via Cargo:
+### Prebuilt Binaries & Live Self-Update (Dogfooding)
+Download the latest release binary (or `.cpk` archive + `.sha256`) for Linux x86-64/aarch64 static musl, macOS ARM64, or Windows x86-64 from [GitHub Releases](https://github.com/caueguerra/canonpack/releases), or install via Cargo:
 ```sh
 cargo install canonpack
+```
+
+Every GitHub Release automatically builds and publishes its own `--cdc=8 --dict-chunks --fn-order` `.cpk` archive via `.github/workflows/release.yml`. Update `canonpack` in-place over live GitHub Releases HTTPS Range requests—reusing unchanged chunks from your currently running binary:
+```sh
+canonpack self-update
 ```
 
 ### Build & Test from Source

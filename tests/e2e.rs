@@ -1248,5 +1248,96 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         "expected BF16 ordered-sub delta to be << full archive"
     );
 
+    // 7. Redirect caching + `canonpack self-update` end-to-end test:
+    //    Copy the real compiled canonpack binary into a temp dir, pack it into a signed .cpk,
+    //    serve it behind a 302 redirect (just like GitHub Releases -> Azure/S3 CDN),
+    //    and run `<copied-bin> --pubkey ... self-update <redirect-url>`.
+    let real_bin = std::env::var("CARGO_BIN_EXE_canonpack")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    if let Some(real_bin) = real_bin {
+        let su_dir = td.join("self_update_live");
+        let su_pkg = td.join("self_update_pkg");
+        fs::create_dir_all(&su_dir).unwrap();
+        fs::create_dir_all(&su_pkg).unwrap();
+        let bin_name = if cfg!(windows) { "canonpack.exe" } else { "canonpack" };
+        let installed = su_dir.join(bin_name);
+        fs::copy(&real_bin, &installed).unwrap();
+        fs::copy(&real_bin, su_pkg.join(bin_name)).unwrap();
+
+        let su_cpk = td.join("canonpack_release.cpk");
+        pack(
+            &su_pkg,
+            &su_cpk,
+            CreateOpts {
+                level: 3,
+                block_bytes: 1 << 20,
+                cdc_avg_kb: 8,
+                elf_canon: true,
+                dict_chunks: true,
+                order_invariant: true,
+                sign_key: Some(sk.clone()),
+            },
+        )
+        .unwrap();
+
+        // Start origin Range server + a 302 redirect front server to prove redirect caching works!
+        let (cdn_port, _bs, _rq, cdn_stop) = start_range_server(su_cpk.clone());
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        let redir_hits = Arc::new(AtomicU64::new(0));
+        let redir_hits_c = redir_hits.clone();
+        let redir_stop = Arc::new(AtomicBool::new(false));
+        let redir_stop_c = redir_stop.clone();
+        thread::spawn(move || {
+            redir_listener.set_nonblocking(true).unwrap();
+            while !redir_stop_c.load(Ordering::Relaxed) {
+                match redir_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        redir_hits_c.fetch_add(1, Ordering::Relaxed);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/canonpack.cpk\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(2))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let out = std::process::Command::new(&installed)
+            .args([
+                "-t2",
+                "--pubkey",
+                pk.to_str().unwrap(),
+                "self-update",
+                &format!("http://127.0.0.1:{redir_port}/releases/latest/download/canonpack.cpk"),
+            ])
+            .output()
+            .unwrap();
+        redir_stop.store(true, Ordering::Relaxed);
+        cdn_stop.store(true, Ordering::Relaxed);
+        assert!(
+            out.status.success(),
+            "self-update failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("SELF-UPDATE OK [ED25519 VERIFIED]"), "unexpected stdout: {stdout}");
+        assert_eq!(redir_hits.load(Ordering::Relaxed), 1, "expected 302 redirect to be cached after first request");
+        // Verify updated binary still executes cleanly
+        let ver = std::process::Command::new(&installed).arg("--version").output().unwrap();
+        assert!(ver.status.success());
+        assert!(String::from_utf8_lossy(&ver.stdout).contains("canonpack "));
+    }
+
     let _ = fs::remove_dir_all(&td);
 }
