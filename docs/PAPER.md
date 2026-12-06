@@ -216,9 +216,12 @@ Upgrading `OFS1` Zone 1 from fixed 8K FastCDC to **Content-Defined 2-Tier Functi
    - `zstd -9 --long=29 --patch-from` (Base → Instruct): `208.54 MB` (`77.5%` — **0.0% delta gain**, because every fine-tuned weight shifted by a few ULPs!)
    - **`canonpack` full (`XFORM_TENSOR_BF16`, `rol16(w, 1)` exponent-plane split):** **`186.96 MB`** (**-30.5% vs. raw**, `0.64 s` encode, `177 ms` / **`1,519 MB/s`** verified extract)
    - **`canonpack diff`/`apply` (`XFORM_TENSOR_BF16_DELTA`, Ordered-BF16 Zigzag-Sub):** **`138.05 MB`** (**-48.7% vs. raw**, **-33.8% vs. `zstd --patch-from`**, `0.62 s` diff, `317 ms` / **`849 MB/s`** verified apply).
-3. **Cross-Platform Round-Trip & Byte-Exact Archive Parity (`macOS arm64 ↔ Linux aarch64 musl`):**
-   - Packed and diffed `llvm-libs` (`ECX3`+`EHF1`+Per-Stripe), `cargo` (`OFS1` 2-Tier), Windows `node.exe` (PE32+), and `SmolLM2-135M` (BF16 `.safetensors`) on **macOS arm64** and verified/extracted/synced/applied on **Linux aarch64 static musl**, and vice versa (`nodejs`, `cargo`, `SmolLM2` packed on Linux → verified/extracted/synced/applied on macOS).
-   - Every cross-OS path produced **100% bit-identical SHA-256 outputs**, and cross-OS archive sizes matched **to the exact byte** (`cargo OFS1`: `7,974,757 B` on both macOS and Linux; `SmolLM2`: `186,957,673 B` on both).
+3. **Cross-Platform Round-Trip, Native Linux x86-64 CI Benchmark & Byte-Exact Archive Parity:**
+   - **Native Linux x86-64 GitHub Actions Runner (`AMD EPYC 9V74`, 2 vCPU, `ubuntu-latest`, `40 ms` simulated RTT, `rounds=3`, `benchmarks/data/linux_x86_64_rtt40.json`):** Verified `benchmarks/repro.py` end-to-end on native Linux x86-64, matching macOS archive and wire sizes to the exact byte:
+     - `llvm-libs 23.1.4 → 23.1.5`: FULL `43.26 MB` (`-0.46%`), Multi-Range SYNC **`7.65 MB`** (`-82.4%`, `6 reqs`, `3.15 s`, `200.3 MiB` RSS), Single-Range SYNC `7.62 MB` (`242 reqs`, `8.22 s`), DIFF **`3.86 MB`** (`-91.1%`, apply `0.81 s`).
+     - `llvm-libs 23.1.3 → 23.1.5` (skip): Multi-Range SYNC **`8.77 MB`** (`-79.8%`, `7 reqs`, `2.87 s`, `202.9 MiB` RSS), DIFF **`4.12 MB`** (`-90.5%`, apply `0.80 s`).
+     - `nodejs 26.8.1 → 26.8.2`: FULL `16.92 MB` (`-0.92%`), Multi-Range SYNC **`2.53 MB`** (`-85.2%`, `3 reqs`, `1.08 s`, `82.6 MiB` RSS), DIFF **`0.89 MB`** (`-94.8%`, apply `0.30 s`).
+   - **Bidirectional `macOS arm64 ↔ Linux aarch64 musl` Round-Trip:** Packed and diffed `llvm-libs` (`ECX3`+`EHF1`+Per-Stripe), `cargo` (`OFS1` 2-Tier), Windows `node.exe` (PE32+), and `SmolLM2-135M` (BF16 `.safetensors`) on **macOS arm64** and verified/extracted/synced/applied on **Linux aarch64 static musl**, and vice versa (`nodejs`, `cargo`, `SmolLM2` packed on Linux → verified/extracted/synced/applied on macOS). Every cross-OS path produced **100% bit-identical SHA-256 outputs**, and cross-OS archive sizes matched **to the exact byte** (`cargo OFS1`: `7,974,757 B`; `SmolLM2`: `186,957,673 B`).
 
 ---
 
@@ -241,7 +244,7 @@ Upgrading `OFS1` Zone 1 from fixed 8K FastCDC to **Content-Defined 2-Tier Functi
 
 ## 6. Future Work
 
-1. **Native bare-metal Linux x86-64 & cold-cache timings** using `benchmarks/repro.py` (CI validates Linux, macOS, and Windows builds).
+1. **Cold-cache NVMe timings & wider bare-metal server benchmarks** beyond the 2-vCPU Linux x86-64 CI runner (`benchmarks/data/linux_x86_64_rtt40.json`).
 2. **Mach-O `__DATA_CONST` chained-fixup canonicalization** and deeper MSVC/PGO PE `.pdata`/`.xdata` unwind table canonicalization.
 3. **Section-by-section streaming local indexing** during `sync` (hashing `.text`, `.rodata`, `.eh_frame` sequentially without holding the entire binary in RAM) to further reduce peak sync RSS.
 4. **Streaming `canonpack mount <url>` (FUSE / EROFS)** exploiting `CPX5`'s byte-0 manifest and independent blocks for sub-second cold-start execution from remote archives.
