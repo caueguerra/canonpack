@@ -6,3 +6,6 @@
 !tests/golden/*.cpk
 !tests/golden/*.pub
 .DS_Store
+
+__pycache__/
+*.pyc
