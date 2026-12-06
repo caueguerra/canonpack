@@ -1075,6 +1075,7 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         pubkey: Some(pk.clone()),
         reflink: true,
         atomic: true,
+        prefix: None,
         progress: Some(Arc::new(move |ev| {
             let tag = match ev {
                 ProgressEvent::ManifestLoaded { .. } => "manifest",
@@ -1248,25 +1249,47 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         "expected BF16 ordered-sub delta to be << full archive"
     );
 
-    // 7. Redirect caching + `canonpack self-update` end-to-end test:
-    //    Copy the real compiled canonpack binary into a temp dir, pack it into a signed .cpk,
-    //    serve it behind a 302 redirect (just like GitHub Releases -> Azure/S3 CDN),
-    //    and run `<copied-bin> --pubkey ... self-update <redirect-url>`.
+    // 7. Universal multi-platform `.cpk` (`--prefix`) + redirect caching + `canonpack self-update`:
+    //    Pack BOTH the real compiled binary (under current OS/arch prefix) AND a 4 MiB dummy "other-os"
+    //    binary into ONE universal `.cpk`, serve it behind a 302 redirect (like GitHub Releases -> CDN),
+    //    and verify:
+    //      a) `unpack(..., prefix="other-os")` extracts ONLY `other-os/dummy.bin`
+    //      b) `<copied-bin> --pubkey ... self-update <redirect-url>` fetches ONLY its own OS/arch prefix
+    //         (never downloading the 4 MiB other-os blob!) and caches the 302 redirect after 1 hit!
     let real_bin = std::env::var("CARGO_BIN_EXE_canonpack")
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.is_file());
     if let Some(real_bin) = real_bin {
+        let cur_prefix = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x86_64",
+            ("linux", "aarch64") => "linux-aarch64",
+            ("macos", "aarch64") => "darwin-arm64",
+            ("windows", "x86_64") => "windows-x86_64",
+            _ => "other-host",
+        };
         let su_dir = td.join("self_update_live");
-        let su_pkg = td.join("self_update_pkg");
+        let su_pkg = td.join("self_update_universal_pkg");
+        let su_cur = su_pkg.join(cur_prefix);
+        let su_other = su_pkg.join("other-os");
         fs::create_dir_all(&su_dir).unwrap();
-        fs::create_dir_all(&su_pkg).unwrap();
+        fs::create_dir_all(&su_cur).unwrap();
+        fs::create_dir_all(&su_other).unwrap();
         let bin_name = if cfg!(windows) { "canonpack.exe" } else { "canonpack" };
         let installed = su_dir.join(bin_name);
         fs::copy(&real_bin, &installed).unwrap();
-        fs::copy(&real_bin, su_pkg.join(bin_name)).unwrap();
+        fs::copy(&real_bin, su_cur.join(bin_name)).unwrap();
 
-        let su_cpk = td.join("canonpack_release.cpk");
+        // Write a 3 MiB incompressible blob in `other-os/` to prove `--prefix` never downloads it!
+        let mut other_blob = vec![0u8; 3 * 1024 * 1024];
+        let mut s = 0xDEADBEEFu64;
+        for b in &mut other_blob {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (s >> 56) as u8;
+        }
+        fs::write(su_other.join("dummy.bin"), &other_blob).unwrap();
+
+        let su_cpk = td.join("canonpack_universal.cpk");
         pack(
             &su_pkg,
             &su_cpk,
@@ -1282,8 +1305,25 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         )
         .unwrap();
 
-        // Start origin Range server + a 302 redirect front server to prove redirect caching works!
-        let (cdn_port, _bs, _rq, cdn_stop) = start_range_server(su_cpk.clone());
+        // Verify local `unpack` with `--prefix other-os` extracts ONLY dummy.bin
+        let out_other = td.join("out_prefix_other");
+        unpack(
+            &su_cpk,
+            &out_other,
+            &ExtractOpts {
+                pubkey: Some(pk.clone()),
+                atomic: true,
+                prefix: Some("other-os".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(out_other.join("dummy.bin")).unwrap(), other_blob);
+        assert!(!out_other.join(cur_prefix).exists());
+        assert!(!out_other.join(bin_name).exists());
+
+        // Start origin Range server + a 302 redirect front server to prove redirect caching + selective fetch!
+        let (cdn_port, cdn_bytes, _rq, cdn_stop) = start_range_server(su_cpk.clone());
         let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let redir_port = redir_listener.local_addr().unwrap().port();
         let redir_hits = Arc::new(AtomicU64::new(0));
@@ -1317,6 +1357,8 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
                 "-t2",
                 "--pubkey",
                 pk.to_str().unwrap(),
+                "--prefix",
+                cur_prefix,
                 "self-update",
                 &format!("http://127.0.0.1:{redir_port}/releases/latest/download/canonpack.cpk"),
             ])
@@ -1333,6 +1375,12 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("SELF-UPDATE OK [ED25519 VERIFIED]"), "unexpected stdout: {stdout}");
         assert_eq!(redir_hits.load(Ordering::Relaxed), 1, "expected 302 redirect to be cached after first request");
+        // Must have skipped the 3 MiB other-os blob completely!
+        let fetched_b = cdn_bytes.load(Ordering::Relaxed);
+        assert!(
+            fetched_b < 1_500_000,
+            "universal --prefix self-update downloaded {fetched_b} B (should skip 3 MiB other-os blob!)"
+        );
         // Verify updated binary still executes cleanly
         let ver = std::process::Command::new(&installed).arg("--version").output().unwrap();
         assert!(ver.status.success());

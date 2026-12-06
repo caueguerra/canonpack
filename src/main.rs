@@ -11,8 +11,8 @@ fn usage(bin: &str) -> ! {
          Usage:\n\
          \x20 {bin} keygen                                                                <secret.key> <public.pub>\n\
          \x20 {bin} [-lN] [-tN] [-bN] [--cdc[=KB]] [--elf-canon] [--dict-chunks] [--sign KEY] c <src_dir> <arc.cpk>\n\
-         \x20 {bin} [-tN] [--pubkey PUB] [--reflink] [--atomic]                           d      <arc.cpk> <out_dir>\n\
-         \x20 {bin} [-tN] [--base DIR] [--pubkey PUB] [--reflink] [--atomic]              sync   <url_or_path.cpk> <out_dir>\n\
+         \x20 {bin} [-tN] [--pubkey PUB] [--prefix DIR] [--reflink] [--atomic]              d      <arc.cpk> <out_dir>\n\
+         \x20 {bin} [-tN] [--base DIR] [--prefix DIR] [--pubkey PUB] [--reflink] [--atomic] sync   <url_or_path.cpk> <out_dir>\n\
          \x20 {bin} [-lN] [-tN] [--sign KEY]                                              diff   <old_dir> <new_dir> <upd.cpk>\n\
          \x20 {bin} [-tN] [--pubkey PUB] [--reflink] [--atomic]                           apply  <old_dir> <upd.cpk> <out_dir>\n\
          \x20 {bin} [-tN] [--pubkey PUB]                                                  verify <arc.cpk>\n\
@@ -27,6 +27,7 @@ fn usage(bin: &str) -> ! {
          \x20 --dict-chunks hybrid zone layout: per-stripe predecessor self-dicts for .text/.rodata/.eh_frame + solid metadata\n\
          \x20 --fn-order    order-invariant BWT-style function-level .text sorting (OFS1; survives LTO/PGO/BOLT/CGU reordering)\n\
          \x20 --base DIR    existing installed directory to reuse chunks from during `sync`\n\
+         \x20 --prefix DIR  extract/sync ONLY entries under subtree DIR (stripping DIR/ prefix; enables universal multi-OS .cpk!)\n\
          \x20 --sign KEY    sign archive header + manifest + block table with Ed25519 secret key\n\
          \x20 --pubkey PUB  require & verify Ed25519 signature against public key before extracting/syncing\n\
          \x20 --reflink     use zero-copy CoW clones (clonefile on APFS, FICLONE on Btrfs/XFS) with automatic copy fallback\n\
@@ -46,6 +47,7 @@ fn main() -> Result<()> {
     let mut dict_chunks = false;
     let mut order_invariant = false;
     let mut base_dir: Option<PathBuf> = None;
+    let mut prefix: Option<String> = None;
     let mut sign_key: Option<PathBuf> = None;
     let mut pubkey: Option<PathBuf> = None;
     let mut reflink = false;
@@ -92,6 +94,10 @@ fn main() -> Result<()> {
             if i + 1 >= args.len() { usage(bin); }
             base_dir = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if a == "--prefix" {
+            if i + 1 >= args.len() { usage(bin); }
+            prefix = Some(args[i + 1].clone());
+            i += 2;
         } else if a == "--sign" {
             if i + 1 >= args.len() { usage(bin); }
             sign_key = Some(PathBuf::from(&args[i + 1]));
@@ -122,7 +128,7 @@ fn main() -> Result<()> {
         .build_global()
         .ok();
 
-    let extract_opts = ExtractOpts { pubkey: pubkey.clone(), reflink, atomic, progress: None };
+    let extract_opts = ExtractOpts { pubkey: pubkey.clone(), reflink, atomic, prefix, progress: None };
     let cmd = args[i].as_str();
     let rest = &args[i + 1..];
 
@@ -185,21 +191,19 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn self_update_asset_name() -> Result<&'static str> {
+fn self_update_platform_prefix() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("canonpack-linux-x86_64-musl.cpk"),
-        ("linux", "aarch64") => Ok("canonpack-linux-aarch64-musl.cpk"),
-        ("macos", "aarch64") => Ok("canonpack-darwin-arm64.cpk"),
-        ("windows", "x86_64") => Ok("canonpack-windows-x86_64.cpk"),
-        (os, arch) => bail!("no prebuilt self-update .cpk asset for {os}/{arch}"),
+        ("linux", "x86_64") => Ok("linux-x86_64"),
+        ("linux", "aarch64") => Ok("linux-aarch64"),
+        ("macos", "aarch64") => Ok("darwin-arm64"),
+        ("windows", "x86_64") => Ok("windows-x86_64"),
+        (os, arch) => bail!("no prebuilt self-update platform prefix for {os}/{arch}"),
     }
 }
 
 fn default_self_update_url() -> Result<String> {
-    let asset = self_update_asset_name()?;
-    Ok(format!(
-        "https://github.com/caueguerra/canonpack/releases/latest/download/{asset}"
-    ))
+    let _ = self_update_platform_prefix()?;
+    Ok("https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk".to_owned())
 }
 
 fn run_self_update(src: &str, opts: &ExtractOpts) -> Result<()> {
@@ -210,6 +214,10 @@ fn run_self_update(src: &str, opts: &ExtractOpts) -> Result<()> {
         .parent()
         .context("current executable has no parent directory")?;
     let bin_name = if cfg!(windows) { "canonpack.exe" } else { "canonpack" };
+    let platform_prefix = match opts.prefix.as_deref() {
+        Some(p) => p.to_owned(),
+        None => self_update_platform_prefix()?.to_owned(),
+    };
 
     // Build a tiny isolated base dir containing only our current binary under its canonical name
     // so `sync` indexes just the executable (fast, never scans the whole /usr/local/bin!).
@@ -239,12 +247,13 @@ fn run_self_update(src: &str, opts: &ExtractOpts) -> Result<()> {
             pubkey: opts.pubkey.clone(),
             reflink: opts.reflink,
             atomic: false,
+            prefix: Some(platform_prefix.clone()),
             progress: None,
         };
         let stats = sync_from_source(src, Some(&base_dir), &out_dir, &sync_opts)?;
         let new_bin = out_dir.join(bin_name);
         if !new_bin.is_file() {
-            bail!("self-update archive did not contain `{bin_name}`");
+            bail!("self-update archive did not contain `{platform_prefix}/{bin_name}`");
         }
 
         // Atomic replace of the running executable (Unix rename replaces inode cleanly; Windows moves old aside first).

@@ -46,24 +46,16 @@ jobs:
       - name: Install musl-tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build, test & self-pack (.cpk)
+      - name: Build & test
         shell: bash
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
           cargo test --release --locked --target ${{ matrix.target }}
           cargo build --release --locked --target ${{ matrix.target }}
-          mkdir -p dist stage-pkg
-          BIN="target/${{ matrix.target }}/release/canonpack${{ matrix.ext }}"
-          cp "$BIN" "dist/${{ matrix.name }}"
-          # Dogfood canonpack: pack our own release binary into a single HTTP-Range-syncable .cpk
-          # (--cdc=8 --dict-chunks --fn-order enables incremental `canonpack self-update` across releases!)
-          cp "$BIN" "stage-pkg/canonpack${{ matrix.ext }}"
-          CPK_NAME="${{ matrix.name }}"
-          CPK_NAME="${CPK_NAME%.exe}.cpk"
-          "$BIN" --cdc=8 --dict-chunks --fn-order -b1024 -l19 -t4 c stage-pkg "dist/${CPK_NAME}"
-          "$BIN" verify "dist/${CPK_NAME}"
-          (cd dist && sha256sum "${{ matrix.name }}" > "${{ matrix.name }}.sha256" && sha256sum "${CPK_NAME}" > "${CPK_NAME}.sha256")
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/canonpack${{ matrix.ext }}" "dist/${{ matrix.name }}"
+          (cd dist && sha256sum "${{ matrix.name }}" > "${{ matrix.name }}.sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -77,6 +69,23 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Pack universal multi-platform canonpack.cpk (all 4 OS/arch in 1 static file!)
+        run: |
+          chmod +x artifacts/canonpack-linux-x86_64-musl
+          mkdir -p universal/linux-x86_64 universal/linux-aarch64 universal/darwin-arm64 universal/windows-x86_64
+          cp artifacts/canonpack-linux-x86_64-musl universal/linux-x86_64/canonpack
+          cp artifacts/canonpack-linux-aarch64-musl universal/linux-aarch64/canonpack
+          cp artifacts/canonpack-darwin-arm64 universal/darwin-arm64/canonpack
+          cp artifacts/canonpack-windows-x86_64.exe universal/windows-x86_64/canonpack.exe
+          chmod +x universal/linux-x86_64/canonpack universal/linux-aarch64/canonpack universal/darwin-arm64/canonpack
+          # Pack ALL 4 platforms into ONE single universal .cpk archive!
+          # Each OS client runs `canonpack self-update` (or `sync --prefix <os>-<arch>`) and Range-fetches
+          # ONLY its own OS/arch chunks—never downloading a single byte of the other 3 platforms.
+          ./artifacts/canonpack-linux-x86_64-musl --cdc=8 --dict-chunks --fn-order -b1024 -l19 -t4 \
+            c universal artifacts/canonpack.cpk
+          ./artifacts/canonpack-linux-x86_64-musl verify artifacts/canonpack.cpk
+          (cd artifacts && sha256sum canonpack.cpk > canonpack.cpk.sha256)
+          ls -lh artifacts/canonpack.cpk
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

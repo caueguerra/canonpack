@@ -444,6 +444,11 @@ pub struct ExtractOpts {
     pub pubkey: Option<PathBuf>,
     pub reflink: bool,
     pub atomic: bool,
+    /// Optional archive subtree prefix filter (e.g. `"darwin-arm64"` or `"linux-x86_64"`).
+    /// When set, `extract_full` and `sync_from_source` materialize ONLY entries under that prefix
+    /// (stripping the prefix from output paths) and fetch ONLY the blocks required by those entries!
+    /// This enables a single universal multi-platform `.cpk` archive to serve Linux, macOS, and Windows.
+    pub prefix: Option<String>,
     pub progress: Option<ProgressCallback>,
 }
 
@@ -1268,12 +1273,67 @@ fn sideband_tmp_path(file_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn prepare_output_dirs(out_dir: &Path, manifest: &Manifest) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u32)>)> {
+fn normalize_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        bail!("--prefix cannot be empty");
+    }
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!("unsafe --prefix `{raw}`");
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Filter manifest entries by an optional `--prefix` (stripping `prefix/` from output paths),
+/// returning `(active_flags, stripped_rels)`. When `prefix` is `None`, all entries are active.
+fn select_entries_by_prefix(manifest: &Manifest, prefix: Option<&str>) -> Result<(Vec<bool>, Vec<String>)> {
+    let n = manifest.entries.len();
+    let Some(raw_p) = prefix else {
+        let rels = manifest.entries.iter().map(|e| e.rel.clone()).collect();
+        return Ok((vec![true; n], rels));
+    };
+    let p = normalize_prefix(raw_p)?;
+    let p_slash = format!("{p}/");
+    let mut active = vec![false; n];
+    let mut rels = vec![String::new(); n];
+    let mut matched = 0usize;
+    for (i, e) in manifest.entries.iter().enumerate() {
+        if let Some(rest) = e.rel.strip_prefix(&p_slash) {
+            if !rest.is_empty() {
+                active[i] = true;
+                rels[i] = rest.to_owned();
+                matched += 1;
+            }
+        } else if e.rel == p && !matches!(e.body, EntryBody::Dir) {
+            // Exact single-file match under prefix: extract using its basename
+            active[i] = true;
+            rels[i] = p.rsplit('/').next().unwrap_or(&p).to_owned();
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        bail!("no entries in archive matched --prefix `{p}`");
+    }
+    Ok((active, rels))
+}
+
+fn prepare_output_dirs(
+    out_dir: &Path,
+    manifest: &Manifest,
+    active: &[bool],
+    stripped_rels: &[String],
+) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u32)>)> {
     fs::create_dir_all(out_dir)?;
     let mut dirs = Vec::new();
     let mut file_paths = Vec::with_capacity(manifest.entries.len());
-    for e in &manifest.entries {
-        let dst = out_dir.join(&e.rel);
+    for (i, e) in manifest.entries.iter().enumerate() {
+        if !active[i] {
+            file_paths.push(PathBuf::new());
+            continue;
+        }
+        let dst = out_dir.join(&stripped_rels[i]);
         match &e.body {
             EntryBody::Dir => {
                 fs::create_dir_all(&dst)?;
@@ -1310,9 +1370,12 @@ fn prepare_output_dirs(out_dir: &Path, manifest: &Manifest) -> Result<(Vec<PathB
 
 /// Open/pre-size only multi-chunk target files once up front; single-chunk files are created,
 /// written, and chmod'd in a single open+write+fchmod without a second open/verify pass!
-fn precreate_multi_chunk_files(manifest: &Manifest, file_paths: &[PathBuf]) -> Result<Vec<bool>> {
+fn precreate_multi_chunk_files(manifest: &Manifest, active: &[bool], file_paths: &[PathBuf]) -> Result<Vec<bool>> {
     let mut is_multi = vec![false; manifest.entries.len()];
     for (i, e) in manifest.entries.iter().enumerate() {
+        if !active[i] {
+            continue;
+        }
         match &e.body {
             EntryBody::FileChunks { size, chunk_ids, .. } if chunk_ids.len() > 1 => {
                 is_multi[i] = true;
@@ -1436,12 +1499,16 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
         chunks: arch.manifest.chunks.len(),
         sig_verified: arch.sig_verified,
     });
+    let (active, stripped_rels) = select_entries_by_prefix(&arch.manifest, opts.prefix.as_deref())?;
     let stage = AtomicTarget::new(out_dir, opts.atomic)?;
     let work_dir = stage.path();
-    let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest)?;
+    let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest, &active, &stripped_rels)?;
 
     let mut chunk_writes: Vec<Vec<ChunkWrite>> = vec![Vec::new(); arch.manifest.chunks.len()];
     for (fi, e) in arch.manifest.entries.iter().enumerate() {
+        if !active[fi] {
+            continue;
+        }
         match &e.body {
             EntryBody::FileChunks { chunk_ids, .. } => {
                 let mut off = 0u64;
@@ -1467,7 +1534,9 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
     }
     let mut block_chunks: Vec<Vec<usize>> = vec![Vec::new(); arch.blocks.len()];
     for (cid, cm) in arch.manifest.chunks.iter().enumerate() {
-        block_chunks[cm.block_id as usize].push(cid);
+        if !chunk_writes[cid].is_empty() {
+            block_chunks[cm.block_id as usize].push(cid);
+        }
     }
 
     let ddicts = prepare_ddicts(&arch.manifest);
@@ -1484,9 +1553,18 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
         let mut global_indep: Vec<usize> = Vec::new();
 
         for bi in 0..arch.blocks.len() {
+            if block_chunks[bi].is_empty() {
+                continue;
+            }
             let bp = arch.manifest.block_prefixes[bi];
             if bp.entry_idx != u32::MAX {
                 let ei = bp.entry_idx as usize;
+                if !active[ei] {
+                    bail!(
+                        "block {bi} requires stripe prefix from filtered-out entry `{}`; extract without --prefix or ensure prefix-selected entries do not deduplicate into other subtrees",
+                        arch.manifest.entries[ei].rel
+                    );
+                }
                 stripe_entries.insert(ei);
                 entry_stripes.entry(ei).or_default().entry((bp.pref_off, bp.pref_len)).or_default().push(bi);
             }
@@ -1494,7 +1572,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
         // Any independent block that ONLY writes into a single stripe_entry can be decoded right
         // alongside that entry (eliminating all disk I/O for stripe-0 chunks too!).
         for bi in 0..arch.blocks.len() {
-            if arch.manifest.block_prefixes[bi].entry_idx != u32::MAX {
+            if block_chunks[bi].is_empty() || arch.manifest.block_prefixes[bi].entry_idx != u32::MAX {
                 continue;
             }
             let mut single_owner: Option<usize> = None;
@@ -1559,6 +1637,9 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
             }
         }
         for (i, e) in arch.manifest.entries.iter().enumerate() {
+            if !active[i] {
+                continue;
+            }
             match &e.body {
                 EntryBody::FileChunks { size, chunk_ids, .. } if chunk_ids.len() > 1 || extra_write_targets.contains(&i) => {
                     if !stripe_entries.contains(&i) || stripe_entry_has_disk_chunks.contains(&i) {
@@ -1801,10 +1882,11 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
         return Ok(());
     }
 
-    let is_multi = precreate_multi_chunk_files(&arch.manifest, &file_paths)?;
+    let is_multi = precreate_multi_chunk_files(&arch.manifest, &active, &file_paths)?;
     let done_blks = AtomicUsize::new(0);
-    let total_blks = arch.blocks.len();
-    (0..arch.blocks.len()).into_par_iter().try_for_each(|bi| -> Result<()> {
+    let active_blks: Vec<usize> = (0..arch.blocks.len()).filter(|&bi| !block_chunks[bi].is_empty()).collect();
+    let total_blks = active_blks.len();
+    active_blks.par_iter().try_for_each(|&bi| -> Result<()> {
         let blk = arch.blocks[bi];
         let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
         let mut raw = zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?;
@@ -1992,11 +2074,12 @@ pub fn sync_from_source(
         }
     }
 
+    let (active, stripped_rels) = select_entries_by_prefix(&arch.manifest, opts.prefix.as_deref())?;
     let stage = AtomicTarget::new(out_dir, opts.atomic)?;
     let work_dir = stage.path();
-    let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest)?;
+    let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest, &active, &stripped_rels)?;
 
-    // Fast path: any target file (including FileCanonElf!) whose whole-file BLAKE3 matches an existing file
+    // Fast path: any active target file (including FileCanonElf!) whose whole-file BLAKE3 matches an existing file
     // in `base_dir` can be zero-copy CoW-cloned immediately!
     let mut whole_file_done = vec![false; arch.manifest.entries.len()];
     let mut whole_file_clones: Vec<(usize, PathBuf, u32)> = Vec::new();
@@ -2006,6 +2089,9 @@ pub fn sync_from_source(
 
     if opts.reflink && !local_files.is_empty() {
         for (fi, e) in arch.manifest.entries.iter().enumerate() {
+            if !active[fi] {
+                continue;
+            }
             let match_info = match &e.body {
                 EntryBody::FileChunks { size, blake3, chunk_ids } if *size > 0 => Some((blake3, chunk_ids)),
                 EntryBody::FileCanonElf { size, blake3, chunk_ids, .. } if *size > 0 => Some((blake3, chunk_ids)),
@@ -2039,7 +2125,7 @@ pub fn sync_from_source(
 
     let mut is_multi = vec![false; arch.manifest.entries.len()];
     for (i, e) in arch.manifest.entries.iter().enumerate() {
-        if whole_file_done[i] {
+        if !active[i] || whole_file_done[i] {
             continue;
         }
         match &e.body {
@@ -2061,7 +2147,27 @@ pub fn sync_from_source(
 
     let n_chunks = arch.manifest.chunks.len();
     let mut chunk_writes: Vec<Vec<ChunkWrite>> = vec![Vec::new(); n_chunks];
+    let mut active_chunks_set: HashSet<usize> = HashSet::new();
     for (fi, e) in arch.manifest.entries.iter().enumerate() {
+        if !active[fi] {
+            continue;
+        }
+        match &e.body {
+            EntryBody::FileChunks { chunk_ids, .. } => {
+                for &cid in chunk_ids {
+                    active_chunks_set.insert(cid as usize);
+                }
+            }
+            EntryBody::FileCanonElf { chunk_ids, sideband_chunk_ids, .. } => {
+                for &cid in chunk_ids {
+                    active_chunks_set.insert(cid as usize);
+                }
+                for &cid in sideband_chunk_ids {
+                    active_chunks_set.insert(cid as usize);
+                }
+            }
+            _ => {}
+        }
         if whole_file_done[fi] {
             continue;
         }
@@ -2182,9 +2288,10 @@ pub fn sync_from_source(
         .collect();
     let fetched_blocks = needed_list.len();
     let bytes_to_fetch: u64 = needed_list.iter().map(|&(_, _, sz)| sz).sum();
+    let total_active_chunks = if opts.prefix.is_some() { active_chunks_set.len() } else { n_chunks };
     opts.emit(ProgressEvent::BaseIndexed {
         reused_chunks: reused_chunks_set.len(),
-        total_chunks: arch.manifest.chunks.len(),
+        total_chunks: total_active_chunks,
         blocks_to_fetch: fetched_blocks,
         bytes_to_fetch,
     });
@@ -2284,6 +2391,13 @@ pub fn sync_from_source(
         for &bid in comp_map.keys() {
             let bp = arch.manifest.block_prefixes[bid as usize];
             if bp.entry_idx != u32::MAX {
+                let ei = bp.entry_idx as usize;
+                if !active[ei] {
+                    bail!(
+                        "synced block {bid} requires stripe prefix from filtered-out entry `{}`; sync without --prefix",
+                        arch.manifest.entries[ei].rel
+                    );
+                }
                 pref_by_stripe.entry((bp.entry_idx, bp.pref_off, bp.pref_len)).or_default().push(bid);
             } else {
                 indep_bids.push(bid);
@@ -2380,7 +2494,7 @@ pub fn sync_from_source(
     Ok(SyncStats {
         archive_bytes_downloaded: src.total_bytes_read(),
         http_requests: src.total_requests(),
-        total_chunks: n_chunks,
+        total_chunks: total_active_chunks,
         reused_chunks: reused_chunks_set.len(),
         reused_raw_bytes,
         reflinked_files: reflinked_count.load(Ordering::Relaxed),
@@ -2955,10 +3069,11 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         bail!("wrong base tree (BLAKE3 fingerprint mismatch)");
     }
 
+    let (all_active, all_rels) = select_entries_by_prefix(&arch.manifest, None)?;
     let stage = AtomicTarget::new(out_dir, opts.atomic)?;
     let work_dir = stage.path();
-    let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest)?;
-    let is_multi = precreate_multi_chunk_files(&arch.manifest, &file_paths)?;
+    let (file_paths, dirs) = prepare_output_dirs(work_dir, &arch.manifest, &all_active, &all_rels)?;
+    let is_multi = precreate_multi_chunk_files(&arch.manifest, &all_active, &file_paths)?;
 
     // 1. Decode literal blocks
     let mut chunk_writes: Vec<Vec<ChunkWrite>> = vec![Vec::new(); arch.manifest.chunks.len()];

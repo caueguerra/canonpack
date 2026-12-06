@@ -9,7 +9,7 @@ Existing chunked sync tools (`casync`, `desync`, OCI `zstd:chunked`) fail on com
 Upload **one static `.cpk` file** per release—no server-side $O(N^2)$ diff matrix, no cached tarballs:
 - **Cold first install:** Smaller (`-0.5%` to `-0.9%`) and **1.15–1.18× faster** than Arch Linux `.pkg.tar.zst` (`bsdtar`).
 - **Incremental update from *any* prior version:** **-80% to -85%** less wire traffic in **3–8 HTTP Range requests** (`Ed25519` + `BLAKE3` + `ETag` + `--atomic`, 100% bit-exact).
-- **Dogfooded in its own releases:** Every `canonpack` GitHub Release ships a `.cpk` built by `canonpack` itself, powering `canonpack self-update` over live GitHub Releases HTTPS Range requests.
+- **Dogfooded in its own universal release:** Every `canonpack` GitHub Release packs **all 4 platforms** (Linux x86-64, Linux aarch64, macOS ARM64, Windows x86-64) into **one single universal `canonpack.cpk`**. Each OS runs `canonpack self-update` (or `sync --prefix <os>-<arch>`) and Range-fetches **only its own ~0.5 MB diff**—never downloading a single byte of the other 3 platforms.
 
 - **Technical paper:** [`docs/PAPER.md`](docs/PAPER.md) — algorithms, cross-domain evaluation, and honest ablations (what worked & what failed).
 - **Wire format specification:** [`docs/FORMAT.md`](docs/FORMAT.md) — exact byte-level `CPX5` container, signature, and sideband spec.
@@ -96,20 +96,22 @@ Measured on Linux aarch64 static musl (7 vCPU VM) and macOS arm64 (full report i
 
 ## Install & Build
 
-### Prebuilt Binaries & Live Self-Update (Dogfooding)
-Download the latest release binary (or `.cpk` archive + `.sha256`) for Linux x86-64/aarch64 static musl, macOS ARM64, or Windows x86-64 from [GitHub Releases](https://github.com/caueguerra/canonpack/releases), or install via Cargo:
+### Prebuilt Binaries & Universal Multi-Platform Self-Update (Dogfooding)
+Download a prebuilt binary or the **single universal multi-platform `canonpack.cpk`** (containing Linux x86-64/aarch64 static musl, macOS ARM64, and Windows x86-64 in one file) from [GitHub Releases](https://github.com/caueguerra/canonpack/releases), or install via Cargo:
 ```sh
 cargo install canonpack
 ```
 
-Every GitHub Release automatically builds and publishes its own `--cdc=8 --dict-chunks --fn-order` `.cpk` archive via `.github/workflows/release.yml`. Update `canonpack` in-place over live GitHub Releases HTTPS Range requests—reusing unchanged chunks from your currently running binary:
+Unlike `.tar.gz` or `.zip`—which force either 4 separate release files or forcing every user to download all 4 OS binaries—`canonpack` packs **all 4 platforms into one universal `canonpack.cpk`** via `.github/workflows/release.yml`. Because the manifest sits at byte `0`, each OS client uses `--prefix <os>-<arch>` (automatically inside `canonpack self-update`) to Range-fetch **only its own changed chunks**:
 ```sh
 canonpack self-update
+# Or selectively extract/sync any platform subtree from one universal archive:
+canonpack --prefix darwin-arm64 sync https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk ./out
 ```
 
 **Measured live on `canonpack v0.4.0 → v0.4.1` GitHub Release binaries (100% SHA-256 bit-exact across all 4 platforms):**
 
-| Platform (`v0.4.0 → v0.4.1`) | Raw Binary | Full `.cpk` | **`canonpack` Incremental HTTP Sync** | Chunks Reused |
+| Platform (`v0.4.0 → v0.4.1`) | Raw Binary | Single-OS `.cpk` | **`canonpack` Incremental HTTP Sync** | Chunks Reused |
 |---|---:|---:|---:|---:|
 | **Linux x86-64 static musl** | 4.43 MB | 2.00 MB | **0.48 MB** (**-89.1% vs binary**, **-75.7% vs `.cpk`**) | 1,053 / 1,130 (93.2%) |
 | **Linux aarch64 static musl** | 3.74 MB | 1.85 MB | **0.48 MB** (**-87.1% vs binary**, **-73.8% vs `.cpk`**) | 939 / 1,003 (93.6%) |
@@ -140,6 +142,7 @@ let opts = ExtractOpts {
     pubkey: Some("release.pub".into()),
     reflink: true,
     atomic: true,
+    prefix: None, // or Some("darwin-arm64".into()) for a universal multi-platform .cpk!
     progress: Some(Arc::new(|ev| match ev {
         ProgressEvent::BlocksProgress { blocks_done, blocks_total, bytes_downloaded } => {
             eprintln!("{bytes_downloaded} B ({blocks_done}/{blocks_total} blocks)");

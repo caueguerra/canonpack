@@ -15,6 +15,7 @@
 //!     pubkey: Some("release.pub".into()),
 //!     reflink: true,
 //!     atomic: true,
+//!     prefix: None, // or Some("darwin-arm64".into()) for a universal multi-platform .cpk!
 //!     progress: Some(Arc::new(|ev| match ev {
 //!         ProgressEvent::BlocksProgress { blocks_done, blocks_total, bytes_downloaded } => {
 //!             eprintln!("downloaded {bytes_downloaded} B ({blocks_done}/{blocks_total} blocks)");
