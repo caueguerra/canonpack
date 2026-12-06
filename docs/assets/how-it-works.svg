@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="405" viewBox="0 0 960 405" role="img" aria-labelledby="title desc">
+  <title id="title">How canonpack Works</title>
+  <desc id="desc">Three-step architecture diagram showing why raw CDC fails on pointer shifts, how canonpack reversibly canonicalizes instructions and pointers, and how one static file serves HTTP Range sync.</desc>
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <style>
+      .h1 { font: 700 20px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .sub { font: 400 12.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .step-num { font: 700 11px Menlo, Monaco, monospace; }
+      .card-h { font: 700 14.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .body { font: 400 11.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #cbd5e1; }
+      .code { font: 600 10.8px Menlo, Monaco, monospace; fill: #e2e8f0; }
+      .code-red { font: 700 10.8px Menlo, Monaco, monospace; fill: #fca5a5; }
+      .code-cyan { font: 700 10.8px Menlo, Monaco, monospace; fill: #67e8f9; }
+      .code-green { font: 700 10.8px Menlo, Monaco, monospace; fill: #6ee7b7; }
+      .muted { font: 400 10.8px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="960" height="405" rx="14" fill="url(#bg2)"/>
+  <rect x="1" y="1" width="958" height="403" rx="13" fill="none" stroke="#1f2937" stroke-width="1.5"/>
+
+  <text x="28" y="38" class="h1">Why Existing Sync Tools Fail on Binaries — and How canonpack Fixes It</text>
+  <text x="28" y="58" class="sub">Stateless, reversible canonicalization turns shifted machine code back into identical content-addressed chunks.</text>
+
+  <!-- ==================== PANEL 1: THE PROBLEM ==================== -->
+  <g transform="translate(24, 80)">
+    <rect width="286" height="296" rx="11" fill="#17141c" stroke="#7f1d1d" stroke-width="1.3"/>
+    <rect x="14" y="14" width="112" height="20" rx="10" fill="#450a0a"/>
+    <text x="24" y="28" class="step-num" fill="#fca5a5">1. THE PROBLEM</text>
+    <text x="14" y="55" class="card-h">Pointer-Shift Cascade</text>
+    <text x="14" y="73" class="muted">Edit 1 function (+10 bytes in .text):</text>
+
+    <!-- v1 vs v2 assembly box -->
+    <rect x="14" y="86" width="258" height="92" rx="7" fill="#0b0f17" stroke="#334155"/>
+    <text x="22" y="104" class="muted">v1 (installed)          v2 (release)</text>
+    <text x="22" y="122" class="code" style="font-size:10px">CALL <tspan class="code-red" style="font-size:10px">+0x14A20</tspan>  → CALL <tspan class="code-red" style="font-size:10px">+0x14A2A</tspan></text>
+    <text x="22" y="139" class="code" style="font-size:10px">LEA  <tspan class="code-red" style="font-size:10px">[RIP+8F0]</tspan> → LEA  <tspan class="code-red" style="font-size:10px">[RIP+8FA]</tspan></text>
+    <text x="22" y="156" class="code" style="font-size:10px">FDE  <tspan class="code-red" style="font-size:10px">pc=40100</tspan>  → FDE  <tspan class="code-red" style="font-size:10px">pc=4010A</tspan></text>
+    <text x="22" y="171" class="code-red" style="font-size:9.8px">Every 16K chunk mutates → hash miss!</text>
+
+    <!-- Chunk strip: mostly red -->
+    <text x="14" y="200" class="body">Raw FastCDC / desync / zstd:chunked:</text>
+    <g transform="translate(14, 210)">
+      <rect x="0" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="30" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="60" y="0" width="26" height="20" rx="3" fill="#16a34a"/>
+      <rect x="90" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="120" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="150" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="180" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="210" y="0" width="26" height="20" rx="3" fill="#dc2626"/>
+      <rect x="240" y="0" width="18" height="20" rx="3" fill="#dc2626"/>
+    </g>
+    <text x="14" y="250" class="code-red">Only 6–14% chunk reuse</text>
+    <text x="14" y="268" class="body">desync downloads <tspan font-weight="700" fill="#fca5a5">57.2 MB</tspan> in 6,780</text>
+    <text x="14" y="284" class="body">HTTP reqs (worse than full 43.5 MB tar).</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="312" y1="228" x2="335" y2="228" stroke="#22d3ee" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+
+  <!-- ==================== PANEL 2: CANONICALIZE ==================== -->
+  <g transform="translate(338, 80)">
+    <rect width="286" height="296" rx="11" fill="#101c26" stroke="#155e75" stroke-width="1.3"/>
+    <rect x="14" y="14" width="150" height="20" rx="10" fill="#083344"/>
+    <text x="24" y="28" class="step-num" fill="#67e8f9">2. CANONICALIZE (CPX5)</text>
+    <text x="14" y="55" class="card-h">Address-Invariant Split</text>
+    <text x="14" y="73" class="muted">Stateless reversible transform (100% lossless):</text>
+
+    <!-- Canonical body + sideband -->
+    <rect x="14" y="86" width="258" height="92" rx="7" fill="#0b0f17" stroke="#164e63"/>
+    <text x="22" y="104" class="code-cyan" style="font-size:10px">Canonical Body (chunked w/ FastCDC)</text>
+    <text x="22" y="122" class="code" style="font-size:10px">CALL <tspan class="code-cyan" style="font-size:10px">0x000000</tspan> | LEA <tspan class="code-cyan" style="font-size:10px">[RIP+0]</tspan></text>
+    <text x="22" y="139" class="code" style="font-size:10px">FDE  <tspan class="code-cyan" style="font-size:10px">cie_idx=1</tspan>| <tspan class="code-cyan" style="font-size:10px">--fn-order</tspan> sort</text>
+    <line x1="22" y1="149" x2="262" y2="149" stroke="#1e293b"/>
+    <text x="22" y="166" class="code" style="font-size:10px">Sideband: <tspan class="code-cyan" style="font-size:10px">1.91 MB</tspan> exact rel32/ptrs</text>
+
+    <!-- Chunk strip: mostly green -->
+    <text x="14" y="200" class="body">Canonical FastCDC + Per-Stripe Prefix Dict:</text>
+    <g transform="translate(14, 210)">
+      <rect x="0" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="30" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="60" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="90" y="0" width="26" height="20" rx="3" fill="#06b6d4"/>
+      <rect x="120" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="150" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="180" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="210" y="0" width="26" height="20" rx="3" fill="#10b981"/>
+      <rect x="240" y="0" width="18" height="20" rx="3" fill="#10b981"/>
+    </g>
+    <text x="14" y="250" class="code-cyan">92.4% chunks reused locally!</text>
+    <text x="14" y="268" class="body">Supports ELF64 (x64/ARM64), Mach-O,</text>
+    <text x="14" y="284" class="body">Windows PE32+, and BF16 .safetensors.</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="626" y1="228" x2="649" y2="228" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+
+  <!-- ==================== PANEL 3: SINGLE-FILE HTTP SYNC ==================== -->
+  <g transform="translate(652, 80)">
+    <rect width="284" height="296" rx="11" fill="#0f1f1c" stroke="#065f46" stroke-width="1.3"/>
+    <rect x="14" y="14" width="144" height="20" rx="10" fill="#064e3b"/>
+    <text x="24" y="28" class="step-num" fill="#6ee7b7">3. ONE FILE ON S3/CDN</text>
+    <text x="14" y="55" class="card-h">Verified HTTP Range Sync</text>
+    <text x="14" y="73" class="muted">Zero server patches · Works from ANY prior ver:</text>
+
+    <!-- Single file layout -->
+    <rect x="14" y="86" width="256" height="92" rx="7" fill="#0b0f17" stroke="#065f46"/>
+    <text x="24" y="104" class="code-green">release-v2.cpk (43.26 MB static file)</text>
+    <rect x="24" y="114" width="60" height="22" rx="3" fill="#065f46"/>
+    <text x="31" y="129" class="code" style="font-size:9.5px">Hdr+Sig</text>
+    <rect x="88" y="114" width="172" height="22" rx="3" fill="#1e293b"/>
+    <rect x="116" y="114" width="14" height="22" rx="2" fill="#22d3ee"/>
+    <rect x="174" y="114" width="18" height="22" rx="2" fill="#22d3ee"/>
+    <rect x="236" y="114" width="24" height="22" rx="2" fill="#22d3ee"/>
+    <text x="24" y="153" class="code">1. Fetch header → <tspan class="code-green">Ed25519 verify</tspan></text>
+    <text x="24" y="169" class="code">2. Fetch only <tspan class="code-cyan">cyan</tspan> ranges (6 reqs)</text>
+
+    <!-- Outcome metrics -->
+    <g transform="translate(14, 196)">
+      <text x="0" y="12" class="code-green" style="font-size:10.3px">✓ 7.65 MB wire (-82.4% vs Arch)</text>
+      <text x="0" y="32" class="code-green" style="font-size:10.3px">✓ 1.42 s @ 40 ms WAN RTT</text>
+      <text x="0" y="52" class="code-green" style="font-size:10.3px">✓ Cold install: 1.15× vs bsdtar</text>
+      <text x="0" y="72" class="code-green" style="font-size:10.3px">✓ 100% BLAKE3 + SHA-256 exact</text>
+      <text x="0" y="92" class="muted" style="font-size:10.2px">  + CoW reflinks · ETag · --atomic</text>
+    </g>
+  </g>
+</svg>

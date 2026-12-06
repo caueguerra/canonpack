@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="585" viewBox="0 0 960 585" role="img" aria-labelledby="title desc">
+  <title id="title">canonpack Cross-Domain Benchmarks</title>
+  <desc id="desc">Comparison of download sizes across Linux ELF packages, Rust LTO binaries, OCI container images, and HuggingFace BF16 LLM checkpoints.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barSync" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="barDiff" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 21px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .subtitle { font: 400 12.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .card-title { font: 700 13.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #f1f5f9; }
+      .card-sub { font: 400 11px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .label { font: 500 11.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #cbd5e1; }
+      .label-hi { font: 700 11.5px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .val { font: 600 11.5px Menlo, Monaco, monospace; fill: #cbd5e1; }
+      .val-cyan { font: 700 11.5px Menlo, Monaco, monospace; fill: #22d3ee; }
+      .val-green { font: 700 11.5px Menlo, Monaco, monospace; fill: #34d399; }
+      .val-warn { font: 600 11.5px Menlo, Monaco, monospace; fill: #f87171; }
+      .pill { font: 700 10.5px Menlo, Monaco, monospace; }
+      .foot { font: 400 10.8px "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .mono { font: 600 10.8px Menlo, Monaco, monospace; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="960" height="585" rx="14" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="583" rx="13" fill="none" stroke="#1f2937" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="title">canonpack: Real-World Update Wire Size Across 4 Domains</text>
+  <text x="28" y="58" class="subtitle">100% lossless bit-exact SHA-256 recovery · Ed25519 verified · Single static file over plain HTTP/S3 Range (zero server-side patch matrix)</text>
+
+  <!-- Legend -->
+  <g transform="translate(28, 74)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="#475569"/>
+    <text x="18" y="10" class="card-sub">Standard baseline</text>
+    <rect x="132" y="0" width="12" height="12" rx="3" fill="#991b1b"/>
+    <text x="150" y="10" class="card-sub">Raw CDC / existing delta</text>
+    <rect x="308" y="0" width="12" height="12" rx="3" fill="url(#barSync)"/>
+    <text x="326" y="10" class="card-sub" style="fill:#67e8f9">canonpack single-file HTTP sync</text>
+    <rect x="526" y="0" width="12" height="12" rx="3" fill="url(#barDiff)"/>
+    <text x="544" y="10" class="card-sub" style="fill:#6ee7b7">canonpack zero-cache diff/apply</text>
+  </g>
+
+  <!-- ==================== CARD 1: Arch Linux llvm-libs ==================== -->
+  <g transform="translate(28, 102)">
+    <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
+    <text x="16" y="25" class="card-title">1. Linux ELF64 — Arch llvm-libs 23.1.4 → 23.1.5</text>
+    <text x="16" y="42" class="card-sub">173 MB raw (4 stripped ELFs) · Full .cpk is 43.26 MB (-0.5% vs Arch)</text>
+
+    <!-- Row 1: desync -->
+    <text x="16" y="69" class="label">desync v1.1.5 (raw CDC)</text>
+    <rect x="16" y="75" width="320" height="16" rx="4" fill="#991b1b"/>
+    <text x="344" y="87" class="val-warn">57.21 MB</text>
+
+    <!-- Row 2: Arch .pkg.tar.zst -->
+    <text x="16" y="108" class="label">Arch .pkg.tar.zst (full)</text>
+    <rect x="16" y="114" width="243" height="16" rx="4" fill="#475569"/>
+    <text x="267" y="126" class="val">43.46 MB</text>
+
+    <!-- Row 3: canonpack sync -->
+    <text x="16" y="147" class="label-hi">canonpack HTTP sync (6 reqs)</text>
+    <rect x="16" y="153" width="43" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="67" y="165" class="val-cyan">7.65 MB  (-82.4% · 7.5× vs desync)</text>
+
+    <!-- Row 4: canonpack diff -->
+    <text x="16" y="186" class="label-hi">canonpack diff -l19 (0 cache)</text>
+    <rect x="16" y="192" width="18" height="16" rx="4" fill="url(#barDiff)"/>
+    <text x="42" y="204" class="val-green">3.08 MB  (-92.9% · -l9: 3.86 MB)</text>
+  </g>
+
+  <!-- ==================== CARD 2: Rust LTO cargo ==================== -->
+  <g transform="translate(490, 102)">
+    <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
+    <text x="16" y="25" class="card-title">2. Rust LTO / CGU Reordered — cargo 1.99.0 → 1.99.1</text>
+    <text x="16" y="42" class="card-sub">26.7 MB raw · 34,913 functions (98.6% identical, link-order shuffled)</text>
+
+    <!-- Row 1: Raw FastCDC -->
+    <text x="16" y="69" class="label">Raw FastCDC 16K sync</text>
+    <rect x="16" y="75" width="320" height="16" rx="4" fill="#991b1b"/>
+    <text x="344" y="87" class="val-warn">9.36 MB</text>
+
+    <!-- Row 2: zstd -19 full -->
+    <text x="16" y="108" class="label">zstd -19 (full binary)</text>
+    <rect x="16" y="114" width="270" height="16" rx="4" fill="#475569"/>
+    <text x="294" y="126" class="val">7.89 MB</text>
+
+    <!-- Row 3: Linear ECX3 -->
+    <text x="16" y="147" class="label">canonpack linear ECX3 sync</text>
+    <rect x="16" y="153" width="179" height="16" rx="4" fill="#0e7490"/>
+    <text x="203" y="165" class="val">5.25 MB  (-33.5%)</text>
+
+    <!-- Row 4: OFS1 fn-order -->
+    <text x="16" y="186" class="label-hi">canonpack --fn-order (OFS1)</text>
+    <rect x="16" y="192" width="99" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="123" y="204" class="val-cyan">2.91 MB  (-63.1% · 4 reqs · 55 ms)</text>
+  </g>
+
+  <!-- ==================== CARD 3: OCI Docker Image ==================== -->
+  <g transform="translate(28, 326)">
+    <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
+    <text x="16" y="25" class="card-title">3. OCI Container — node:22.14 → 22.15-bookworm-slim</text>
+    <text x="16" y="42" class="card-sub">224.2 MB rootfs (6,152 files, 43 changed) · 6,084 CoW reflinks reused</text>
+
+    <!-- Row 1: Docker tar.gz -->
+    <text x="16" y="69" class="label">Standard OCI tar.gz (full pull)</text>
+    <rect x="16" y="75" width="320" height="16" rx="4" fill="#475569"/>
+    <text x="344" y="87" class="val">76.35 MB</text>
+
+    <!-- Row 2: zstd:chunked -->
+    <text x="16" y="108" class="label">OCI zstd:chunked (file dedup)</text>
+    <rect x="16" y="114" width="141" height="16" rx="4" fill="#991b1b"/>
+    <text x="165" y="126" class="val-warn">33.53 MB  (re-fetches node ELF)</text>
+
+    <!-- Row 3: canonpack sync -->
+    <text x="16" y="147" class="label-hi">canonpack single-file sync</text>
+    <rect x="16" y="153" width="77" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="101" y="165" class="val-cyan">18.41 MB  (-75.9% · -45.1% vs chunked)</text>
+
+    <!-- Row 4: canonpack diff -->
+    <text x="16" y="186" class="label-hi">canonpack diff -l9 (0 cache)</text>
+    <rect x="16" y="192" width="39" height="16" rx="4" fill="url(#barDiff)"/>
+    <text x="63" y="204" class="val-green">9.36 MB  (-87.7% vs tar.gz)</text>
+  </g>
+
+  <!-- ==================== CARD 4: AI/ML BF16 .safetensors ==================== -->
+  <g transform="translate(490, 326)">
+    <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
+    <text x="16" y="25" class="card-title">4. AI/ML BF16 LLM — SmolLM2-135M Base → Instruct</text>
+    <text x="16" y="42" class="card-sub">269.06 MB .safetensors (272 BF16 tensors) · Lossless bit-exact weights</text>
+
+    <!-- Row 1: Raw safetensors -->
+    <text x="16" y="69" class="label">Raw .safetensors (HF / Git-LFS)</text>
+    <rect x="16" y="75" width="271" height="16" rx="4" fill="#475569"/>
+    <text x="295" y="87" class="val">269.06 MB</text>
+
+    <!-- Row 2: zstd patch-from -->
+    <text x="16" y="108" class="label">zstd -9 --patch-from Base</text>
+    <rect x="16" y="114" width="210" height="16" rx="4" fill="#991b1b"/>
+    <text x="234" y="126" class="val-warn">208.54 MB  (0% delta gain)</text>
+
+    <!-- Row 3: canonpack full -->
+    <text x="16" y="147" class="label-hi">canonpack full (BF16 planes)</text>
+    <rect x="16" y="153" width="188" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="212" y="165" class="val-cyan">186.96 MB  (-30.5% · 1.5 GB/s)</text>
+
+    <!-- Row 4: canonpack diff -->
+    <text x="16" y="186" class="label-hi">canonpack diff (Ordered-BF16)</text>
+    <rect x="16" y="192" width="139" height="16" rx="4" fill="url(#barDiff)"/>
+    <text x="163" y="204" class="val-green">138.05 MB  (-48.7% · 849 MB/s)</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="28" y="564" class="foot">Reproduce Arch benchmark in one command: </text>
+  <text x="247" y="564" class="mono">python3 benchmarks/repro.py --bin ./target/release/canonpack --rtt-ms 40</text>
+  <text x="932" y="564" text-anchor="end" class="foot">Verified on macOS arm64 &amp; Linux x86-64 CI</text>
+</svg>

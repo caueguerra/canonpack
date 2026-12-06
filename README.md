@@ -2,12 +2,24 @@
 
 **Address-invariant canonical binary archiver, single-file FastCDC HTTP Range sync engine, and signed zero-cache delta distributor.**
 
-`canonpack` is a single ~3 MB static Rust binary (`BLAKE3` + `zstd` + `Ed25519` + CoW reflinks) designed to solve a core failure mode of existing content-defined chunking distributors (`casync`, `desync`, OCI `zstd:chunked`): **when a compiled ELF binary changes by a few lines, thousands of relative branches and pointers shift, collapsing raw FastCDC chunk reuse to ~6%.**
+`canonpack` is a single ~3.4 MB static Rust binary + embeddable library (`BLAKE3` + `zstd` + `Ed25519` + CoW reflinks) designed to solve a core failure mode of existing content-defined chunking distributors (`casync`, `desync`, OCI `zstd:chunked`): **when a compiled binary changes by a few lines, thousands of relative branches and pointers shift, collapsing raw FastCDC chunk reuse to ~6%.**
 
-By reversibly canonicalizing ELF64 (x86-64/ARM64) and Mach-O ARM64 code/pointers *before* chunking and pairing per-section trained Zstd dictionaries with a self-describing archive header, **one single static file on a plain HTTP/S3/CDN server** serves both fast multi-core first installs *and* version-independent incremental HTTP Range updates—with **zero server-side diff files**, **zero cached tarballs**, and **100% bit-exact recovery**.
+By reversibly canonicalizing **ELF64 (x86-64/ARM64)**, **Mach-O (ARM64)**, **Windows PE32+ (x86-64/ARM64)** binaries, and **BF16/FP16 `.safetensors` AI checkpoints** *before* chunking—and pairing zero-overhead per-stripe predecessor self-dictionaries with a self-describing `CPX5` header—**one single static file on a plain HTTP/S3/CDN server** serves both fast multi-core first installs *and* version-independent incremental HTTP Range updates, with **zero server-side diff files**, **zero cached tarballs**, and **100% bit-exact recovery**.
 
-- **Technical paper:** [`docs/PAPER.md`](docs/PAPER.md) — design, canonicalization algorithms, full evaluation, and honest failure modes.
+- **Technical paper:** [`docs/PAPER.md`](docs/PAPER.md) — design, canonicalization algorithms, full evaluation, and honest ablations.
 - **Wire format specification:** [`docs/FORMAT.md`](docs/FORMAT.md) — exact byte-level `CPX5` container, signature, and sideband spec.
+
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="canonpack cross-domain update wire size benchmarks across Linux ELF, Rust LTO, OCI Docker, and AI/ML BF16 checkpoints" width="100%"/>
+</p>
+
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="canonpack updating a 173 MB Arch Linux llvm-libs binary in 7.65 MB over 6 HTTP Range requests with Ed25519 and SHA-256 verification" width="100%"/>
+</p>
+
+<p align="center">
+  <img src="docs/assets/how-it-works.svg" alt="How canonpack fixes the binary pointer-shift cascade with stateless reversible canonicalization and single-file HTTP Range sync" width="100%"/>
+</p>
 
 ---
 
@@ -145,11 +157,11 @@ canonpack -t4 --pubkey release.pub --reflink --atomic apply ./rust-1.99.0 ./rust
 ---
 
 ## Current Limitations & Roadmap
-- **Binary architectures:** `--elf-canon` / `--dict-chunks` supports **ELF64 x86-64**, **ELF64 ARM64**, and **Mach-O 64-bit ARM64**. PE/COFF (Windows) canonicalization is next.
-- **ARM64 vs x86-64 savings:** On stripped x86-64 Arch packages (`llvm-libs`, `nodejs`), `--dict-chunks` saves **68–72%** over `.pkg.tar.zst`. On ARM64 binaries where the compiler changes register allocation or conditional branch distances (`B.cond`/`CBZ`), single-file sync saves **10–35%** vs zstd-19 (verified on `node-v22.14→22.15` linux-arm64 and Homebrew `libLLVM` 23.1.5→23.1.6 Mach-O; raw data in `benchmarks/data/arm64_*.json`).
-- **Peak sync memory:** In-place streaming canonicalization cut Arch `llvm-libs` (173 MB, 4 ELFs) sync peak RSS from `378.8 MiB → 211.9 MiB` (roughly 1× the largest single canonicalized binary).
-- **Compatibility:** Committed `CPX5` golden archives (`tests/golden/`) enforce backward-compatible `verify`, `d`, HTTP Range `sync`, and `apply` across x86-64 & ARM64 canonical binaries.
-- **Metadata:** Preserves regular files, directories, symlinks, and POSIX permission bits (`07777`). Timestamps, ownership, hardlinks, ACLs, and xattrs are not stored.
+- **Binary & tensor architectures:** Supports **ELF64 (x86-64 / ARM64)**, **Mach-O 64-bit (ARM64)**, **Windows PE32+ (x86-64 / ARM64)**, and lossless **BF16/FP16 `.safetensors`**. Deeper Mach-O `__DATA_CONST` chained fixups and `GGUF` quantized tensor deltas are future work.
+- **ARM64 & unstripped binaries:** On stripped x86-64 Arch packages (`llvm-libs`, `nodejs`), single-file `--dict-chunks` sync saves **80–85%** vs `.pkg.tar.zst` (and beats Arch on full size & extraction speed). On ARM64 binaries (`Node.js` Linux/macOS ARM64), `ECA2` + `EHF1` saves **54–58%** vs `zstd -19` on single-file sync and **71–75%** with `diff -l19`; on unstripped binaries or heavy codegen churn (Homebrew `libLLVM` Mach-O), single-file sync saves **23%** while `diff -l19` still reaches **-86.5%**.
+- **Peak sync memory:** In-place streaming canonicalization holds peak RSS to ~`200 MiB` on `llvm-libs` (173 MB, 4 ELFs) and `83 MiB` on `nodejs` (65 MB) — roughly 1× the largest single canonicalized binary.
+- **Compatibility:** Committed `CPX5` golden archives (`tests/golden/`) enforce backward-compatible `verify`, `d`, HTTP Range `sync`, and `apply` across releases.
+- **Metadata:** Preserves regular files, directories, symlinks, and POSIX permission bits (`07777` on Unix). Timestamps, ownership, hardlinks, ACLs, and xattrs are not stored.
 
 ## License
 Licensed under the [MIT License](LICENSE-MIT).
