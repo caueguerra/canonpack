@@ -306,7 +306,9 @@ fn zstd_compress_with_cdict_reuse<'a>(
 }
 
 const STRIPE_BYTES: usize = 384 * 1024;
-const STRIPE_PREFIX_BYTES: usize = 8 * 1024 * 1024;
+const STRIPE_PREFIX_BYTES: usize = 16 * 1024 * 1024;
+/// Sub-stripe prefix size for the first chunks of a section (bootstrap ramp-up before full stripes).
+const BOOTSTRAP_STRIPE_BYTES: usize = 64 * 1024;
 
 fn zstd_decompress_block(
     comp: &[u8],
@@ -578,10 +580,20 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                                     } else {
                                         no_pref
                                     };
+                                    // Logarithmic bootstrap ramp-up at section start:
+                                    // 64K -> 128K -> 256K -> 384K stripes so chunks 1..20 get immediate
+                                    // local predecessor context instead of waiting 384 KiB with no prefix!
+                                    let stripe_cap = if stripe_rel_start < BOOTSTRAP_STRIPE_BYTES {
+                                        BOOTSTRAP_STRIPE_BYTES
+                                    } else if stripe_rel_start < 4 * BOOTSTRAP_STRIPE_BYTES {
+                                        2 * BOOTSTRAP_STRIPE_BYTES
+                                    } else {
+                                        STRIPE_BYTES
+                                    };
                                     let mut stripe_cnt = 0usize;
                                     while ri < ranges.len() {
                                         let (ro, len) = ranges[ri];
-                                        if stripe_cnt > 0 && (ro + len - stripe_rel_start) > STRIPE_BYTES {
+                                        if stripe_cnt > 0 && (ro + len - stripe_rel_start) > stripe_cap {
                                             break;
                                         }
                                         let off = s + ro;
