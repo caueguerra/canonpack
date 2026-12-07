@@ -35,6 +35,7 @@ pub mod elf_canon;
 pub mod ffi;
 pub mod format;
 pub mod import;
+pub mod seq_split;
 pub mod source;
 pub mod tensor_canon;
 
