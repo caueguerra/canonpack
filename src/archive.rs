@@ -305,6 +305,8 @@ fn zstd_compress_with_cdict_reuse<'a>(
     Ok(out)
 }
 
+const OIFS_SOLO_BYTES: usize = 2048;
+const OIFS_SMALL_AVG_BYTES: usize = 8192;
 const STRIPE_BYTES: usize = 64 * 1024;
 const STRIPE_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 /// Sub-stripe prefix size for the first chunks of a section (bootstrap ramp-up before full stripes).
@@ -559,9 +561,9 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                             if z == 1 || z == 2 {
                                 let ranges = if z == 1 && !ce.oifs_fn_spans.is_empty() {
                                     // 2-Tier Function-Aligned Chunking for `OFS1`:
-                                    // Large functions (>= 1024 B) become solo chunks (zero birthday paradox!);
-                                    // small functions group via content-defined function cuts (~4 KiB avg).
-                                    chunk_oifs_two_tier(&ce.body[s..end], &ce.oifs_fn_spans, 1024, 4096)
+                                    // Large functions (>= OIFS_SOLO_BYTES) become solo chunks (zero birthday paradox!);
+                                    // small functions group via content-defined function cuts (~OIFS_SMALL_AVG_BYTES avg).
+                                    chunk_oifs_two_tier(&ce.body[s..end], &ce.oifs_fn_spans, OIFS_SOLO_BYTES, OIFS_SMALL_AVG_BYTES)
                                 } else {
                                     chunk_ranges(&ce.body[s..end], cdc_cfg)
                                 };
@@ -931,6 +933,10 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         }
         let max_blk = if opts.dict_chunks && z == 3 {
             8u64 << 20
+        } else if opts.dict_chunks && use_cdc && z == 0 {
+            // Cap Zone 0 small-file solid blocks at 64 KiB in `--dict-chunks` sync mode so changing
+            // 1 small header/metadata file doesn't amplify into downloading a 1 MiB solid block!
+            (opts.block_bytes as u64).min(64 * 1024)
         } else {
             opts.block_bytes as u64
         };
@@ -1014,28 +1020,67 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         comp_blocks[bi] = c;
     }
 
-    // 4b. Compress stripe-prefixed blocks in parallel (1 CDict + 1 reused CCtx per stripe,
-    //     stripping redundant ContentSize/DictId headers and using 8 MiB predecessor prefix!)
+    // 4b. Compress stripe-prefixed blocks in parallel using thread-local reused `CCtx` with
+    //     `load_dictionary` (sized `WindowLog`/`ChainLog` = exact prefix log2, avoiding 128 MB
+    //     `chainLog=24` reallocations per stripe!).
     let stripe_list: Vec<((u32, u64, u32), Vec<usize>)> = stripe_groups.into_iter().collect();
     let pref_out: Vec<Vec<(usize, Vec<u8>)>> = stripe_list
         .par_iter()
-        .map(|&((eidx, poff, plen), ref bis)| -> Result<Vec<(usize, Vec<u8>)>> {
-            let body = plans[eidx as usize]
-                .as_ref()
-                .and_then(|p| p.canon_body.as_deref())
-                .context("missing canon_body for stripe prefix")?;
-            let pref_slice = &body[poff as usize..poff as usize + plen as usize];
-            let cdict = zstd::zstd_safe::create_cdict(pref_slice, opts.level);
-            let mut cctx = zstd::zstd_safe::CCtx::create();
-            let mut local = Vec::with_capacity(bis.len());
-            for &bi in bis {
-                let (start, _, _, _, _) = block_ranges[bi];
-                let raw = uniq_chunks[start].inline.as_deref().context("missing inline chunk")?;
-                let c = zstd_compress_with_cdict_reuse(raw, &cdict, &mut cctx)?;
-                local.push((bi, c));
-            }
-            Ok(local)
-        })
+        .map_init(
+            zstd::zstd_safe::CCtx::create,
+            |cctx, &((eidx, poff, plen), ref bis)| -> Result<Vec<(usize, Vec<u8>)>> {
+                let body = plans[eidx as usize]
+                    .as_ref()
+                    .and_then(|p| p.canon_body.as_deref())
+                    .context("missing canon_body for stripe prefix")?;
+                let pref_slice = &body[poff as usize..poff as usize + plen as usize];
+                let mut local = Vec::with_capacity(bis.len());
+                // Guard against the 1-in-2^32 chance a raw binary prefix begins with ZSTD_MAGIC_DICTIONARY!
+                let looks_like_zdict = pref_slice.len() >= 4
+                    && pref_slice[0..4] == [0x37, 0xA4, 0x30, 0xEC];
+                if looks_like_zdict {
+                    let cdict = zstd::zstd_safe::create_cdict(pref_slice, opts.level);
+                    for &bi in bis {
+                        let (start, _, _, _, _) = block_ranges[bi];
+                        let raw = uniq_chunks[start].inline.as_deref().context("missing inline chunk")?;
+                        let c = zstd_compress_with_cdict_reuse(raw, &cdict, cctx)?;
+                        local.push((bi, c));
+                    }
+                } else {
+                    cctx.reset(zstd::zstd_safe::ResetDirective::SessionAndParameters)
+                        .map_err(|e| anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(e)))?;
+                    cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(opts.level))
+                        .map_err(|e| anyhow::anyhow!("zstd level: {}", zstd::zstd_safe::get_error_name(e)))?;
+                    if opts.level >= 18 {
+                        let wl = choose_window_log((pref_slice.len() + STRIPE_BYTES) as u64).min(23);
+                        cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wl))
+                            .map_err(|e| anyhow::anyhow!("zstd wlog: {}", zstd::zstd_safe::get_error_name(e)))?;
+                        cctx.set_parameter(zstd::zstd_safe::CParameter::ChainLog(wl))
+                            .map_err(|e| anyhow::anyhow!("zstd clog: {}", zstd::zstd_safe::get_error_name(e)))?;
+                    }
+                    cctx.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false))
+                        .map_err(|e| anyhow::anyhow!("zstd csize: {}", zstd::zstd_safe::get_error_name(e)))?;
+                    cctx.set_parameter(zstd::zstd_safe::CParameter::DictIdFlag(false))
+                        .map_err(|e| anyhow::anyhow!("zstd dictid: {}", zstd::zstd_safe::get_error_name(e)))?;
+                    cctx.load_dictionary(pref_slice)
+                        .map_err(|e| anyhow::anyhow!("zstd load_dict: {}", zstd::zstd_safe::get_error_name(e)))?;
+                    for &bi in bis {
+                        let (start, _, _, _, _) = block_ranges[bi];
+                        let raw = uniq_chunks[start].inline.as_deref().context("missing inline chunk")?;
+                        cctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+                            .map_err(|e| anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(e)))?;
+                        let bound = zstd::zstd_safe::compress_bound(raw.len());
+                        let mut out = vec![0u8; bound];
+                        let n = cctx
+                            .compress2(&mut out, raw)
+                            .map_err(|e| anyhow::anyhow!("zstd compress2: {}", zstd::zstd_safe::get_error_name(e)))?;
+                        out.truncate(n);
+                        local.push((bi, out));
+                    }
+                }
+                Ok(local)
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
     for group in pref_out {
         for (bi, c) in group {
@@ -2115,7 +2160,7 @@ pub fn sync_from_source(
                             for (s, sz) in seg_list {
                                 if sz > 0 && s + sz <= ce.body.len() {
                                     let ranges = if s == ce.tx_off && !ce.oifs_fn_spans.is_empty() {
-                                        chunk_oifs_two_tier(&ce.body[s..s + sz], &ce.oifs_fn_spans, 1024, 4096)
+                                        chunk_oifs_two_tier(&ce.body[s..s + sz], &ce.oifs_fn_spans, OIFS_SOLO_BYTES, OIFS_SMALL_AVG_BYTES)
                                     } else {
                                         chunk_ranges(&ce.body[s..s + sz], cdc_cfg)
                                     };
