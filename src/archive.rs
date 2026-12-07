@@ -283,8 +283,30 @@ fn zstd_compress_with_cdict(raw: &[u8], cdict: &zstd::dict::EncoderDictionary<'_
     Ok(c.compress(raw)?)
 }
 
-const STRIPE_BYTES: usize = 768 * 1024;
-const STRIPE_PREFIX_BYTES: usize = 6 * 1024 * 1024;
+fn zstd_compress_with_cdict_reuse<'a>(
+    raw: &[u8],
+    cdict: &zstd::zstd_safe::CDict<'a>,
+    cctx: &mut zstd::zstd_safe::CCtx<'a>,
+) -> Result<Vec<u8>> {
+    cctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+        .map_err(|e| anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(e)))?;
+    cctx.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false))
+        .map_err(|e| anyhow::anyhow!("zstd csize: {}", zstd::zstd_safe::get_error_name(e)))?;
+    cctx.set_parameter(zstd::zstd_safe::CParameter::DictIdFlag(false))
+        .map_err(|e| anyhow::anyhow!("zstd dictid: {}", zstd::zstd_safe::get_error_name(e)))?;
+    cctx.ref_cdict(cdict)
+        .map_err(|e| anyhow::anyhow!("zstd ref_cdict: {}", zstd::zstd_safe::get_error_name(e)))?;
+    let bound = zstd::zstd_safe::compress_bound(raw.len());
+    let mut out = vec![0u8; bound];
+    let n = cctx
+        .compress2(&mut out, raw)
+        .map_err(|e| anyhow::anyhow!("zstd compress2: {}", zstd::zstd_safe::get_error_name(e)))?;
+    out.truncate(n);
+    Ok(out)
+}
+
+const STRIPE_BYTES: usize = 384 * 1024;
+const STRIPE_PREFIX_BYTES: usize = 8 * 1024 * 1024;
 
 fn zstd_decompress_block(
     comp: &[u8],
@@ -972,7 +994,8 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         comp_blocks[bi] = c;
     }
 
-    // 4b. Compress stripe-prefixed blocks in parallel (1 EncoderDictionary built per stripe!)
+    // 4b. Compress stripe-prefixed blocks in parallel (1 CDict + 1 reused CCtx per stripe,
+    //     stripping redundant ContentSize/DictId headers and using 8 MiB predecessor prefix!)
     let stripe_list: Vec<((u32, u64, u32), Vec<usize>)> = stripe_groups.into_iter().collect();
     let pref_out: Vec<Vec<(usize, Vec<u8>)>> = stripe_list
         .par_iter()
@@ -982,12 +1005,13 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                 .and_then(|p| p.canon_body.as_deref())
                 .context("missing canon_body for stripe prefix")?;
             let pref_slice = &body[poff as usize..poff as usize + plen as usize];
-            let cdict = zstd::dict::EncoderDictionary::copy(pref_slice, opts.level);
+            let cdict = zstd::zstd_safe::create_cdict(pref_slice, opts.level);
+            let mut cctx = zstd::zstd_safe::CCtx::create();
             let mut local = Vec::with_capacity(bis.len());
             for &bi in bis {
                 let (start, _, _, _, _) = block_ranges[bi];
                 let raw = uniq_chunks[start].inline.as_deref().context("missing inline chunk")?;
-                let c = zstd_compress_with_cdict(raw, &cdict)?;
+                let c = zstd_compress_with_cdict_reuse(raw, &cdict, &mut cctx)?;
                 local.push((bi, c));
             }
             Ok(local)
