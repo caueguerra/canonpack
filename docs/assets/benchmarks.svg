@@ -55,7 +55,7 @@
   <g transform="translate(28, 102)">
     <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
     <text x="16" y="25" class="card-title">1. Linux ELF64 — Arch llvm-libs 23.1.4 → 23.1.5</text>
-    <text x="16" y="42" class="card-sub">173 MB raw (4 stripped ELFs) · Full .cpk is 43.26 MB (-0.5% vs Arch)</text>
+    <text x="16" y="42" class="card-sub">173 MB raw (4 stripped ELFs) · Full .cpk = 43.26 MB (matches Arch 43.46 MB)</text>
 
     <!-- Row 1: desync -->
     <text x="16" y="69" class="label">desync v1.1.5 (raw CDC)</text>

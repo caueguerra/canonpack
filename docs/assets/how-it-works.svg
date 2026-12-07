@@ -130,7 +130,7 @@
     <g transform="translate(14, 196)">
       <text x="0" y="12" class="code-green" style="font-size:10.3px">✓ 7.65 MB wire (-82.4% vs Arch)</text>
       <text x="0" y="32" class="code-green" style="font-size:10.3px">✓ 1.42 s @ 40 ms WAN RTT</text>
-      <text x="0" y="52" class="code-green" style="font-size:10.3px">✓ Cold install: 1.15× vs bsdtar</text>
+      <text x="0" y="52" class="code-green" style="font-size:10.3px">✓ Cold install: matches tar.zst</text>
       <text x="0" y="72" class="code-green" style="font-size:10.3px">✓ 100% BLAKE3 + SHA-256 exact</text>
       <text x="0" y="92" class="muted" style="font-size:10.2px">  + CoW reflinks · ETag · --atomic</text>
     </g>

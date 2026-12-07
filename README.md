@@ -39,7 +39,7 @@ Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms
 | `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **16.92 MB** (-0.9%) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **2.53 MB** (-85.2%, 3 reqs, 0.61 s) | **0.89 MB** (-94.8%) / **0.73 MB** (-95.7%) |
 | `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 87.98 MB | — (raw CDC: 96.4 MB) | 58.23 MB | 77.93 MB (-7.0%; see notes below) | **26.35 MB** (-68.6%) / **19.07 MB** (-77.3%) |
 
-- On `llvm-libs` and `nodejs`, the same single static `.cpk` file is slightly smaller than `.pkg.tar.zst` (-0.5% to -0.9%), extracts faster than `bsdtar` (`154 ms` vs `177 ms` on `llvm-libs`, `81 ms` vs `95 ms` on `nodejs`, including Ed25519 + BLAKE3 + `--atomic`), and cuts incremental HTTP updates by 80–85%.
+- On `llvm-libs` and `nodejs`, the same single static `.cpk` file matches `.pkg.tar.zst` on first-install size (`43.26` vs `43.46 MB`; `16.92` vs `17.08 MB`) and extraction speed (`154 ms` vs `177 ms` on `llvm-libs`, `81 ms` vs `95 ms` on `nodejs`, including Ed25519 + BLAKE3 + `--atomic`), while cutting incremental HTTP updates by 80–85%.
 - RFC 9110 `multipart/byteranges` batches `llvm-libs` from `242 → 6` HTTP requests, with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
 - On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (operating directly on installed trees without cached tarballs) reduces the update to `19.07 MB` (-77.3%).
 
