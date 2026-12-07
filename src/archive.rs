@@ -1107,14 +1107,20 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         chunks: chunks_meta,
         entries: man_entries,
     };
-    let man_raw = manifest.encode();
+    let block_sizes: Vec<(u64, u64)> = block_ranges
+        .iter()
+        .zip(&comp_blocks)
+        .map(|(&(_, _, raw_sz, _, _), comp)| (raw_sz, comp.len() as u64))
+        .collect();
+    let man_raw = manifest.encode_compact(&block_sizes);
     let man_comp = zstd_compress_block(&man_raw, opts.level)?;
     let btab_off = HEADER_SIZE as u64 + man_comp.len() as u64;
 
     let signed = opts.sign_key.is_some();
     let hdr = Header {
         version: VERSION,
-        flags: (if use_cdc { FLAG_CDC } else { 0 })
+        flags: FLAG_COMPACT_META
+            | (if use_cdc { FLAG_CDC } else { 0 })
             | (if signed { FLAG_SIGNED } else { 0 })
             | (if any_canon_elf { FLAG_ELF_CANON } else { 0 })
             | (if has_dicts { FLAG_DICTS } else { 0 })
@@ -1130,22 +1136,13 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         btab_off,
     };
     let hdr_bytes = hdr.encode();
-    let mut btab_bytes = Vec::with_capacity(block_ranges.len() * 16);
-    for (&(_, _, raw_sz, _, _), comp) in block_ranges.iter().zip(&comp_blocks) {
-        btab_bytes.extend_from_slice(&raw_sz.to_le_bytes());
-        btab_bytes.extend_from_slice(&(comp.len() as u64).to_le_bytes());
-    }
 
     let mut out = File::create(out_path).with_context(|| format!("create {}", out_path.display()))?;
     out.write_all(&hdr_bytes)?;
     out.write_all(&man_comp)?;
-    out.write_all(&btab_bytes)?;
     if let Some(ref sk_path) = opts.sign_key {
         let sk = load_signing_key(sk_path)?;
-        let mut meta_all = Vec::with_capacity(man_comp.len() + btab_bytes.len());
-        meta_all.extend_from_slice(&man_comp);
-        meta_all.extend_from_slice(&btab_bytes);
-        let dig = signing_digest(&hdr_bytes, &meta_all);
+        let dig = signing_digest(&hdr_bytes, &man_comp);
         out.write_all(&sign_block(&sk, &dig))?;
     }
     for comp in &comp_blocks {
@@ -1174,7 +1171,8 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
     }
     let hdr_bytes = &first[..HEADER_SIZE];
     let hdr = Header::decode(hdr_bytes)?;
-    let meta_len = (hdr.man_comp + hdr.dtab_comp + (hdr.n_blocks as u64) * 16) as usize;
+    let ext_btab_len = if hdr.is_compact_meta() { 0u64 } else { (hdr.n_blocks as u64) * 16 };
+    let meta_len = (hdr.man_comp + hdr.dtab_comp + ext_btab_len) as usize;
     let sig_len = if hdr.is_signed() { SIG_BLOCK_LEN } else { 0 };
     let total_meta = meta_len + sig_len;
 
@@ -1204,24 +1202,41 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
     if man_raw.len() != hdr.man_raw as usize {
         bail!("manifest size mismatch");
     }
-    let manifest = Manifest::decode(
-        &man_raw,
-        hdr.n_blocks,
-        hdr.n_deltas,
-        hdr.is_delta(),
-        hdr.has_dicts(),
-        hdr.has_stripe_prefix(),
-    )?;
-
-    let mut blocks = Vec::with_capacity(hdr.n_blocks as usize);
     let mut data_off = HEADER_SIZE as u64 + total_meta as u64;
-    let btab = &meta_bytes[d_end..];
-    for i in 0..hdr.n_blocks as usize {
-        let raw_size = u64::from_le_bytes(btab[i * 16..i * 16 + 8].try_into()?);
-        let comp_size = u64::from_le_bytes(btab[i * 16 + 8..i * 16 + 16].try_into()?);
-        blocks.push(BlockEntry { raw_size, comp_size, file_off: data_off });
-        data_off += comp_size;
-    }
+    let (manifest, blocks) = if hdr.is_compact_meta() {
+        let (man, bszs) = Manifest::decode_compact(
+            &man_raw,
+            hdr.n_blocks,
+            hdr.n_deltas,
+            hdr.is_delta(),
+            hdr.has_dicts(),
+            hdr.has_stripe_prefix(),
+        )?;
+        let mut blks = Vec::with_capacity(bszs.len());
+        for (raw_size, comp_size) in bszs {
+            blks.push(BlockEntry { raw_size, comp_size, file_off: data_off });
+            data_off += comp_size;
+        }
+        (man, blks)
+    } else {
+        let man = Manifest::decode(
+            &man_raw,
+            hdr.n_blocks,
+            hdr.n_deltas,
+            hdr.is_delta(),
+            hdr.has_dicts(),
+            hdr.has_stripe_prefix(),
+        )?;
+        let mut blks = Vec::with_capacity(hdr.n_blocks as usize);
+        let btab = &meta_bytes[d_end..];
+        for i in 0..hdr.n_blocks as usize {
+            let raw_size = u64::from_le_bytes(btab[i * 16..i * 16 + 8].try_into()?);
+            let comp_size = u64::from_le_bytes(btab[i * 16 + 8..i * 16 + 16].try_into()?);
+            blks.push(BlockEntry { raw_size, comp_size, file_off: data_off });
+            data_off += comp_size;
+        }
+        (man, blks)
+    };
 
     let deltas = if hdr.n_deltas > 0 {
         let dt_raw = zstd::bulk::decompress(&meta_bytes[m_end..d_end], hdr.dtab_raw as usize)?;
