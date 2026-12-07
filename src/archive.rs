@@ -333,7 +333,7 @@ const STRIPE_BYTES: usize = 64 * 1024;
 /// (`.rodata`/`.rdata`/`__const`/strings) uses a 3.875 MiB prefix (`WindowLog(22)/ChainLog(22)`)
 /// since read-only data locality saturates by 4 MiB and `ChainLog(22)` is ~1.5x faster!
 const STRIPE_PREFIX_ZONE1_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
-const STRIPE_PREFIX_ZONE2_BYTES: usize = 4 * 1024 * 1024 - 128 * 1024;
+const STRIPE_PREFIX_ZONE2_BYTES: usize = 4 * 1024 * 1024;
 const STRIPE_PREFIX_BYTES: usize = STRIPE_PREFIX_ZONE2_BYTES;
 /// Sub-stripe prefix size for the first chunks of a section (bootstrap ramp-up before full stripes).
 const BOOTSTRAP_STRIPE_BYTES: usize = 32 * 1024;
@@ -1079,10 +1079,12 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                     cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(opts.level))
                         .map_err(|e| anyhow::anyhow!("zstd level: {}", zstd::zstd_safe::get_error_name(e)))?;
                     if opts.level >= 18 {
-                        let wl = choose_window_log((pref_slice.len() + 128 * 1024) as u64).min(23);
+                        let wl = choose_window_log((pref_slice.len() + STRIPE_BYTES) as u64).min(23);
                         cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wl))
                             .map_err(|e| anyhow::anyhow!("zstd wlog: {}", zstd::zstd_safe::get_error_name(e)))?;
-                        cctx.set_parameter(zstd::zstd_safe::CParameter::ChainLog(wl))
+                        // B-tree matchfinder requires `chainLog = windowLog + 1` (up to 24) to avoid
+                        // truncating prefix positions (e.g. `ChainLog(23)` for 4 MiB, `ChainLog(24)` for 8 MiB)!
+                        cctx.set_parameter(zstd::zstd_safe::CParameter::ChainLog((wl + 1).min(24)))
                             .map_err(|e| anyhow::anyhow!("zstd clog: {}", zstd::zstd_safe::get_error_name(e)))?;
                     }
                     cctx.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false))

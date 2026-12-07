@@ -60,6 +60,8 @@ const LKM_KIND_PE_EXPORT_AON: u8 = 13;
 const LKM_KIND_PE_EXPORT_AOO: u8 = 14;
 const LKM_KIND_MACHO_FUNC_STARTS: u8 = 15;
 const LKM_KIND_MACHO_DATA_CONST_PTRS: u8 = 16;
+const LKM_KIND_PE_RELOC: u8 = 17;
+const LKM_KIND_ELF_RELA_V2: u8 = 18;
 const ARM64_V2_ADRP_WIN: u8 = 64;
 const X64_CKPT_STRIDE: usize = 4 * 1024 * 1024; // 4 MiB instruction-aligned checkpoints for parallel decode!
 
@@ -86,6 +88,8 @@ enum BinKind {
     PeX64,
     PeArm64,
 }
+
+type PeRelocDesc = (usize, usize, u64, u64, Vec<(u32, usize, usize)>);
 
 struct ParsedBin {
     kind: BinKind,
@@ -116,6 +120,10 @@ struct ParsedBin {
     pe_unwind: Option<(u32, usize, usize, usize, usize)>,
     /// Optional PE Export Directory AON/AOO synthesis descriptor: `(aon_off, aoo_off, n_names, rdata_rva, rdata_off, rdata_sz)`
     pe_export: Option<(usize, usize, usize, u32, usize, usize)>,
+    /// Optional PE `.reloc` synthesis descriptor: `(reloc_off, reloc_sz, image_base, size_of_image, scan_secs)`
+    pe_reloc: Option<PeRelocDesc>,
+    /// Optional ELF `.rela.dyn` hot-dict sideband descriptor: `(off, size)`
+    elf_rela_v2: Option<(usize, usize)>,
     pdata: Option<BinSec>,
     /// Linker tables eligible for `LKM1` in-place columnar delta-planing: `(lkm_kind, off, size, str_off, str_size)`
     lkm_tables: Vec<(u8, usize, usize, usize, usize)>,
@@ -161,6 +169,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
     let mut gnu_hash_sec: Option<BinSec> = None;
     let mut dynsym_sec: Option<BinSec> = None;
     let mut dynstr_sec: Option<BinSec> = None;
+    let mut elf_rela_v2: Option<(usize, usize)> = None;
     let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
@@ -194,7 +203,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
                 } else if sh_type == 0x6fff_fff6 && nm == ".gnu.hash" && sh_size >= 16 * 1024 {
                     gnu_hash_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 4 && nm == ".rela.dyn" && sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
-                    lkm_tables.push((LKM_KIND_ELF_RELA, sh_off as usize, sh_size as usize, 0, 0));
+                    elf_rela_v2 = Some((sh_off as usize, sh_size as usize));
                 } else if (sh_type == 2 || sh_type == 11) && (nm == ".symtab" || nm == ".dynsym") {
                     if nm == ".dynsym" {
                         dynsym_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
@@ -252,6 +261,8 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         macho_data_const: None,
         pe_unwind: None,
         pe_export: None,
+        pe_reloc: None,
+        elf_rela_v2,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -422,6 +433,8 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         macho_data_const,
         pe_unwind: None,
         pe_export: None,
+        pe_reloc: None,
+        elf_rela_v2: None,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -472,6 +485,8 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
     let mut rodata: Option<BinSec> = None;
     let mut rdata_rva = 0u32;
     let mut pdata: Option<BinSec> = None;
+    let mut reloc_sec: Option<(u32, usize, usize)> = None;
+    let mut scan_secs: Vec<(u32, usize, usize)> = Vec::new();
     let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
@@ -493,16 +508,31 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         } else if rodata.is_none() && (name.starts_with(b".rdata\0") || name == b".rdata\0\0") {
             rodata = Some(BinSec { addr: va, off: raw_ptr, size: eff_sz });
             rdata_rva = v_addr as u32;
+            scan_secs.push((v_addr as u32, raw_ptr as usize, eff_sz as usize));
+        } else if name.starts_with(b".data\0") || name == b".data\0\0\0" {
+            scan_secs.push((v_addr as u32, raw_ptr as usize, eff_sz as usize));
         } else if pdata.is_none() && (name.starts_with(b".pdata\0") || name == b".pdata\0\0") {
             pdata = Some(BinSec { addr: image_base, off: raw_ptr, size: eff_sz });
             if eff_sz >= 64 * 1024 {
                 lkm_tables.push((LKM_KIND_PE_PDATA_V2, raw_ptr as usize, eff_sz as usize, 0, 0));
             }
+        } else if reloc_sec.is_none() && (name.starts_with(b".reloc\0") || name == b".reloc\0\0") && eff_sz >= 8192 {
+            reloc_sec = Some((v_addr as u32, raw_ptr as usize, eff_sz as usize));
         } else if name.starts_with(b".rsrc\0") && eff_sz >= 512 * 1024 {
             extra_cdc.push((raw_ptr as usize, eff_sz as usize));
         }
     }
     let tx = text?;
+    let mut pe_reloc = None;
+    if let Some((rrva, roff, rsz)) = reloc_sec {
+        if opt_sz >= 160 && opt_off + 160 <= data.len() && !scan_secs.is_empty() {
+            let dd_rva = u32::from_le_bytes(data[opt_off + 152..opt_off + 156].try_into().ok()?);
+            let dd_sz = u32::from_le_bytes(data[opt_off + 156..opt_off + 160].try_into().ok()?) as usize;
+            if dd_rva == rrva && dd_sz >= 4096 && dd_sz <= rsz && roff.saturating_add(dd_sz) <= data.len() {
+                pe_reloc = Some((roff, dd_sz, image_base, size_of_image, scan_secs));
+            }
+        }
+    }
     let pe_unwind = match (rodata, pdata) {
         (Some(ro), Some(pd)) if ro.size >= 64 * 1024 && pd.size >= 64 * 1024 => {
             Some((rdata_rva, ro.off as usize, ro.size as usize, pd.off as usize, pd.size as usize))
@@ -556,6 +586,8 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         macho_data_const: None,
         pe_unwind,
         pe_export,
+        pe_reloc,
+        elf_rela_v2: None,
         pdata,
         lkm_tables,
         extra_cdc,
@@ -2734,9 +2766,215 @@ fn encode_macho_func_starts_patch(
     Some(payload)
 }
 
+/// Synthesize Windows PE32+ `.reloc` (`IMAGE_REL_BASED_DIR64` base relocations) from 8-byte aligned
+/// `[image_base, image_base + size_of_image)` pointer scans of `.rdata`/`.data` + tiny symmetric diff.
+fn build_pe_reloc_bytes(
+    body: &[u8],
+    image_base: u64,
+    size_of_image: u64,
+    scan_secs: &[(u32, usize, usize)],
+    add: &[u32],
+    rem: &[u32],
+    target_len: usize,
+) -> Option<Vec<u8>> {
+    let va_hi = image_base.saturating_add(size_of_image);
+    let mut rvas: Vec<u32> = Vec::with_capacity(65536);
+    for &(sec_rva, sec_off, sec_sz) in scan_secs {
+        if sec_off.saturating_add(sec_sz) > body.len() {
+            return None;
+        }
+        let sl = &body[sec_off..sec_off + sec_sz];
+        let mut i = 0usize;
+        while i + 8 <= sec_sz {
+            let v = u64::from_le_bytes(sl[i..i + 8].try_into().unwrap());
+            if v >= image_base && v < va_hi {
+                rvas.push(sec_rva.wrapping_add(i as u32));
+            }
+            i += 8;
+        }
+    }
+    rvas.extend_from_slice(add);
+    rvas.sort_unstable();
+    rvas.dedup();
+    if !rem.is_empty() {
+        rvas.retain(|r| rem.binary_search(r).is_err());
+    }
+    let mut out = Vec::with_capacity(target_len);
+    let mut i = 0usize;
+    while i < rvas.len() {
+        let page = rvas[i] & !0xFFF;
+        let start = i;
+        while i < rvas.len() && (rvas[i] & !0xFFF) == page {
+            i += 1;
+        }
+        let cnt = i - start;
+        let padded = (cnt + 1) & !1;
+        let blk_sz = (8 + padded * 2) as u32;
+        out.extend_from_slice(&page.to_le_bytes());
+        out.extend_from_slice(&blk_sz.to_le_bytes());
+        for &r in &rvas[start..i] {
+            let e = ((10u16) << 12) | ((r & 0xFFF) as u16);
+            out.extend_from_slice(&e.to_le_bytes());
+        }
+        if (cnt & 1) != 0 {
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+    }
+    if out.len() != target_len {
+        return None;
+    }
+    Some(out)
+}
+
+fn encode_pe_reloc_patch(
+    raw: &[u8],
+    reloc_off: usize,
+    reloc_sz: usize,
+    image_base: u64,
+    size_of_image: u64,
+    scan_secs: &[(u32, usize, usize)],
+) -> Option<Vec<u8>> {
+    if reloc_off.saturating_add(reloc_sz) > raw.len() {
+        return None;
+    }
+    let rel_raw = &raw[reloc_off..reloc_off + reloc_sz];
+    let mut actual: Vec<u32> = Vec::with_capacity(reloc_sz / 2);
+    let mut pos = 0usize;
+    while pos + 8 <= rel_raw.len() {
+        let page = u32::from_le_bytes(rel_raw[pos..pos + 4].try_into().unwrap());
+        let bsz = u32::from_le_bytes(rel_raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if bsz < 8 || pos + bsz > rel_raw.len() || (bsz & 1) != 0 {
+            return None;
+        }
+        let n = (bsz - 8) / 2;
+        for j in 0..n {
+            let e = u16::from_le_bytes(rel_raw[pos + 8 + j * 2..pos + 10 + j * 2].try_into().unwrap());
+            let typ = e >> 12;
+            let off12 = (e & 0xFFF) as u32;
+            if typ == 10 {
+                actual.push(page.wrapping_add(off12));
+            } else if typ != 0 {
+                return None; // non-DIR64 reloc present; skip synthesis
+            }
+        }
+        pos += bsz;
+    }
+    if pos != rel_raw.len() || actual.len() < 64 {
+        return None;
+    }
+    actual.sort_unstable();
+    actual.dedup();
+    let va_hi = image_base.saturating_add(size_of_image);
+    let mut scanned: Vec<u32> = Vec::with_capacity(actual.len());
+    for &(sec_rva, sec_off, sec_sz) in scan_secs {
+        if sec_off.saturating_add(sec_sz) > raw.len() {
+            return None;
+        }
+        let sl = &raw[sec_off..sec_off + sec_sz];
+        let mut i = 0usize;
+        while i + 8 <= sec_sz {
+            let v = u64::from_le_bytes(sl[i..i + 8].try_into().unwrap());
+            if v >= image_base && v < va_hi {
+                scanned.push(sec_rva.wrapping_add(i as u32));
+            }
+            i += 8;
+        }
+    }
+    scanned.sort_unstable();
+    scanned.dedup();
+    let mut add = Vec::new();
+    let mut rem = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < actual.len() && j < scanned.len() {
+        match actual[i].cmp(&scanned[j]) {
+            std::cmp::Ordering::Less => { add.push(actual[i]); i += 1; }
+            std::cmp::Ordering::Greater => { rem.push(scanned[j]); j += 1; }
+            std::cmp::Ordering::Equal => { i += 1; j += 1; }
+        }
+    }
+    add.extend_from_slice(&actual[i..]);
+    rem.extend_from_slice(&scanned[j..]);
+    if add.len() + rem.len() > 2048 || (add.len() + rem.len()) * 20 > actual.len() {
+        return None;
+    }
+    let rebuilt = build_pe_reloc_bytes(raw, image_base, size_of_image, scan_secs, &add, &rem, reloc_sz)?;
+    if rebuilt.as_slice() != rel_raw {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(16 + (add.len() + rem.len()) * 4);
+    push_uleb64(&mut payload, add.len() as u64);
+    let mut pv = 0u32;
+    for &a in &add {
+        push_uleb64(&mut payload, (a - pv) as u64);
+        pv = a;
+    }
+    push_uleb64(&mut payload, rem.len() as u64);
+    pv = 0;
+    for &r in &rem {
+        push_uleb64(&mut payload, (r - pv) as u64);
+        pv = r;
+    }
+    Some(payload)
+}
+
+/// Encode ELF64 `.rela.dyn` into a compact hot-target-dictionary sideband payload (zeroing `.rela.dyn` in place!):
+/// `r_offset` and `r_info` use delta-zigzag varints (~4.8 KiB); `r_addend` uses `encode_hot_u64_stream`!
+fn encode_elf_rela_v2(slice: &[u8]) -> Option<Vec<u8>> {
+    if !slice.len().is_multiple_of(24) || slice.len() < 64 * 1024 {
+        return None;
+    }
+    let n = slice.len() / 24;
+    let mut payload = Vec::with_capacity(slice.len() / 3);
+    let mut po = 0u64;
+    let mut pi = 0u64;
+    let mut addends = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = i * 24;
+        let ro = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
+        let ri = u64::from_le_bytes(slice[o + 8..o + 16].try_into().unwrap());
+        let ra = u64::from_le_bytes(slice[o + 16..o + 24].try_into().unwrap());
+        push_uleb64(&mut payload, zz64(ro.wrapping_sub(po) as i64));
+        po = ro;
+        push_uleb64(&mut payload, zz64(ri.wrapping_sub(pi) as i64));
+        pi = ri;
+        addends.push(ra);
+    }
+    encode_hot_u64_stream(&mut payload, &addends);
+    Some(payload)
+}
+
+fn decode_elf_rela_v2(dst: &mut [u8], payload: &[u8]) -> Result<()> {
+    if !dst.len().is_multiple_of(24) {
+        bail!("LKM1 ELF_RELA_V2 invalid size");
+    }
+    let n = dst.len() / 24;
+    let mut pos = 0usize;
+    let mut po = 0u64;
+    let mut pi = 0u64;
+    let mut offs = Vec::with_capacity(n);
+    let mut infos = Vec::with_capacity(n);
+    for _ in 0..n {
+        po = po.wrapping_add(unzz64(read_uleb64(payload, &mut pos)?) as u64);
+        pi = pi.wrapping_add(unzz64(read_uleb64(payload, &mut pos)?) as u64);
+        offs.push(po);
+        infos.push(pi);
+    }
+    let addends = decode_hot_u64_stream(payload, &mut pos, n)?;
+    if pos != payload.len() {
+        bail!("LKM1 ELF_RELA_V2 trailing bytes");
+    }
+    for i in 0..n {
+        let o = i * 24;
+        dst[o..o + 8].copy_from_slice(&offs[i].to_le_bytes());
+        dst[o + 8..o + 16].copy_from_slice(&infos[i].to_le_bytes());
+        dst[o + 16..o + 24].copy_from_slice(&addends[i].to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Apply `LKM1` (zero-byte derived `.eh_frame_hdr`, `.gnu.hash`, Mach-O export trie, Mach-O `LC_FUNCTION_STARTS`,
-/// Mach-O `__DATA_CONST.__const` pointers, PE Export AON/AOO, PE `UNWIND_INFO`, and Mach-O `LC_CODE_SIGNATURE`
-/// SHA-256 CodeDirectory synthesis + predictive columnar delta-planed linker tables) in place!
+/// Mach-O `__DATA_CONST.__const` pointers, PE Export AON/AOO, PE `UNWIND_INFO`, PE `.reloc`, ELF `.rela.dyn` v2,
+/// and Mach-O `LC_CODE_SIGNATURE` SHA-256 CodeDirectory synthesis + predictive columnar delta-planed linker tables)!
 #[allow(clippy::too_many_arguments)]
 fn apply_lkm_in_place(
     body: &mut [u8],
@@ -2749,6 +2987,7 @@ fn apply_lkm_in_place(
     macho_data_const_opt: Option<(usize, usize, u64, u64)>,
     pe_unwind_opt: Option<(u32, usize, usize, usize, usize)>,
     pe_export_opt: Option<(usize, usize, usize, u32, usize, usize)>,
+    elf_rela_v2_opt: Option<(usize, usize)>,
     macho_codesig_opt: Option<(usize, usize)>,
     tables: &[(u8, usize, usize, usize, usize)],
 ) -> Option<Vec<u8>> {
@@ -2956,6 +3195,21 @@ fn apply_lkm_in_place(
         }
     }
 
+    // ELF64 `.rela.dyn` v2 hot-target-dictionary codec (zeroes `.rela.dyn` in place!)
+    if let Some((ro, rs)) = elf_rela_v2_opt {
+        if ro.saturating_add(rs) <= body.len() {
+            if let Some(payload) = encode_elf_rela_v2(&body[ro..ro + rs]) {
+                body[ro..ro + rs].fill(0);
+                rec_bytes.push(LKM_KIND_ELF_RELA_V2);
+                rec_bytes.extend_from_slice(&(ro as u64).to_le_bytes());
+                rec_bytes.extend_from_slice(&(rs as u64).to_le_bytes());
+                rec_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                rec_bytes.extend_from_slice(&payload);
+                n_recs += 1;
+            }
+        }
+    }
+
     // Zero-byte Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 page hash recomputation!
     if let (Some(orig), Some((cs_off, cs_sz))) = (raw_orig, macho_codesig_opt) {
         for (arr_off, code_lim, page_sz, n_code) in find_macho_codesig_sha256_slots(orig, cs_off, cs_sz) {
@@ -3046,6 +3300,8 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
     type DataConstPtrRec<'a> = (usize, usize, &'a [u8]);
     type PeUnwindRec<'a> = (u32, usize, usize, usize, usize, &'a [u8]);
     type PeAonRec = (usize, usize, usize, usize, u32, u32);
+    type PeRelocRec<'a> = (usize, usize, u64, u64, Vec<(u32, usize, usize)>, &'a [u8]);
+    type ElfRelaV2Rec<'a> = (usize, usize, &'a [u8]);
     let mut table_recs: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut eh_hdr_recs: Vec<EhHdrRec> = Vec::new();
     let mut gnu_hash_recs: Vec<GnuHashRec> = Vec::new();
@@ -3055,6 +3311,8 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
     let mut pe_unwind_recs: Vec<PeUnwindRec<'_>> = Vec::new();
     let mut pe_aon_recs: Vec<PeAonRec> = Vec::new();
     let mut pe_aoo_recs: Vec<(usize, usize)> = Vec::new();
+    let mut pe_reloc_recs: Vec<PeRelocRec<'_>> = Vec::new();
+    let mut elf_rela_v2_recs: Vec<ElfRelaV2Rec<'_>> = Vec::new();
     let mut codesig_recs: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     for _ in 0..n_recs {
@@ -3160,6 +3418,39 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                 if pos + 12 > end { bail!("truncated LKM1 PE_EXPORT_AOO record"); }
                 pe_aoo_recs.push((u64_at(pos) as usize, u32_at(pos + 8) as usize));
                 pos += 12;
+            }
+            LKM_KIND_PE_RELOC => {
+                if pos + 36 > end { bail!("truncated LKM1 PE_RELOC record"); }
+                let roff = u64_at(pos) as usize;
+                let rsz = u64_at(pos + 8) as usize;
+                let ib = u64_at(pos + 16);
+                let soi = u64_at(pos + 24);
+                let nsec = u32_at(pos + 32) as usize;
+                pos += 36;
+                if pos + nsec * 20 + 4 > end { bail!("truncated LKM1 PE_RELOC secs"); }
+                let mut scan_secs = Vec::with_capacity(nsec);
+                for _ in 0..nsec {
+                    let srva = u32_at(pos);
+                    let soff = u64_at(pos + 4) as usize;
+                    let ssz = u64_at(pos + 12) as usize;
+                    scan_secs.push((srva, soff, ssz));
+                    pos += 20;
+                }
+                let plen = u32_at(pos) as usize;
+                pos += 4;
+                if pos + plen > end { bail!("truncated LKM1 PE_RELOC payload"); }
+                pe_reloc_recs.push((roff, rsz, ib, soi, scan_secs, &tr[pos..pos + plen]));
+                pos += plen;
+            }
+            LKM_KIND_ELF_RELA_V2 => {
+                if pos + 20 > end { bail!("truncated LKM1 ELF_RELA_V2 record"); }
+                let ro = u64_at(pos) as usize;
+                let rs = u64_at(pos + 8) as usize;
+                let plen = u32_at(pos + 16) as usize;
+                pos += 20;
+                if pos + plen > end { bail!("truncated LKM1 ELF_RELA_V2 payload"); }
+                elf_rela_v2_recs.push((ro, rs, &tr[pos..pos + plen]));
+                pos += plen;
             }
             LKM_KIND_MACHO_CODESIG => {
                 if pos + 24 > end { bail!("truncated LKM1 CODESIG record"); }
@@ -3338,7 +3629,39 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                 body[aoo_off + i * 2..aoo_off + (i + 1) * 2].copy_from_slice(&(i as u16).to_le_bytes());
             }
         }
+        for (ro, rs, payload) in elf_rela_v2_recs {
+            if ro.saturating_add(rs) > body.len() {
+                bail!("LKM1 ELF_RELA_V2 bounds invalid");
+            }
+            decode_elf_rela_v2(&mut body[ro..ro + rs], payload)?;
+        }
     } else {
+        for (roff, rsz, ib, soi, scan_secs, payload) in pe_reloc_recs {
+            if roff.saturating_add(rsz) > body.len() {
+                bail!("LKM1 PE_RELOC bounds invalid");
+            }
+            let mut p = 0usize;
+            let n_add = read_uleb64(payload, &mut p)? as usize;
+            let mut add = Vec::with_capacity(n_add);
+            let mut pv = 0u32;
+            for _ in 0..n_add {
+                pv = pv.wrapping_add(read_uleb64(payload, &mut p)? as u32);
+                add.push(pv);
+            }
+            let n_rem = read_uleb64(payload, &mut p)? as usize;
+            let mut rem = Vec::with_capacity(n_rem);
+            pv = 0;
+            for _ in 0..n_rem {
+                pv = pv.wrapping_add(read_uleb64(payload, &mut p)? as u32);
+                rem.push(pv);
+            }
+            if p != payload.len() {
+                bail!("LKM1 PE_RELOC trailing bytes");
+            }
+            let rebuilt = build_pe_reloc_bytes(body, ib, soi, &scan_secs, &add, &rem, rsz)
+                .ok_or_else(|| anyhow::anyhow!("LKM1 failed to synthesize PE .reloc"))?;
+            body[roff..roff + rsz].copy_from_slice(&rebuilt);
+        }
         for (arr_off, code_lim, page_sz, n_code) in codesig_recs {
             let arr_len = n_code.saturating_mul(32);
             if arr_off.saturating_add(arr_len) > body.len() || code_lim > arr_off || page_sz == 0 {
@@ -3396,11 +3719,17 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
         None
     };
 
-    // For Mach-O `LC_CODE_SIGNATURE`, verify page hashes against original uncanonicalized bytes BEFORE `canonicalize_arm64_in_place`!
+    // For Mach-O `LC_CODE_SIGNATURE` and PE `.reloc`, verify against original uncanonicalized bytes BEFORE in-place mutation!
     let codesig_slots = if let Some((cs_off, cs_sz)) = pb.macho_codesig {
         find_macho_codesig_sha256_slots(&data, cs_off, cs_sz)
     } else {
         Vec::new()
+    };
+    let pe_reloc_patch = if let Some((roff, rsz, ib, soi, ref scan_secs)) = pb.pe_reloc {
+        encode_pe_reloc_patch(&data, roff, rsz, ib, soi, scan_secs)
+            .map(|payload| (roff, rsz, ib, soi, scan_secs.clone(), payload))
+    } else {
+        None
     };
 
     let mut ce = match pb.kind {
@@ -3429,46 +3758,63 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
             macho_dc_arg,
             pb.pe_unwind,
             pb.pe_export,
+            pb.elf_rela_v2,
             None,
             &pb.lkm_tables,
         );
-        if !codesig_slots.is_empty() {
-            // Append pre-verified Mach-O CodeDirectory SHA-256 hash slots to LKM1 and zero them in `ce.body`!
-            let mut extra_recs = Vec::new();
-            let mut added = 0u32;
-            for (arr_off, code_lim, page_sz, n_code) in codesig_slots {
-                let ao = arr_off as usize;
-                let alen = (n_code as usize) * 32;
-                if ao.saturating_add(alen) <= ce.body.len() {
-                    ce.body[ao..ao + alen].fill(0);
-                    extra_recs.push(LKM_KIND_MACHO_CODESIG);
-                    extra_recs.extend_from_slice(&arr_off.to_le_bytes());
-                    extra_recs.extend_from_slice(&code_lim.to_le_bytes());
-                    extra_recs.extend_from_slice(&page_sz.to_le_bytes());
-                    extra_recs.extend_from_slice(&n_code.to_le_bytes());
-                    added += 1;
+        let mut extra_recs = Vec::new();
+        let mut added = 0u32;
+        if let Some((roff, rsz, ib, soi, scan_secs, payload)) = pe_reloc_patch {
+            if roff.saturating_add(rsz) <= ce.body.len() {
+                ce.body[roff..roff + rsz].fill(0);
+                extra_recs.push(LKM_KIND_PE_RELOC);
+                extra_recs.extend_from_slice(&(roff as u64).to_le_bytes());
+                extra_recs.extend_from_slice(&(rsz as u64).to_le_bytes());
+                extra_recs.extend_from_slice(&ib.to_le_bytes());
+                extra_recs.extend_from_slice(&soi.to_le_bytes());
+                extra_recs.extend_from_slice(&(scan_secs.len() as u32).to_le_bytes());
+                for (srva, soff, ssz) in scan_secs {
+                    extra_recs.extend_from_slice(&srva.to_le_bytes());
+                    extra_recs.extend_from_slice(&(soff as u64).to_le_bytes());
+                    extra_recs.extend_from_slice(&(ssz as u64).to_le_bytes());
                 }
+                extra_recs.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                extra_recs.extend_from_slice(&payload);
+                added += 1;
             }
-            if added > 0 {
-                if let Some(mut tr) = tr_opt.take() {
-                    let prev_n = u32::from_le_bytes(tr[4..8].try_into().unwrap());
-                    tr[4..8].copy_from_slice(&(prev_n + added).to_le_bytes());
-                    tr.truncate(tr.len() - 8);
-                    tr.extend_from_slice(&extra_recs);
-                    let tot = (tr.len() + 8) as u32;
-                    tr.extend_from_slice(&tot.to_le_bytes());
-                    tr.extend_from_slice(MAGIC_LKM_TRAILER);
-                    tr_opt = Some(tr);
-                } else {
-                    let tot = (8 + extra_recs.len() + 8) as u32;
-                    let mut tr = Vec::with_capacity(tot as usize);
-                    tr.extend_from_slice(MAGIC_LKM_TRAILER);
-                    tr.extend_from_slice(&added.to_le_bytes());
-                    tr.extend_from_slice(&extra_recs);
-                    tr.extend_from_slice(&tot.to_le_bytes());
-                    tr.extend_from_slice(MAGIC_LKM_TRAILER);
-                    tr_opt = Some(tr);
-                }
+        }
+        for (arr_off, code_lim, page_sz, n_code) in codesig_slots {
+            let ao = arr_off as usize;
+            let alen = (n_code as usize) * 32;
+            if ao.saturating_add(alen) <= ce.body.len() {
+                ce.body[ao..ao + alen].fill(0);
+                extra_recs.push(LKM_KIND_MACHO_CODESIG);
+                extra_recs.extend_from_slice(&arr_off.to_le_bytes());
+                extra_recs.extend_from_slice(&code_lim.to_le_bytes());
+                extra_recs.extend_from_slice(&page_sz.to_le_bytes());
+                extra_recs.extend_from_slice(&n_code.to_le_bytes());
+                added += 1;
+            }
+        }
+        if added > 0 {
+            if let Some(mut tr) = tr_opt.take() {
+                let prev_n = u32::from_le_bytes(tr[4..8].try_into().unwrap());
+                tr[4..8].copy_from_slice(&(prev_n + added).to_le_bytes());
+                tr.truncate(tr.len() - 8);
+                tr.extend_from_slice(&extra_recs);
+                let tot = (tr.len() + 8) as u32;
+                tr.extend_from_slice(&tot.to_le_bytes());
+                tr.extend_from_slice(MAGIC_LKM_TRAILER);
+                tr_opt = Some(tr);
+            } else {
+                let tot = (8 + extra_recs.len() + 8) as u32;
+                let mut tr = Vec::with_capacity(tot as usize);
+                tr.extend_from_slice(MAGIC_LKM_TRAILER);
+                tr.extend_from_slice(&added.to_le_bytes());
+                tr.extend_from_slice(&extra_recs);
+                tr.extend_from_slice(&tot.to_le_bytes());
+                tr.extend_from_slice(MAGIC_LKM_TRAILER);
+                tr_opt = Some(tr);
             }
         }
         tr_opt
