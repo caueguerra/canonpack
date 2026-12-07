@@ -305,10 +305,10 @@ fn zstd_compress_with_cdict_reuse<'a>(
     Ok(out)
 }
 
-const STRIPE_BYTES: usize = 384 * 1024;
-const STRIPE_PREFIX_BYTES: usize = 16 * 1024 * 1024;
+const STRIPE_BYTES: usize = 64 * 1024;
+const STRIPE_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 /// Sub-stripe prefix size for the first chunks of a section (bootstrap ramp-up before full stripes).
-const BOOTSTRAP_STRIPE_BYTES: usize = 64 * 1024;
+const BOOTSTRAP_STRIPE_BYTES: usize = 32 * 1024;
 
 fn zstd_decompress_block(
     comp: &[u8],
