@@ -39,6 +39,7 @@ const ARM64_FAR_B_SENTINEL: u32 = 0x0200_0000; // imm26 = -33_554_432 (minimum 2
 const MAGIC_EH_TRAILER: &[u8; 4] = b"EHF1";
 const MAGIC_EH2_TRAILER: &[u8; 4] = b"EHF2";
 const MAGIC_OIFS_TRAILER: &[u8; 4] = b"OFS1";
+const MAGIC_OIFS2_TRAILER: &[u8; 4] = b"OFS2";
 /// Derived/Columnar Linker Metadata Trailer (`LKM1`):
 /// Encodes zero-byte derived `.eh_frame_hdr` synthesis + columnar delta-planed linker tables
 /// (Mach-O `LC_SYMTAB` `nlist_64`, PE `.pdata`, ELF `.rela.dyn`, ELF `.symtab`/`.dynsym`) in place!
@@ -100,6 +101,7 @@ struct ParsedBin {
     ro: Option<BinSec>,
     eh: Option<BinSec>,
     eh_hdr: Option<BinSec>,
+    gcc_except: Option<BinSec>,
     /// Optional ELF `.gnu.hash` triple: `(gnu_hash, dynsym, dynstr)` for 0-byte derived synthesis.
     gnu_hash: Option<(BinSec, BinSec, BinSec)>,
     /// Optional Mach-O `LC_CODE_SIGNATURE` `(dataoff, datasize)` for 0-byte CodeDirectory SHA-256 synthesis.
@@ -155,6 +157,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
     let mut rodata: Option<BinSec> = None;
     let mut eh_frame: Option<BinSec> = None;
     let mut eh_hdr: Option<BinSec> = None;
+    let mut gcc_except: Option<BinSec> = None;
     let mut gnu_hash_sec: Option<BinSec> = None;
     let mut dynsym_sec: Option<BinSec> = None;
     let mut dynstr_sec: Option<BinSec> = None;
@@ -186,6 +189,8 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
                     eh_frame = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 1 && nm == ".eh_frame_hdr" && sh_size >= 16 * 1024 {
                     eh_hdr = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
+                } else if sh_type == 1 && nm == ".gcc_except_table" && sh_size >= 64 * 1024 {
+                    gcc_except = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 0x6fff_fff6 && nm == ".gnu.hash" && sh_size >= 16 * 1024 {
                     gnu_hash_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 4 && nm == ".rela.dyn" && sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
@@ -239,6 +244,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         ro: rodata,
         eh: eh_frame,
         eh_hdr,
+        gcc_except,
         gnu_hash,
         macho_codesig: None,
         macho_export_trie: None,
@@ -408,6 +414,7 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         ro: rodata,
         eh: None,
         eh_hdr: None,
+        gcc_except: None,
         gnu_hash: None,
         macho_codesig,
         macho_export_trie,
@@ -541,6 +548,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         ro: rodata,
         eh: None,
         eh_hdr: None,
+        gcc_except: None,
         gnu_hash: None,
         macho_codesig: None,
         macho_export_trie: None,
@@ -1189,6 +1197,101 @@ fn extract_elf_eh_funcs(data: &[u8], eh: BinSec, tx: BinSec) -> Option<Vec<(usiz
     Some(clean)
 }
 
+/// Extract sorted, non-overlapping `(off_in_gcc_except, len)` LSDA spans from `.eh_frame` FDEs.
+fn extract_elf_lsda_spans(data: &[u8], eh: BinSec, ge: BinSec) -> Option<Vec<(usize, usize)>> {
+    let eh_off = eh.off as usize;
+    let eh_sz = eh.size as usize;
+    let ge_sz = ge.size as usize;
+    if eh_off.checked_add(eh_sz)? > data.len() || (ge.off as usize).checked_add(ge_sz)? > data.len() {
+        return None;
+    }
+    let sl = &data[eh_off..eh_off + eh_sz];
+    let mut cie_l: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    let mut ptrs: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= sl.len() {
+        let len = u32::from_le_bytes(sl[pos..pos + 4].try_into().ok()?) as usize;
+        if len == 0 {
+            pos += 4;
+            continue;
+        }
+        if len == 0xFFFF_FFFF || len < 4 || pos + 4 + len > sl.len() {
+            return None;
+        }
+        let rec_end = pos + 4 + len;
+        let cie_id = u32::from_le_bytes(sl[pos + 4..pos + 8].try_into().ok()?);
+        if cie_id == 0 {
+            let mut p = pos + 9;
+            if p < rec_end {
+                let aug_s = p;
+                while p < rec_end && sl[p] != 0 { p += 1; }
+                let has_l = sl[aug_s..p].contains(&b'L');
+                cie_l.insert(pos, has_l);
+            }
+        } else {
+            let cie_off = (pos + 4).checked_sub(cie_id as usize)?;
+            if cie_l.get(&cie_off).copied().unwrap_or(false) && pos + 21 <= rec_end && sl[pos + 16] == 4 {
+                let rel = i32::from_le_bytes(sl[pos + 17..pos + 21].try_into().ok()?);
+                if rel != 0 {
+                    let addr = (eh.addr as i64).wrapping_add((pos + 17) as i64).wrapping_add(rel as i64) as u64;
+                    if addr >= ge.addr && addr < ge.addr.saturating_add(ge.size) {
+                        ptrs.push((addr - ge.addr) as usize);
+                    }
+                }
+            }
+        }
+        pos = rec_end;
+    }
+    ptrs.sort_unstable();
+    ptrs.dedup();
+    if ptrs.len() < 64 {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(ptrs.len());
+    for i in 0..ptrs.len() {
+        let s = ptrs[i];
+        let e = if i + 1 < ptrs.len() { ptrs[i + 1] } else { ge_sz };
+        if e > s {
+            spans.push((s, e - s));
+        }
+    }
+    if spans.len() < 64 {
+        return None;
+    }
+    Some(spans)
+}
+
+/// Extract non-overlapping `(off_in_eh, len)` FDE spans from canonicalized `.eh_frame`.
+fn extract_elf_fde_spans(body: &[u8], eh: BinSec) -> Option<Vec<(usize, usize)>> {
+    let eh_off = eh.off as usize;
+    let eh_sz = eh.size as usize;
+    if eh_off.checked_add(eh_sz)? > body.len() {
+        return None;
+    }
+    let sl = &body[eh_off..eh_off + eh_sz];
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= sl.len() {
+        let len = u32::from_le_bytes(sl[pos..pos + 4].try_into().ok()?) as usize;
+        if len == 0 {
+            pos += 4;
+            continue;
+        }
+        if len == 0xFFFF_FFFF || len < 4 || pos + 4 + len > sl.len() {
+            return None;
+        }
+        let cie_field = u32::from_le_bytes(sl[pos + 4..pos + 8].try_into().ok()?);
+        if cie_field != 0 {
+            spans.push((pos, 4 + len));
+        }
+        pos += 4 + len;
+    }
+    if spans.len() < 64 {
+        return None;
+    }
+    Some(spans)
+}
+
 /// Extract sorted, non-overlapping `(off_in_text, len)` function spans from Windows PE32+ `.pdata`.
 fn extract_pe_pdata_funcs(data: &[u8], pdata: BinSec, tx: BinSec) -> Option<Vec<(usize, usize)>> {
     let poff = pdata.off as usize;
@@ -1284,8 +1387,10 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
         return None;
     }
 
-    let mut tr = Vec::with_capacity(64 + funcs.len() * 6);
-    tr.extend_from_slice(MAGIC_OIFS_TRAILER);
+    let use_bp16 = uniq.len() <= u16::MAX as usize;
+    let magic = if use_bp16 { MAGIC_OIFS2_TRAILER } else { MAGIC_OIFS_TRAILER };
+    let mut tr = Vec::with_capacity(64 + funcs.len() * if use_bp16 { 4 } else { 6 });
+    tr.extend_from_slice(magic);
     tr.extend_from_slice(&(tx_off as u64).to_le_bytes());
     tr.extend_from_slice(&(tx_sz as u64).to_le_bytes());
     tr.extend_from_slice(&(sorted_len as u64).to_le_bytes());
@@ -1307,8 +1412,13 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     gap_lens.push((tx_sz - cur) as u32);
     gaps.extend_from_slice(&tc[cur..]);
 
-    for &p in &perm {
-        tr.extend_from_slice(&p.to_le_bytes());
+    if use_bp16 {
+        for &p in &perm { tr.push((p & 0xFF) as u8); }
+        for &p in &perm { tr.push(((p >> 8) & 0xFF) as u8); }
+    } else {
+        for &p in &perm {
+            tr.extend_from_slice(&p.to_le_bytes());
+        }
     }
     for &gl in &gap_lens {
         push_uvar(&mut tr, gl);
@@ -1320,7 +1430,7 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
         return None;
     }
     tr.extend_from_slice(&(total_len as u32).to_le_bytes());
-    tr.extend_from_slice(MAGIC_OIFS_TRAILER);
+    tr.extend_from_slice(magic);
 
     // Overwrite `body[tx_off..tx_off+tx_sz]` in place with `[sorted_text || zeros]`
     body[tx_off..tx_off + sorted_len].copy_from_slice(&sorted_text);
@@ -1328,88 +1438,103 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     Some((sorted_len, fn_spans, tr))
 }
 
-/// Inverse of `apply_oifs_in_place`: peels `"OFS1"` trailer (if present at EOF of `sideband`) and
-/// restores the exact original linker-ordered canonical `.text` before `EHF1` + `ECX3`/`ECA2` run!
-fn reconstruct_oifs_trailer<'a>(body: &mut [u8], sideband: &'a [u8]) -> Result<&'a [u8]> {
-    if sideband.len() < 44 || &sideband[sideband.len() - 4..] != MAGIC_OIFS_TRAILER {
-        return Ok(sideband);
-    }
-    let total_len = u32::from_le_bytes(sideband[sideband.len() - 8..sideband.len() - 4].try_into().unwrap()) as usize;
-    if total_len < 44 || total_len > sideband.len() {
-        return Ok(sideband);
-    }
-    let tr_start = sideband.len() - total_len;
-    let tr = &sideband[tr_start..sideband.len() - 8];
-    if &tr[0..4] != MAGIC_OIFS_TRAILER {
-        return Ok(sideband);
-    }
-    let tx_off = u64::from_le_bytes(tr[4..12].try_into().unwrap()) as usize;
-    let tx_sz = u64::from_le_bytes(tr[12..20].try_into().unwrap()) as usize;
-    let sorted_len = u64::from_le_bytes(tr[20..28].try_into().unwrap()) as usize;
-    let n_uniq = u32::from_le_bytes(tr[28..32].try_into().unwrap()) as usize;
-    let n_funcs = u32::from_le_bytes(tr[32..36].try_into().unwrap()) as usize;
-    if tx_off.saturating_add(tx_sz) > body.len() || sorted_len > tx_sz {
-        bail!("OFS1 section bounds exceed canonical body");
-    }
-
-    let mut p = 36usize;
-    let mut uniq_spans: Vec<(usize, usize)> = Vec::with_capacity(n_uniq);
-    let mut u_off = 0usize;
-    for _ in 0..n_uniq {
-        let l = read_uvar(tr, &mut p)? as usize;
-        if u_off.checked_add(l).map(|e| e > sorted_len).unwrap_or(true) {
-            bail!("OFS1 unique function length overflow");
+/// Inverse of `apply_oifs_in_place`: peels one or more stacked `"OFS1"`/`"OFS2"` trailers (if present
+/// at EOF of `sideband`) and restores exact original linker-ordered canonical sections in LIFO order!
+fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u8]) -> Result<&'a [u8]> {
+    while sideband.len() >= 44 {
+        let tail = &sideband[sideband.len() - 4..];
+        let is_v2 = if tail == MAGIC_OIFS2_TRAILER {
+            true
+        } else if tail == MAGIC_OIFS_TRAILER {
+            false
+        } else {
+            break;
+        };
+        let total_len = u32::from_le_bytes(sideband[sideband.len() - 8..sideband.len() - 4].try_into().unwrap()) as usize;
+        if total_len < 44 || total_len > sideband.len() {
+            break;
         }
-        uniq_spans.push((u_off, l));
-        u_off += l;
-    }
-    if u_off != sorted_len {
-        bail!("OFS1 sorted_len mismatch ({u_off} != {sorted_len})");
-    }
-
-    let perm_bytes = n_funcs.checked_mul(4).ok_or_else(|| anyhow::anyhow!("OFS1 perm overflow"))?;
-    if p.checked_add(perm_bytes).map(|e| e > tr.len()).unwrap_or(true) {
-        bail!("OFS1 truncated perm table");
-    }
-    let perm_slice = &tr[p..p + perm_bytes];
-    p += perm_bytes;
-
-    let mut gap_lens: Vec<usize> = Vec::with_capacity(n_funcs + 1);
-    for _ in 0..=n_funcs {
-        gap_lens.push(read_uvar(tr, &mut p)? as usize);
-    }
-    let gap_bytes = &tr[p..];
-
-    let sorted_copy = body[tx_off..tx_off + sorted_len].to_vec();
-    let dst = &mut body[tx_off..tx_off + tx_sz];
-    let mut out_pos = 0usize;
-    let mut g_pos = 0usize;
-    for fi in 0..n_funcs {
-        let gl = gap_lens[fi];
-        if g_pos + gl > gap_bytes.len() || out_pos + gl > tx_sz {
-            bail!("OFS1 gap underrun at function {fi}");
+        let tr_start = sideband.len() - total_len;
+        let tr = &sideband[tr_start..sideband.len() - 8];
+        let exp_magic = if is_v2 { MAGIC_OIFS2_TRAILER } else { MAGIC_OIFS_TRAILER };
+        if &tr[0..4] != exp_magic {
+            break;
         }
-        dst[out_pos..out_pos + gl].copy_from_slice(&gap_bytes[g_pos..g_pos + gl]);
-        out_pos += gl;
-        g_pos += gl;
+        let tx_off = u64::from_le_bytes(tr[4..12].try_into().unwrap()) as usize;
+        let tx_sz = u64::from_le_bytes(tr[12..20].try_into().unwrap()) as usize;
+        let sorted_len = u64::from_le_bytes(tr[20..28].try_into().unwrap()) as usize;
+        let n_uniq = u32::from_le_bytes(tr[28..32].try_into().unwrap()) as usize;
+        let n_funcs = u32::from_le_bytes(tr[32..36].try_into().unwrap()) as usize;
+        if tx_off.saturating_add(tx_sz) > body.len() || sorted_len > tx_sz {
+            bail!("OFS section bounds exceed canonical body");
+        }
 
-        let uid = u32::from_le_bytes(perm_slice[fi * 4..fi * 4 + 4].try_into().unwrap()) as usize;
-        if uid >= n_uniq {
-            bail!("OFS1 function index {uid} out of bounds");
+        let mut p = 36usize;
+        let mut uniq_spans: Vec<(usize, usize)> = Vec::with_capacity(n_uniq);
+        let mut u_off = 0usize;
+        for _ in 0..n_uniq {
+            let l = read_uvar(tr, &mut p)? as usize;
+            if u_off.checked_add(l).map(|e| e > sorted_len).unwrap_or(true) {
+                bail!("OFS unique function length overflow");
+            }
+            uniq_spans.push((u_off, l));
+            u_off += l;
         }
-        let (so, sl) = uniq_spans[uid];
-        if out_pos + sl > tx_sz {
-            bail!("OFS1 reconstructed .text overflow");
+        if u_off != sorted_len {
+            bail!("OFS sorted_len mismatch ({u_off} != {sorted_len})");
         }
-        dst[out_pos..out_pos + sl].copy_from_slice(&sorted_copy[so..so + sl]);
-        out_pos += sl;
+
+        let perm_bytes = n_funcs
+            .checked_mul(if is_v2 { 2 } else { 4 })
+            .ok_or_else(|| anyhow::anyhow!("OFS perm overflow"))?;
+        if p.checked_add(perm_bytes).map(|e| e > tr.len()).unwrap_or(true) {
+            bail!("OFS truncated perm table");
+        }
+        let perm_slice = &tr[p..p + perm_bytes];
+        p += perm_bytes;
+
+        let mut gap_lens: Vec<usize> = Vec::with_capacity(n_funcs + 1);
+        for _ in 0..=n_funcs {
+            gap_lens.push(read_uvar(tr, &mut p)? as usize);
+        }
+        let gap_bytes = &tr[p..];
+
+        let sorted_copy = body[tx_off..tx_off + sorted_len].to_vec();
+        let dst = &mut body[tx_off..tx_off + tx_sz];
+        let mut out_pos = 0usize;
+        let mut g_pos = 0usize;
+        for fi in 0..n_funcs {
+            let gl = gap_lens[fi];
+            if g_pos + gl > gap_bytes.len() || out_pos + gl > tx_sz {
+                bail!("OFS gap underrun at function {fi}");
+            }
+            dst[out_pos..out_pos + gl].copy_from_slice(&gap_bytes[g_pos..g_pos + gl]);
+            out_pos += gl;
+            g_pos += gl;
+
+            let uid = if is_v2 {
+                u16::from_le_bytes([perm_slice[fi], perm_slice[n_funcs + fi]]) as usize
+            } else {
+                u32::from_le_bytes(perm_slice[fi * 4..fi * 4 + 4].try_into().unwrap()) as usize
+            };
+            if uid >= n_uniq {
+                bail!("OFS function index {uid} out of bounds");
+            }
+            let (so, sl) = uniq_spans[uid];
+            if out_pos + sl > tx_sz {
+                bail!("OFS reconstructed section overflow");
+            }
+            dst[out_pos..out_pos + sl].copy_from_slice(&sorted_copy[so..so + sl]);
+            out_pos += sl;
+        }
+        let tail_gl = gap_lens[n_funcs];
+        if g_pos + tail_gl != gap_bytes.len() || out_pos + tail_gl != tx_sz {
+            bail!("OFS tail length mismatch (out={out_pos}+{tail_gl} vs {tx_sz})");
+        }
+        dst[out_pos..out_pos + tail_gl].copy_from_slice(&gap_bytes[g_pos..g_pos + tail_gl]);
+        sideband = &sideband[..tr_start];
     }
-    let tail_gl = gap_lens[n_funcs];
-    if g_pos + tail_gl != gap_bytes.len() || out_pos + tail_gl != tx_sz {
-        bail!("OFS1 tail length mismatch (out={out_pos}+{tail_gl} vs {tx_sz})");
-    }
-    dst[out_pos..out_pos + tail_gl].copy_from_slice(&gap_bytes[g_pos..g_pos + tail_gl]);
-    Ok(&sideband[..tr_start])
+    Ok(sideband)
 }
 
 /// Zero-byte derived synthesis of `.eh_frame_hdr` from `.eh_frame` FDEs:
@@ -3262,6 +3387,14 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
     } else {
         None
     };
+    let lsda_spans_opt = if order_invariant {
+        match (pb.eh, pb.gcc_except) {
+            (Some(eh), Some(ge)) => extract_elf_lsda_spans(&data, eh, ge),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     // For Mach-O `LC_CODE_SIGNATURE`, verify page hashes against original uncanonicalized bytes BEFORE `canonicalize_arm64_in_place`!
     let codesig_slots = if let Some((cs_off, cs_sz)) = pb.macho_codesig {
@@ -3340,10 +3473,28 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
         }
         tr_opt
     };
+    let mut eh_sorted_in_place = false;
     if let Some(eh) = pb.eh {
         if let Some(tr) = canonicalize_eh_frame_in_place(&mut ce.body, eh) {
             ce.sideband.extend_from_slice(&tr);
-            extra.push((eh.off as usize, eh.size as usize));
+            if order_invariant {
+                if let Some(fde_spans) = extract_elf_fde_spans(&ce.body, eh) {
+                    if let Some((sorted_eh_len, _, eh_ofs_tr)) = apply_oifs_in_place(&mut ce.body, eh, &fde_spans) {
+                        ce.sideband.extend_from_slice(&eh_ofs_tr);
+                        extra.push((eh.off as usize, sorted_eh_len));
+                        eh_sorted_in_place = true;
+                    }
+                }
+            }
+            if !eh_sorted_in_place {
+                extra.push((eh.off as usize, eh.size as usize));
+            }
+        }
+    }
+    if let (Some(ge), Some(lsda_spans)) = (pb.gcc_except, lsda_spans_opt) {
+        if let Some((sorted_ge_len, _, ge_ofs_tr)) = apply_oifs_in_place(&mut ce.body, ge, &lsda_spans) {
+            ce.sideband.extend_from_slice(&ge_ofs_tr);
+            extra.push((ge.off as usize, sorted_ge_len));
         }
     }
     if let Some(funcs) = funcs_opt {
