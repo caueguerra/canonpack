@@ -328,7 +328,13 @@ fn zstd_compress_with_cdict_reuse<'a>(
 const OIFS_SOLO_BYTES: usize = 2048;
 const OIFS_SMALL_AVG_BYTES: usize = 8192;
 const STRIPE_BYTES: usize = 64 * 1024;
-const STRIPE_PREFIX_BYTES: usize = 4 * 1024 * 1024;
+/// Zone 1 (`.text`) uses a 7.75 MiB predecessor prefix (`WindowLog(23)/ChainLog(23)`) to capture
+/// long-range cross-TU template/code duplication across 28–35 MiB `.text` sections; Zone 2
+/// (`.rodata`/`.rdata`/`__const`/strings) uses a 3.875 MiB prefix (`WindowLog(22)/ChainLog(22)`)
+/// since read-only data locality saturates by 4 MiB and `ChainLog(22)` is ~1.5x faster!
+const STRIPE_PREFIX_ZONE1_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
+const STRIPE_PREFIX_ZONE2_BYTES: usize = 4 * 1024 * 1024 - 128 * 1024;
+const STRIPE_PREFIX_BYTES: usize = STRIPE_PREFIX_ZONE2_BYTES;
 /// Sub-stripe prefix size for the first chunks of a section (bootstrap ramp-up before full stripes).
 const BOOTSTRAP_STRIPE_BYTES: usize = 32 * 1024;
 
@@ -591,7 +597,8 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                                 while ri < ranges.len() {
                                     let stripe_rel_start = ranges[ri].0;
                                     let stripe_abs_start = s + stripe_rel_start;
-                                    let pref_start = stripe_abs_start.saturating_sub(STRIPE_PREFIX_BYTES).max(s);
+                                    let pref_win = if z == 1 { STRIPE_PREFIX_ZONE1_BYTES } else { STRIPE_PREFIX_ZONE2_BYTES };
+                                    let pref_start = stripe_abs_start.saturating_sub(pref_win).max(s);
                                     let pref_len = stripe_abs_start - pref_start;
                                     let pref = if pref_len >= 1024 {
                                         BlockPrefixRef {
@@ -1072,7 +1079,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                     cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(opts.level))
                         .map_err(|e| anyhow::anyhow!("zstd level: {}", zstd::zstd_safe::get_error_name(e)))?;
                     if opts.level >= 18 {
-                        let wl = choose_window_log((pref_slice.len() + STRIPE_BYTES) as u64).min(23);
+                        let wl = choose_window_log((pref_slice.len() + 128 * 1024) as u64).min(23);
                         cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(wl))
                             .map_err(|e| anyhow::anyhow!("zstd wlog: {}", zstd::zstd_safe::get_error_name(e)))?;
                         cctx.set_parameter(zstd::zstd_safe::CParameter::ChainLog(wl))

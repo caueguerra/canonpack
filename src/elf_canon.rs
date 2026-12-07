@@ -3573,7 +3573,7 @@ fn encode_hot_u32_stream(out: &mut Vec<u8>, vals: &[u32], min_count: u32) {
         rmap.insert(k, (128 + i) as u32);
     }
 
-    out.push(1); // mode 1: top127 + sorted rest + delta-zigzag cold
+    out.push(2); // mode 2: top127 + sorted rest + 4-bank closest-predictor byte-planed cold
     push_uleb64(out, top.len() as u64);
     push_uleb64(out, rest.len() as u64);
     let mut pv = 0u32;
@@ -3586,18 +3586,38 @@ fn encode_hot_u32_stream(out: &mut Vec<u8>, vals: &[u32], min_count: u32) {
         push_uleb64(out, k.wrapping_sub(pv) as u64);
         pv = k;
     }
-    let mut cold = Vec::with_capacity(vals.len() / 2);
-    let mut ps = 0u32;
+    let mut cold_diffs: Vec<i32> = Vec::new();
+    let mut bank_sels: Vec<u8> = Vec::new();
+    let mut bank = [0u32; 4];
     for &v in vals {
         let r = rmap.get(&v).copied().unwrap_or(0);
         push_uleb64(out, r as u64);
         if r == 0 {
-            let d = v.wrapping_sub(ps) as i32;
-            ps = v;
-            push_uleb64(&mut cold, zz32(d) as u64);
+            let mut best_j = 0usize;
+            let mut best_abs = u64::MAX;
+            let mut best_d = 0i32;
+            for (j, &bv) in bank.iter().enumerate() {
+                let d = v.wrapping_sub(bv) as i32;
+                let a = (d as i64).unsigned_abs();
+                if a < best_abs {
+                    best_abs = a;
+                    best_j = j;
+                    best_d = d;
+                }
+            }
+            bank[best_j] = v;
+            bank_sels.push(best_j as u8);
+            cold_diffs.push(best_d);
         }
     }
-    out.extend_from_slice(&cold);
+    // Pack 2-bit bank selectors tightly (4 per byte), then 4 zigzag byte-planes of `cold_diffs`!
+    let sel_bytes = bank_sels.len().div_ceil(4);
+    let sel_base = out.len();
+    out.resize(sel_base + sel_bytes, 0);
+    for (i, &b) in bank_sels.iter().enumerate() {
+        out[sel_base + (i >> 2)] |= (b & 3) << ((i & 3) * 2);
+    }
+    push_zigzag_byte_planes(out, &cold_diffs);
 }
 
 fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u32>> {
@@ -3619,7 +3639,7 @@ fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u3
         *pos += need;
         return Ok(out);
     }
-    if mode != 1 {
+    if mode != 1 && mode != 2 {
         bail!("unknown hot u32 stream mode {mode}");
     }
     let n_top = read_uleb64(buf, pos)? as usize;
@@ -3640,23 +3660,59 @@ fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u3
         rest.push(pv);
     }
     let mut ranks = Vec::with_capacity(n);
+    let mut n_cold = 0usize;
     for _ in 0..n {
-        ranks.push(read_uleb64(buf, pos)? as u32);
-    }
-    let mut ps = 0u32;
-    for r in ranks {
+        let r = read_uleb64(buf, pos)? as u32;
         if r == 0 {
-            let d = unzz32(read_uleb64(buf, pos)? as u32) as u32;
-            ps = ps.wrapping_add(d);
-            out.push(ps);
-        } else if r <= 127 {
-            let idx = (r - 1) as usize;
-            if idx >= top.len() { bail!("hot u32 top index OOB"); }
-            out.push(top[idx]);
-        } else {
-            let idx = (r - 128) as usize;
-            if idx >= rest.len() { bail!("hot u32 rest index OOB"); }
-            out.push(rest[idx]);
+            n_cold += 1;
+        }
+        ranks.push(r);
+    }
+    if mode == 1 {
+        let mut ps = 0u32;
+        for r in ranks {
+            if r == 0 {
+                let d = unzz32(read_uleb64(buf, pos)? as u32) as u32;
+                ps = ps.wrapping_add(d);
+                out.push(ps);
+            } else if r <= 127 {
+                let idx = (r - 1) as usize;
+                if idx >= top.len() { bail!("hot u32 top index OOB"); }
+                out.push(top[idx]);
+            } else {
+                let idx = (r - 128) as usize;
+                if idx >= rest.len() { bail!("hot u32 rest index OOB"); }
+                out.push(rest[idx]);
+            }
+        }
+    } else {
+        let sel_bytes = n_cold.div_ceil(4);
+        let planes_bytes = n_cold.checked_mul(4).ok_or_else(|| anyhow::anyhow!("hot u32 cold overflow"))?;
+        if *pos + sel_bytes + planes_bytes > buf.len() {
+            bail!("truncated hot u32 mode-2 cold payload");
+        }
+        let sel = &buf[*pos..*pos + sel_bytes];
+        let planes = &buf[*pos + sel_bytes..*pos + sel_bytes + planes_bytes];
+        *pos += sel_bytes + planes_bytes;
+        let mut bank = [0u32; 4];
+        let mut ic = 0usize;
+        for r in ranks {
+            if r == 0 {
+                let b = ((sel[ic >> 2] >> ((ic & 3) * 2)) & 3) as usize;
+                let d = read_zigzag_byte_plane(planes, n_cold, ic) as u32;
+                ic += 1;
+                let v = bank[b].wrapping_add(d);
+                bank[b] = v;
+                out.push(v);
+            } else if r <= 127 {
+                let idx = (r - 1) as usize;
+                if idx >= top.len() { bail!("hot u32 top index OOB"); }
+                out.push(top[idx]);
+            } else {
+                let idx = (r - 128) as usize;
+                if idx >= rest.len() { bail!("hot u32 rest index OOB"); }
+                out.push(rest[idx]);
+            }
         }
     }
     Ok(out)
