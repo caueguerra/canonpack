@@ -1,4 +1,4 @@
-//! Integration tests for `cpx-rs` (`CPX5`):
+//! Integration tests for `canonpack` (`CPX5`):
 //!   - Full archive create / verify / extract (multi-chunk ELF BCJ, dedup, symlinks, empty dirs/files)
 //!   - FastCDC `--cdc=32` archive + real local HTTP/1.1 Range `sync` from an older installed directory
 //!     (including skipped-version sync v1 -> v3 and zero-base fresh HTTP install!)
@@ -32,7 +32,7 @@ fn bin() -> PathBuf {
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("cpx_rs_test_{name}_{}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("canonpack_test_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -782,7 +782,7 @@ fn stripe_prefix_and_ecx2_multi_stripe_roundtrip() {
             put(&mut b, idx, adrp);
             // 1..30: 29 deterministic ALU instructions (tests ADRP window > 16!)
             for k in 1..30 {
-                let alu = 0x9100_0000 | (((x.wrapping_add(k as u32) & 0x7F) << 10)) | (1 << 5) | 2; // ADD x2, x1, #imm
+                let alu = 0x9100_0000 | ((x.wrapping_add(k as u32) & 0x7F) << 10) | (1 << 5) | 2; // ADD x2, x1, #imm
                 put(&mut b, idx + k, alu);
             }
             // 30: SIMD LDR q8, [x8, #imm12] (Rd==Rn==8, bit26=1 -> MUST NOT invalidate x8!)
@@ -1497,6 +1497,137 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
             assert!(!err_s.is_empty());
         }
     }
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn security_and_malformed_input_rejection() {
+    use canonpack::elf_canon::{reconstruct_elf, try_canonicalize_elf_with_opts};
+    use canonpack::format::{validate_rel_path, Header, Manifest};
+    use canonpack::tensor_canon::{detect_safetensors_f16_header, detect_safetensors_f16_payload};
+    use canonpack::{import_archive, pack, unpack, verify, CreateOpts, ExtractOpts};
+
+    let td = temp_dir("security_malformed");
+
+    // 1. Path traversal / unsafe path rejection in manifest validator
+    for bad in [
+        "",
+        "/",
+        "/etc/passwd",
+        "../escape",
+        "a/../../b",
+        "a/./b",
+        "a//b",
+        "bad\0name",
+        ".",
+        "..",
+    ] {
+        assert!(validate_rel_path(bad).is_err(), "expected validate_rel_path to reject {bad:?}");
+    }
+    assert!(validate_rel_path("usr/lib/libLLVM.so.23.1").is_ok());
+
+    // 2. Hostile ZIP containing `../escape.txt` MUST be rejected by `import_archive`
+    let evil_zip = td.join("evil.zip");
+    {
+        let f = fs::File::create(&evil_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("../escape.txt", opts).unwrap();
+        zw.write_all(b"pwned").unwrap();
+        zw.finish().unwrap();
+    }
+    let evil_out = td.join("evil_zip.cpk");
+    assert!(
+        import_archive(&evil_zip, &evil_out, CreateOpts::default(), false).is_err(),
+        "import_archive must reject ../ path traversal in zip"
+    );
+    assert!(!evil_out.exists());
+
+    // 3. Hostile TAR.GZ containing `a/../../escape.txt` MUST be rejected by `import_archive`
+    let evil_tgz = td.join("evil.tar.gz");
+    {
+        let f = fs::File::create(&evil_tgz).unwrap();
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut tb = tar::Builder::new(enc);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(5);
+        hdr.set_mode(0o644);
+        let path_b = b"a/../../escape.txt";
+        hdr.as_gnu_mut().unwrap().name[..path_b.len()].copy_from_slice(path_b);
+        hdr.set_cksum();
+        tb.append(&hdr, &b"pwned"[..]).unwrap();
+        tb.into_inner().unwrap().finish().unwrap();
+    }
+    assert!(
+        import_archive(&evil_tgz, &evil_out, CreateOpts::default(), false).is_err(),
+        "import_archive must reject ../ path traversal in tar.gz"
+    );
+
+    // 4. Truncated & garbage CPX5 headers / manifests / sidebands must return Err, never panic
+    for len in [0usize, 1, 4, 16, 63, 64] {
+        let mut raw = vec![0u8; len];
+        if len >= 4 {
+            raw[0..4].copy_from_slice(b"CPX5");
+        }
+        assert!(Header::decode(&raw).is_err());
+    }
+    assert!(Manifest::decode(&[0xFF; 12], 1, 0, false, false, false).is_err());
+
+    // Malformed ELF / Mach-O / PE / sideband inputs must return None/Err without panicking
+    let mut dummy_body = vec![0x90u8; 4096];
+    for magic in [
+        &b"\x7fELF\x02\x01\x01\x00"[..],
+        &0xfeed_facfu32.to_le_bytes()[..],
+        &b"MZ\x90\x00"[..],
+    ] {
+        for sz in [magic.len(), 32, 128, 1024] {
+            let mut buf = vec![0xAAu8; sz];
+            buf[..magic.len()].copy_from_slice(magic);
+            let _ = try_canonicalize_elf_with_opts(buf.clone(), false);
+            let _ = try_canonicalize_elf_with_opts(buf, true);
+        }
+    }
+    for bad_sb in [
+        &b""[..],
+        &b"ECX3"[..],
+        &b"ECX2"[..],
+        &b"ECA2"[..],
+        &b"ECA1"[..],
+        &b"OFS1\x00\x00\x00\x00OFS1"[..],
+        &b"EHF1\x00\x00\x00\x00EHF1"[..],
+    ] {
+        assert!(reconstruct_elf(&mut dummy_body, bad_sb).is_err());
+    }
+
+    // 5. Malformed safetensors headers (huge length, invalid UTF-8, F32-only) must return None cleanly
+    let mut bad_st = vec![0u8; 2 << 20];
+    bad_st[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(detect_safetensors_f16_payload("model.safetensors", &bad_st).is_none());
+    assert!(detect_safetensors_f16_header("model.safetensors", &bad_st[..128], bad_st.len() as u64).is_none());
+    let f32_hdr = br#"{"w":{"dtype":"F32","shape":[100],"data_offsets":[0,400]}}"#;
+    bad_st[0..8].copy_from_slice(&(f32_hdr.len() as u64).to_le_bytes());
+    bad_st[8..8 + f32_hdr.len()].copy_from_slice(f32_hdr);
+    assert!(detect_safetensors_f16_payload("model.safetensors", &bad_st).is_none());
+
+    // 6. Unsafe or non-matching `--prefix` rejected cleanly; truncated `.cpk` fails `verify` cleanly
+    let src = td.join("src");
+    fs::create_dir_all(src.join("linux-x86_64")).unwrap();
+    fs::write(src.join("linux-x86_64/app"), b"binary-bytes").unwrap();
+    let cpk = td.join("good.cpk");
+    pack(&src, &cpk, CreateOpts { level: 3, ..Default::default() }).unwrap();
+    for bad_pref in ["", "../escape", "nonexistent-os"] {
+        let out = td.join("bad_pref_out");
+        assert!(
+            unpack(&cpk, &out, &ExtractOpts { prefix: Some(bad_pref.into()), atomic: true, ..Default::default() }).is_err(),
+            "expected unpack to reject --prefix={bad_pref:?}"
+        );
+        assert!(!out.exists());
+    }
+    let full_bytes = fs::read(&cpk).unwrap();
+    let trunc_cpk = td.join("trunc.cpk");
+    fs::write(&trunc_cpk, &full_bytes[..full_bytes.len() / 2]).unwrap();
+    assert!(verify(&trunc_cpk, None).is_err());
 
     let _ = fs::remove_dir_all(&td);
 }

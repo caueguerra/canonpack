@@ -583,7 +583,7 @@ pub fn coalesce_ranges(blocks: &[(u32, u64, u64)], max_gap: u64, max_span: usize
 
 /// Group coalesced `RangeSpan`s into multi-range HTTP batches (at most `max_ranges` per request and
 /// `max_bytes` total payload per batch) to slash WAN round-trips while keeping memory bounded.
-pub fn batch_spans<'a>(spans: &'a [RangeSpan], max_ranges: usize, max_bytes: usize) -> Vec<&'a [RangeSpan]> {
+pub fn batch_spans(spans: &[RangeSpan], max_ranges: usize, max_bytes: usize) -> Vec<&[RangeSpan]> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < spans.len() {

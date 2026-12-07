@@ -470,6 +470,8 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     // Step 1: Parallel scan — compute file BLAKE3 + chunk list per file!
     // In CDC mode, each file is chunked with FastCDC (raw bytes, no BCJ so chunks match unmodified installed files!).
     // In non-CDC mode, files <= block_bytes stay as 1 chunk, > block_bytes split on block_bytes, ELF gets x86 BCJ.
+    type PlannedChunk = (u64, u32, [u8; 32], u8, u8, BlockPrefixRef, Option<Vec<u8>>);
+
     struct FilePlan {
         blake3: [u8; 32],
         size: u64,
@@ -477,7 +479,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         is_canon_elf: bool,
         canon_body: Option<Vec<u8>>,
         /// (file_off, len, chunk_blake3, xform, zone, prefix_ref, inline_opt)
-        chunks: Vec<(u64, u32, [u8; 32], u8, u8, BlockPrefixRef, Option<Vec<u8>>)>,
+        chunks: Vec<PlannedChunk>,
         sideband_size: u64,
         sideband_chunks: Vec<(u32, [u8; 32], Vec<u8>)>,
     }
@@ -1147,7 +1149,7 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
             bail!("--pubkey was specified, but archive is NOT signed");
         }
         let vk = load_verifying_key(pk_path)?;
-        let dig = signing_digest(&hdr_bytes, meta_bytes);
+        let dig = signing_digest(hdr_bytes, meta_bytes);
         verify_block(&vk, &buf[meta_len..total_meta], &dig)?;
         sig_verified = true;
     }
@@ -1319,12 +1321,14 @@ fn select_entries_by_prefix(manifest: &Manifest, prefix: Option<&str>) -> Result
     Ok((active, rels))
 }
 
+type PreparedDirs = (Vec<PathBuf>, Vec<(PathBuf, u32)>);
+
 fn prepare_output_dirs(
     out_dir: &Path,
     manifest: &Manifest,
     active: &[bool],
     stripped_rels: &[String],
-) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u32)>)> {
+) -> Result<PreparedDirs> {
     fs::create_dir_all(out_dir)?;
     let mut dirs = Vec::new();
     let mut file_paths = Vec::with_capacity(manifest.entries.len());
@@ -1807,7 +1811,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                     let decoded: Vec<(usize, Vec<u8>)> = bis
                         .par_iter()
                         .map_init(
-                            || zstd::zstd_safe::DCtx::create(),
+                            zstd::zstd_safe::DCtx::create,
                             |dctx, &bi| -> Result<(usize, Vec<u8>)> {
                                 let blk = arch.blocks[bi];
                                 let comp_owned: Vec<u8>;
@@ -2010,7 +2014,8 @@ pub fn sync_from_source(
             let use_cdc = arch.hdr.is_cdc();
             let use_canon = arch.hdr.is_elf_canon();
             let cdc_cfg = CdcConfig::from_avg_kb((arch.hdr.cdc_avg_kb as usize).max(4));
-            let indexed: Vec<([u8; 32], PathBuf, bool, Vec<([u8; 32], u64, u32)>)> = base_entries
+            type BaseFileIndex = ([u8; 32], PathBuf, bool, Vec<([u8; 32], u64, u32)>);
+            let indexed: Vec<BaseFileIndex> = base_entries
                 .par_iter()
                 .filter(|e| e.kind == ENT_FILE && e.size > 0)
                 .map(|e| -> Result<_> {
@@ -2223,7 +2228,8 @@ pub fn sync_from_source(
     drop(local_chunks);
     drop(local_files);
 
-    let hit_groups: Vec<(PathBuf, Vec<(usize, u64, u32)>)> = file_local_hits.into_iter().collect();
+    type LocalHitGroup = (PathBuf, Vec<(usize, u64, u32)>);
+    let hit_groups: Vec<LocalHitGroup> = file_local_hits.into_iter().collect();
     hit_groups.par_iter().try_for_each(|(lp, items)| -> Result<()> {
         let sf = File::open(lp)?;
         let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
@@ -2447,7 +2453,7 @@ pub fn sync_from_source(
             let decoded: Vec<(u32, Vec<u8>)> = bids
                 .par_iter()
                 .map_init(
-                    || zstd::zstd_safe::DCtx::create(),
+                    zstd::zstd_safe::DCtx::create,
                     |dctx, &bid| -> Result<(u32, Vec<u8>)> {
                         let blk = arch.blocks[bid as usize];
                         let mut raw = vec![0u8; blk.raw_size as usize];
@@ -2504,7 +2510,7 @@ pub fn sync_from_source(
     })
 }
 
-/// Explicit zero-cache installed-tree delta archive (`cpx-rs diff <old_dir> <new_dir> <upd.cpx5>`).
+/// Explicit zero-cache installed-tree delta archive (`canonpack diff <old_dir> <new_dir> <upd.cpk>`).
 pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, sign_key: Option<&Path>) -> Result<()> {
     let (old_root_mode, mut old_entries) = collect_tree(old_dir)?;
     let (new_root_mode, mut new_entries) = collect_tree(new_dir)?;
@@ -2609,9 +2615,9 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                                 let same_sb_kind = c_new.sideband.get(0..4) == c_old.sideband.get(0..4);
                                 if same_sb_kind {
                                     let n_body_chunks =
-                                        ((c_new.body.len() + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES) as u32;
+                                        c_new.body.len().div_ceil(DELTA_CHUNK_BYTES) as u32;
                                     let n_sb_chunks =
-                                        ((c_new.sideband.len() + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES) as u32;
+                                        c_new.sideband.len().div_ceil(DELTA_CHUNK_BYTES) as u32;
                                     let body_parts: Vec<(u32, Vec<u8>, usize)> = (0..n_body_chunks)
                                         .into_par_iter()
                                         .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
@@ -2655,7 +2661,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                                     let mut payload = Vec::new();
                                     let mut standalone_tot = 0usize;
                                     let mut delta_tot = 0usize;
-                                    for (rl, df, sa) in body_parts.into_iter().chain(sb_parts.into_iter()) {
+                                    for (rl, df, sa) in body_parts.into_iter().chain(sb_parts) {
                                         standalone_tot += sa;
                                         delta_tot += df.len();
                                         c_raw.push(rl);
@@ -2702,7 +2708,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                             ) {
                                 let new_pay_len = e.size as usize - pay_new;
                                 let old_pay_len = oe.size as usize - pay_old;
-                                let n_pay_chunks = (new_pay_len + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES;
+                                let n_pay_chunks = new_pay_len.div_ceil(DELTA_CHUNK_BYTES);
                                 // Chunk 0: JSON header (`0..pay_new`) compressed against old JSON header (`0..pay_old`)
                                 let mut hdr_new = vec![0u8; pay_new];
                                 let mut hdr_old = vec![0u8; pay_old];
@@ -2771,7 +2777,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
                         }
                     }
 
-                    let n_chunks = ((e.size + DELTA_CHUNK_BYTES as u64 - 1) / DELTA_CHUNK_BYTES as u64) as u32;
+                    let n_chunks = e.size.div_ceil(DELTA_CHUNK_BYTES as u64) as u32;
                     let parts: Vec<(u32, Vec<u8>, usize)> = (0..n_chunks)
                         .into_par_iter()
                         .map(|ci| -> Result<(u32, Vec<u8>, usize)> {
@@ -3266,7 +3272,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
                         bail!("tensor delta BLAKE3 mismatch on {}", arch.manifest.entries[fi].rel);
                     }
                 }
-                set_file_mode(&f, arch.manifest.entries[fi].mode)?;
+                set_file_mode(f, arch.manifest.entries[fi].mode)?;
             }
             return Ok(());
         }
@@ -3308,7 +3314,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
                     bail!("delta BLAKE3 mismatch on {}", arch.manifest.entries[fi].rel);
                 }
             }
-            set_file_mode(&f, arch.manifest.entries[fi].mode)?;
+            set_file_mode(f, arch.manifest.entries[fi].mode)?;
         }
         Ok(())
     })?;
@@ -3325,7 +3331,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
         let c_old = try_canonicalize_elf_owned(old_raw)
             .ok_or_else(|| anyhow::anyhow!("base binary {} is not canonicalizable", base_rel))?;
 
-        let n_body_chunks = (target_size + DELTA_CHUNK_BYTES - 1) / DELTA_CHUNK_BYTES;
+        let n_body_chunks = target_size.div_ceil(DELTA_CHUNK_BYTES);
         if n_body_chunks > dd.n_chunks as usize {
             bail!("corrupt XFORM_ELF_CANON delta chunk count on {}", base_rel);
         }
@@ -3459,8 +3465,7 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
         }
         let mut indep = Vec::new();
         let mut by_stripe: HashMap<(u32, u64, u32), Vec<usize>> = HashMap::new();
-        for bi in 0..arch.blocks.len() {
-            let bp = arch.manifest.block_prefixes[bi];
+        for (bi, &bp) in arch.manifest.block_prefixes.iter().enumerate().take(arch.blocks.len()) {
             if bp.entry_idx != u32::MAX {
                 by_stripe.entry((bp.entry_idx, bp.pref_off, bp.pref_len)).or_default().push(bi);
             } else {

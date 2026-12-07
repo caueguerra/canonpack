@@ -23,7 +23,7 @@ pub fn detect_safetensors_f16_payload(rel: &str, data: &[u8]) -> Option<usize> {
         return None;
     }
     let hlen = u64::from_le_bytes(data[0..8].try_into().ok()?) as usize;
-    if hlen < 16 || hlen > (64 << 20) || 8usize.checked_add(hlen)? >= data.len() {
+    if !(16..=(64 << 20)).contains(&hlen) || 8usize.checked_add(hlen)? >= data.len() {
         return None;
     }
     let hdr = std::str::from_utf8(&data[8..8 + hlen]).ok()?;
@@ -56,7 +56,7 @@ pub fn detect_safetensors_f16_header(rel: &str, head: &[u8], file_size: u64) -> 
         return None;
     }
     let hlen = u64::from_le_bytes(head[0..8].try_into().ok()?) as usize;
-    if hlen < 16 || hlen > (64 << 20) || (8 + hlen) as u64 >= file_size {
+    if !(16..=(64 << 20)).contains(&hlen) || (8 + hlen) as u64 >= file_size {
         return None;
     }
     let check_len = (8 + hlen).min(head.len());

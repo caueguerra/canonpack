@@ -113,7 +113,7 @@ impl From<SyncStats> for CanonpackSyncStats {
 pub extern "C" fn canonpack_last_error() -> *const c_char {
     match catch_unwind(|| LAST_ERR.with(|cell| cell.borrow().as_ptr())) {
         Ok(ptr) => ptr,
-        Err(_) => b"internal error\0".as_ptr() as *const c_char,
+        Err(_) => c"internal error".as_ptr(),
     }
 }
 
@@ -129,6 +129,9 @@ pub extern "C" fn canonpack_version() -> *const c_char {
 /// - `dict_chunks`: non-zero enables canonical ELF/Mach-O/PE + per-stripe self-dicts
 /// - `fn_order`: non-zero enables `OFS1` order-invariant function sorting
 /// - `sign_key_path`: optional path to Ed25519 secret key (`NULL` for unsigned)
+///
+/// # Safety
+/// Every non-null pointer argument must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn canonpack_pack(
     src_dir: *const c_char,
@@ -169,6 +172,9 @@ pub unsafe extern "C" fn canonpack_pack(
 
 /// Extract a local `CPX5` archive into `out_dir`.
 /// `pubkey_path` and `prefix` may be `NULL`.
+///
+/// # Safety
+/// Every non-null pointer argument must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn canonpack_unpack(
     arc_path: *const c_char,
@@ -197,6 +203,10 @@ pub unsafe extern "C" fn canonpack_unpack(
 /// Incrementally sync a remote (`http://`/`https://`) or local `CPX5` archive into `out_dir`,
 /// reusing chunks & files from optional `base_dir`.
 /// `base_dir`, `pubkey_path`, `prefix`, and `out_stats` may be `NULL`.
+///
+/// # Safety
+/// Every non-null string pointer must point to a valid NUL-terminated UTF-8 C string, and
+/// if `out_stats` is non-null it must be valid for writing a `CanonpackSyncStats`.
 #[no_mangle]
 pub unsafe extern "C" fn canonpack_sync(
     url_or_path: *const c_char,
@@ -230,6 +240,9 @@ pub unsafe extern "C" fn canonpack_sync(
 }
 
 /// Create a zero-cache delta archive (`old_dir -> new_dir`) at `out_cpk`.
+///
+/// # Safety
+/// Every non-null pointer argument must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn canonpack_diff(
     old_dir: *const c_char,
@@ -254,6 +267,9 @@ pub unsafe extern "C" fn canonpack_diff(
 }
 
 /// Apply an explicit `CPX5` delta archive against `old_dir` into `out_dir`.
+///
+/// # Safety
+/// Every non-null pointer argument must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn canonpack_apply(
     old_dir: *const c_char,
@@ -280,6 +296,9 @@ pub unsafe extern "C" fn canonpack_apply(
 }
 
 /// Verify a local `CPX5` archive's header, Ed25519 signature (if `pubkey_path != NULL`), and all chunks.
+///
+/// # Safety
+/// Every non-null pointer argument must point to a valid NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn canonpack_verify(
     arc_path: *const c_char,

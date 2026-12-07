@@ -299,7 +299,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
     // jump-table disp32 operands (`mov ecx, [rdx + rax*4 + RVA]`), while 64-bit pointers in `.rdata`
     // live in `[image_base, image_base + size_of_image)`.
     let abs32_lo = 0x1_0000u64;
-    let abs32_hi = size_of_image as u64;
+    let abs32_hi = size_of_image;
     Some(ParsedBin { kind, va_lo, va_hi, abs32_lo, abs32_hi, tx, ro: rodata, eh: None, pdata, extra_cdc })
 }
 
@@ -337,10 +337,13 @@ const X64_OP_KIND: [u8; 256] = {
     t
 };
 
+type X64InstFields = (usize, Option<(usize, RelKind)>, Option<usize>, Option<usize>);
+type OifsResult = (usize, Vec<(usize, usize)>, Vec<u8>);
+
 /// Lightweight x86-64 instruction-length & address-operand field decoder.
 /// Returns `(inst_len, rel32_field: Option<(off, RelKind)>, abs32_1, abs32_2)`.
 #[inline(always)]
-fn x64_inst_fields(p: &[u8]) -> (usize, Option<(usize, RelKind)>, Option<usize>, Option<usize>) {
+fn x64_inst_fields(p: &[u8]) -> X64InstFields {
     let rem = p.len();
     if rem == 0 {
         return (0, None, None, None);
@@ -412,7 +415,7 @@ fn x64_inst_fields(p: &[u8]) -> (usize, Option<(usize, RelKind)>, Option<usize>,
         return (i, None, None, None);
     }
     if kind == 0x04 {
-        return if i + 1 <= rem { (i + 1, None, None, None) } else { (1, None, None, None) };
+        return if i < rem { (i + 1, None, None, None) } else { (1, None, None, None) };
     }
 
     let has_modrm = if kind == 0x08 {
@@ -586,7 +589,7 @@ pub fn is_canonicalizable_magic(head: &[u8]) -> bool {
     if head.len() < 4 {
         return false;
     }
-    &head[0..4] == b"\x7fELF" || &head[0..4] == &0xfeed_facfu32.to_le_bytes()
+    &head[0..4] == b"\x7fELF" || head[0..4] == 0xfeed_facfu32.to_le_bytes()
 }
 
 /// Lossless, 100% bijective DWARF `.eh_frame` FDE canonicalization:
@@ -859,7 +862,7 @@ fn extract_pe_pdata_funcs(data: &[u8], pdata: BinSec, tx: BinSec) -> Option<Vec<
     }
     let tx_rva = (tx.addr - pdata.addr) as u32;
     let mut out = Vec::with_capacity(psz / 12);
-    for ch in data[poff..poff + psz].chunks_exact(12) {
+    for ch in data[poff..poff + psz].as_chunks::<12>().0 {
         let b_rva = u32::from_le_bytes(ch[0..4].try_into().unwrap());
         let e_rva = u32::from_le_bytes(ch[4..8].try_into().unwrap());
         if b_rva == 0 && e_rva == 0 {
@@ -919,7 +922,7 @@ fn read_uvar(buf: &[u8], pos: &mut usize) -> Result<u32> {
 ///
 /// Survives PGO / ThinLTO / BOLT / Rust CGU function reordering completely, while shrinking full `.text`
 /// compression via BWT-like lexicographic grouping and identical-function deduplication!
-fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) -> Option<(usize, Vec<(usize, usize)>, Vec<u8>)> {
+fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) -> Option<OifsResult> {
     use std::collections::HashMap;
     let tx_off = tx.off as usize;
     let tx_sz = tx.size as usize;
@@ -1460,6 +1463,7 @@ pub fn reconstruct_elf(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_x64_v3_range(
     seg: &mut [u8],
     base_pos: usize,
@@ -1604,7 +1608,8 @@ fn reconstruct_x64_v3(body: &mut [u8], sideband: &[u8]) -> Result<()> {
             bail!("ECX3 invalid initial checkpoint");
         }
         // Split `tc` into disjoint mutable segments for zero-lock parallel reconstruction across all CPU cores!
-        let mut jobs: Vec<(usize, &mut [u8], [usize; 6], [usize; 6])> = Vec::with_capacity(n_ckpts);
+        type X64ReconJob<'a> = (usize, &'a mut [u8], [usize; 6], [usize; 6]);
+        let mut jobs: Vec<X64ReconJob<'_>> = Vec::with_capacity(n_ckpts);
         let mut rest = tc;
         let mut cur_off = 0usize;
         for w in cks.windows(2) {
