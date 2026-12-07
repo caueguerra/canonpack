@@ -27,6 +27,11 @@ use crate::tensor_canon::{
 };
 
 #[inline]
+fn is_std_zstd_frame(comp: &[u8]) -> bool {
+    comp.len() >= 4 && comp[0..4] == [0x28, 0xB5, 0x2F, 0xFD]
+}
+
+#[inline]
 fn chunk_hash_matches(got: &[u8; 32], expected: &[u8; 32], short: bool) -> bool {
     if short {
         got[..16] == expected[..16]
@@ -802,6 +807,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     });
 
     let mut chunk_map: HashMap<([u8; 32], u8), u32> = HashMap::new();
+    let mut chunk_owner_entry: Vec<u32> = Vec::new();
     let mut uniq_chunks: Vec<ChunkSource> = Vec::new();
     let mut file_chunk_ids: Vec<Vec<u32>> = vec![Vec::new(); entries.len()];
     let mut file_sb_chunk_ids: Vec<Vec<u32>> = vec![Vec::new(); entries.len()];
@@ -815,10 +821,22 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         let mut ids = Vec::with_capacity(pl.chunks.len());
         for (foff, len, ch_h, xf, zone, pref, inl) in &pl.chunks {
             let cid = match chunk_map.get(&(*ch_h, *xf)) {
-                Some(&id) => id,
+                Some(&id) => {
+                    // If a chunk is deduplicated across TWO different entries (e.g. shared `.rodata`
+                    // between `darwin-arm64/canonpack` and `linux-x86_64/canonpack` in a universal
+                    // multi-platform archive), it MUST NOT depend on one entry's stripe prefix —
+                    // otherwise `--prefix linux-x86_64` would fail trying to read `darwin-arm64`'s
+                    // prefix! Making cross-entry shared chunks self-contained keeps `--prefix` safe
+                    // while preserving 100% of cross-entry deduplication!
+                    if chunk_owner_entry[id as usize] != fi as u32 {
+                        uniq_chunks[id as usize].prefix_ref = no_pref;
+                    }
+                    id
+                }
                 None => {
                     let id = uniq_chunks.len() as u32;
                     chunk_map.insert((*ch_h, *xf), id);
+                    chunk_owner_entry.push(fi as u32);
                     uniq_chunks.push(ChunkSource {
                         blake3: *ch_h,
                         path: if inl.is_some() { None } else { Some(e.full.clone()) },
@@ -849,6 +867,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                     None => {
                         let id = uniq_chunks.len() as u32;
                         chunk_map.insert((*sh, XFORM_RAW), id);
+                        chunk_owner_entry.push(fi as u32);
                         uniq_chunks.push(ChunkSource {
                             blake3: *sh,
                             path: None,
@@ -1007,11 +1026,12 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     let mut comp_blocks: Vec<Vec<u8>> = vec![Vec::new(); block_ranges.len()];
 
     // 4a-pre. Single-pass zero-blind-gap Zstd sequence-split compression for all canonical ELF/Mach-O/PE
-    //         sections! Runs `ZSTD_generateSequences` ONCE per section with a 16 MiB sliding window
+    //         sections! Runs `ZSTD_generateSequences` ONCE per section with a 64 MiB sliding window
     //         (0-byte blind gap between adjacent chunks!) and encodes every unique chunk in parallel via
     //         `ZSTD_compressSequences` -> 10-15x faster than per-stripe CDict + tighter compression!
     let mut seq_split_done: Vec<bool> = vec![false; block_ranges.len()];
-    // Map `(entry_idx, file_off, len) -> block_id` for 1-chunk blocks belonging to `seq_split_sections`!
+    // Map `(entry_idx, file_off, len) -> block_id` ONLY for 1-chunk blocks whose canonical owner
+    // is `entry_idx` (so chunks deduplicated across two binaries do not clobber each other!).
     let mut blk_by_pos: HashMap<(u32, u64, u32), usize> = HashMap::new();
     for (bi, &(start, end, _, _, pref)) in block_ranges.iter().enumerate() {
         if end == start + 1 {
@@ -1021,17 +1041,29 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             }
         }
     }
-    // Also map chunk 0 of each `seq_split_section` (which has `pref == no_pref`) via `file_chunk_ids`!
+    // Also map chunk 0 of each `seq_split_section` (which has `pref == no_pref`) ONLY if `ch.file_off`
+    // matches `s` AND the block isn't already owned by another entry (prevents cross-binary dedup
+    // from tagging a standard Zstd frame with an entropy dict or vice-versa)!
     for (ei, pl_opt) in plans.iter().enumerate() {
         let Some(pl) = pl_opt else { continue };
         if pl.seq_split_sections.is_empty() {
             continue;
         }
+        let mut sec_starts: HashSet<(u64, u32)> = HashSet::new();
+        for (s, _, ranges) in &pl.seq_split_sections {
+            if let Some(&(ro, len)) = ranges.first() {
+                sec_starts.insert(((*s + ro) as u64, len as u32));
+            }
+        }
         for &cid in &file_chunk_ids[ei] {
             let ch = &uniq_chunks[cid as usize];
             let bi = ch.block_id as usize;
-            let (bs, be, _, _, _) = block_ranges[bi];
-            if be == bs + 1 && (ch.zone == 1 || ch.zone == 2) {
+            let (bs, be, _, _, pref) = block_ranges[bi];
+            if be == bs + 1
+                && pref.entry_idx == u32::MAX
+                && (ch.zone == 1 || ch.zone == 2)
+                && sec_starts.contains(&(ch.file_off, ch.len))
+            {
                 blk_by_pos.entry((ei as u32, ch.file_off, ch.len)).or_insert(bi);
             }
         }
@@ -1888,11 +1920,33 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
             }
         }
 
-        // 1. Decode all global independent blocks (Zone 0 + Zone 3 metadata/sidebands) in parallel!
-        global_indep.par_iter().try_for_each(|&bi| -> Result<()> {
+        // 1. Decode all global independent blocks (Zone 0 + Zone 3 metadata/sidebands, plus any
+        //    chunk-0 split-entropy block deduplicated across multiple entries!) in parallel!
+        global_indep.par_iter().try_for_each_init(RawDCtx::new, |rdctx_res, &bi| -> Result<()> {
             let blk = arch.blocks[bi];
             let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
-            let mut raw = zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?;
+            let did = if bi < arch.manifest.block_dicts.len() {
+                arch.manifest.block_dicts[bi] as usize
+            } else {
+                0
+            };
+            let mut raw = if has_split_ent && did > 0 && !is_std_zstd_frame(&comp) {
+                let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
+                let mut out = vec![0u8; blk.raw_size as usize];
+                unsafe {
+                    decompress_split_entropy_block_contiguous(
+                        rdctx,
+                        rdict,
+                        &[],
+                        &comp,
+                        &mut out,
+                    )?;
+                }
+                out
+            } else {
+                zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?
+            };
             let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
             for &cid in &block_chunks[bi] {
                 let cm = &arch.manifest.chunks[cid];
@@ -1981,13 +2035,14 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                         } else {
                             0
                         };
-                        let mut raw = if has_split_ent && did > 0 {
+                        let mut raw = if has_split_ent && did > 0 && !is_std_zstd_frame(&comp) {
                             let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                            let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                             let mut out = vec![0u8; blk.raw_size as usize];
                             unsafe {
                                 decompress_split_entropy_block_contiguous(
                                     rdctx,
-                                    &raw_ddicts[did - 1],
+                                    rdict,
                                     &[],
                                     &comp,
                                     &mut out,
@@ -2082,17 +2137,19 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                                 &comp_owned
                             };
                             let dst_off = (poff as usize) + (plen as usize);
-                            if dst_off + (blk.raw_size as usize) <= buf.len()
+                            if !is_std_zstd_frame(comp)
+                                && dst_off + (blk.raw_size as usize) <= buf.len()
                                 && cm.block_off == 0
                                 && cm.len as u64 == blk.raw_size
                             {
+                                let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                                 let (left, right) = buf.split_at_mut(dst_off);
                                 let pref = &left[poff as usize..dst_off];
                                 let dst = &mut right[..blk.raw_size as usize];
                                 unsafe {
                                     decompress_split_entropy_block_contiguous(
                                         split_dctx.as_mut().unwrap(),
-                                        &raw_ddicts[did - 1],
+                                        rdict,
                                         pref,
                                         comp,
                                         dst,
@@ -2801,22 +2858,24 @@ pub fn sync_from_source(
             } else {
                 0
             };
-            let mut raw = if has_split_ent && did > 0 {
+            let comp = &comp_map[&bid];
+            let mut raw = if has_split_ent && did > 0 && !is_std_zstd_frame(comp) {
                 let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                 let mut out = vec![0u8; blk.raw_size as usize];
                 unsafe {
                     decompress_split_entropy_block_contiguous(
                         rdctx,
-                        &raw_ddicts[did - 1],
+                        rdict,
                         &[],
-                        &comp_map[&bid],
+                        comp,
                         &mut out,
                     )?;
                 }
                 out
             } else {
                 zstd_decompress_block(
-                    &comp_map[&bid],
+                    comp,
                     blk.raw_size as usize,
                     ddict_for_block(&arch.manifest, &ddicts, bid as usize),
                 )?
@@ -2879,16 +2938,18 @@ pub fn sync_from_source(
                     };
                     if did > 0 {
                         let blk = arch.blocks[bid as usize];
+                        let comp = &comp_map[&bid];
                         let dst_off = (poff as usize) + (plen as usize);
-                        if dst_off + (blk.raw_size as usize) <= entry_buf.len() {
+                        if !is_std_zstd_frame(comp) && dst_off + (blk.raw_size as usize) <= entry_buf.len() {
                             {
+                                let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                                 let (left, right) = entry_buf.split_at_mut(dst_off);
                                 let pref = &left[poff as usize..dst_off];
                                 let dst = &mut right[..blk.raw_size as usize];
                                 unsafe {
                                     decompress_split_entropy_block_contiguous(
                                         split_dctx.as_mut().unwrap(),
-                                        &raw_ddicts[did - 1],
+                                        rdict,
                                         pref,
                                         &comp_map[&bid],
                                         dst,
@@ -3985,13 +4046,14 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                 } else {
                     0
                 };
-                let mut raw = if has_split_ent && did > 0 {
+                let mut raw = if has_split_ent && did > 0 && !is_std_zstd_frame(&comp) {
                     let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                     let mut out = vec![0u8; blk.raw_size as usize];
                     unsafe {
                         decompress_split_entropy_block_contiguous(
                             rdctx,
-                            &raw_ddicts[did - 1],
+                            rdict,
                             &[],
                             &comp,
                             &mut out,
@@ -4043,14 +4105,15 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                     let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
                     let dst_off = (po as usize) + (pl as usize);
                     let buf = entry_bufs.get_mut(&ei).context("missing verify entry_buf")?;
-                    if dst_off + (blk.raw_size as usize) <= buf.len() {
+                    if !is_std_zstd_frame(&comp) && dst_off + (blk.raw_size as usize) <= buf.len() {
+                        let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                         let (left, right) = buf.split_at_mut(dst_off);
                         let pref = &left[po as usize..dst_off];
                         let dst = &mut right[..blk.raw_size as usize];
                         unsafe {
                             decompress_split_entropy_block_contiguous(
                                 split_dctx.as_mut().unwrap(),
-                                &raw_ddicts[did - 1],
+                                rdict,
                                 pref,
                                 &comp,
                                 dst,

@@ -1,4 +1,4 @@
-# `CPX5` Wire Format Specification (`canonpack` v0.5.0)
+# `CPX5` Wire Format Specification (`canonpack` v0.6.0)
 
 All multi-byte integers are **little-endian**. All cryptographic hashes are **256-bit `BLAKE3`**. All compressed sections use standard **Zstandard** (`zstd`).
 
@@ -49,7 +49,10 @@ A `CPX5` file places all metadata, embedded dictionaries, block offsets, and its
 - `bit 3 (0x08)` — `FLAG_ELF_CANON`: archive contains at least one `FILE_CANON_ELF` canonical binary entry.
 - `bit 4 (0x10)` — `FLAG_DICTS`: manifest tail includes embedded Zstd dictionaries and per-block `dict_id` map.
 - `bit 5 (0x20)` — `FLAG_STRIPE_PREFIX`: manifest tail includes `block_prefixes: BlockPrefixRef[n_blocks]` for zero-overhead Per-Stripe Predecessor Self-Dictionaries (`ZSTD_DCtx_refPrefix`).
-- `bit 6 (0x40)` — `FLAG_ORDER_INVARIANT`: canonical `.text` sections were transformed with `OFS1` (BWT-style lexicographic function sorting via `.eh_frame` FDE / PE `.pdata`) before chunking; `sync` applies the identical stateless transform to local base binaries when indexing chunks.
+- `bit 6 (0x40)` — `FLAG_ORDER_INVARIANT`: canonical `.text` (and in `OFS2`, `.eh_frame` FDEs and `.gcc_except_table` LSDAs) were transformed with BWT-style lexicographic sorting before chunking; `sync` applies the identical stateless transform to local base binaries when indexing chunks.
+- `bit 7 (0x80)` — `FLAG_COMPACT_META`: columnar compressed manifest (de-interleaved chunk hash slab, delta-varint chunk IDs, RLE `block_prefixes`) with embedded varint `(raw_size, comp_size)` block table (eliminating the uncompressed `n_blocks * 16` external block table).
+- `bit 8 (0x100)` — `FLAG_SHORT_CHUNK_HASH`: chunk digests in the compact manifest store the leading 128 bits (`16 B`) of `BLAKE3` instead of `32 B` (full-file `EntryBody` digests remain full 256-bit `BLAKE3`).
+- `bit 9 (0x200)` — `FLAG_SPLIT_ENTROPY`: single-pass zero-blind-gap (`<= 64 MiB` window) section chunks tagged with a per-section `~200 B` Huffman+FSE entropy dictionary (`dict_id > 0`) are stored as compact 1-byte-tagged raw Zstd blocks (`0x00` raw, `0x01` RLE, `0x02` compressed) decoded zero-copy with `ZSTD_decompressBegin_usingDDict` + `ZSTD_insertBlock` + `ZSTD_decompressBlock` (standard Zstd frames starting with `28 B5 2F FD` remain accepted as fallback).
 
 ---
 
@@ -134,18 +137,22 @@ Each delta chunk `ci` is compressed with Zstd using the matching `8 MiB` slice o
 
 Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `sideband` from `sideband_chunk_ids`, then applies the inverse transform selected by the first 4 bytes of `sideband`:
 
-- **x86-64 ELF64 v3 (`sideband[0..4] == "ECX3"`, current default):**
+- **x86-64 ELF64 / PE32+ v4 (`sideband[0..4] == "ECX4"`, current default):**
+  - Extends `ECX3` with frequency-ranked hot-target dictionaries (top-127 1-byte indices + address-sorted multi-use table + 4-bank closest-predictor byte-planed cold target stream) for `call`, `rip`, `far_jmp`, `far_jcc`, `abs32`, and `ptr64` sideband arrays.
+- **x86-64 ELF64 v3 (`sideband[0..4] == "ECX3"`, legacy compatibility):**
   - 72-byte header: `magic[4] = "ECX3"`, `n_ckpts: u32` (`0` = serial decode; `>= 2` = instruction-aligned parallel decode checkpoints appended at tail), 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_far_jmp, n_far_jcc, n_abs, n_ptr]`
   - Intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) stay verbatim in `.text` (0 sideband bytes); far/cold-split/tail-call `JMP`/`Jcc` (`|rel32| >= 32 KiB`, or literal sentinel `0x7FFF_FFFF`) are sentinel-masked in `.text` and stored as absolute targets `u32[n_far_jmp]` / `u32[n_far_jcc]`.
   - Followed by `call_targets: u32[n_call]`, `rip_targets: u32[n_rip]`, `far_jmp_targets: u32[n_far_jmp]`, `far_jcc_targets: u32[n_far_jcc]`, `abs32_origs: u32[n_abs]`, `ptr64_origs: u64[n_ptr]`, and optional `ckpts: [u32; 6][n_ckpts]` (`[pos, ic, irip, ijmp, ijcc, ia]` every 4 MiB of `.text` for lock-free multi-core reconstruction).
 - **x86-64 ELF64 v2 (`sideband[0..4] == "ECX2"`, legacy compatibility):**
   - 72-byte header: `magic[4] = "ECX2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 6 × `u32` = `[n_call, n_rip, n_jmp, n_jcc, n_abs, n_ptr]`
   - Followed by `call_targets`, `rip_targets`, zigzag byte-planed `jmp_rel`/`jcc_rel`, `abs32`, `ptr64`.
-- **Optional Order-Invariant Function Stream Trailer (`"OFS1"`, when `FLAG_ORDER_INVARIANT` is set):**
-  - Extracts all non-overlapping `[start, end)` function spans from ELF64 `.eh_frame` FDEs or Windows PE32+ `.pdata`, deduplicates and lexicographically sorts them (BWT-style function clustering), replaces `body[tx_off..tx_off+tx_size]` with `[lex_sorted_unique_functions || zero_pad]`, and appends a self-delimited `"OFS1"` trailer at EOF of `sideband`:
-    `magic="OFS1"(4B)`, `tx_off: u64`, `tx_size: u64`, `sorted_len: u64`, `n_uniq: u32`, `n_funcs: u32`, `uniq_lens: varint[n_uniq]`, `perm: u32[n_funcs]`, `gap_lens: varint[n_funcs+1]`, `gap_bytes`, `trailer_len: u32`, `magic="OFS1"(4B)`.
-  - On `reconstruct_elf`, `"OFS1"` is peeled and inverted first (restoring original linker `.text` order), followed by `"EHF1"` and core `ECX*`/`ECA*`.
-- **Optional `.eh_frame` FDE Canonicalization Trailer (`"EHF1"`):**
+- **Optional Order-Invariant Function / Unwind Stream Trailer (`"OFS2"` / legacy `"OFS1"`, when `FLAG_ORDER_INVARIANT` is set):**
+  - Extracts all non-overlapping `[start, end)` function spans from ELF64 `.eh_frame` FDEs or Windows PE32+ `.pdata`, deduplicates and lexicographically sorts them (BWT-style function clustering), replaces `body[tx_off..tx_off+tx_size]` with `[lex_sorted_unique_functions || zero_pad]`, and (`OFS2`) applies BWT-style sorting to `.eh_frame` FDEs and `.gcc_except_table` LSDAs with byte-planed `u16` permutation tables.
+  - On `reconstruct_elf`, `"OFS2"`/`"OFS1"` is peeled and inverted first, followed by `"EHF2"`/`"EHF1"`, `"LKM1"`, and core `ECX*`/`ECA*`.
+- **Optional Linker-Metadata Synthesis & Columnar Table Trailer (`"LKM1"`):**
+  - Zero-byte bit-exact decode synthesis for derived linker structures: ELF `.eh_frame_hdr` and `.gnu.hash`, Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 hashes, Mach-O dyld export trie, Mach-O `LC_FUNCTION_STARTS` (with minimal symmetric-diff patch), PE Export AON/AOO tables, and PE `.reloc` (with minimal patch).
+  - In-place columnar/cross-predictive codecs for Mach-O `nlist_64` (2-pass non-STAB→STAB), Mach-O `__DATA_CONST.__const` pointers, PE `.pdata` + `UNWIND_INFO` `.pdata`-index canonicalization, and ELF `.rela.dyn`/`.symtab`/`.dynsym`.
+- **Optional `.eh_frame` FDE & LSDA Canonicalization Trailer (`"EHF2"` / legacy `"EHF1"`):**
   - When an ELF64 binary contains a valid `.eh_frame` (`>= 64 KiB`), FDE `cie_id` back-offsets are replaced in place with invariant 1-based CIE indices, 4-byte PC-relative `pc_begin` fields are zeroed, and an `"EHF1"` trailer is appended at EOF of `sideband`:
     `magic="EHF1"(4B)`, `n_pc: u32`, `eh_addr: u64`, `eh_off: u64`, `eh_size: u64`, `zigzag_byte_planes(pc_deltas: i32[n_pc])`, `trailer_len: u32`, `magic="EHF1"(4B)`.
   - On `reconstruct_elf`, the trailer is peeled and applied before dispatching the core `ECX*`/`ECA*` sideband.
@@ -153,7 +160,9 @@ Reconstructing a `FILE_CANON_ELF` entry assembles `body` from `chunk_ids` and `s
   - 64-byte header: 8 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size, nr, na, np]`
   - Followed by `rel32_targets: u32[nr]`, `abs32_origs: u32[na]`, `ptr64_origs: u64[np]`.
   - Sentinels (v1 & v2): `ABS_SENTINEL32 = 0x00400001`, `ABS_SENTINEL64 = 0x0000000000400001`.
-- **ARM64 ELF64 / Mach-O 64-bit v2 (`sideband[0..4] == "ECA2"`, current default):**
+- **ARM64 ELF64 / Mach-O 64-bit / PE32+ v3 (`sideband[0..4] == "ECA3"`, current default):**
+  - Extends `ECA2` with frequency-ranked hot-target + 4-bank closest-predictor sideband encoding and preserves intra-function near-branch `B` (`|imm26| < 32 KiB`) verbatim in `__text`/`.text`.
+- **ARM64 ELF64 / Mach-O 64-bit v2 (`sideband[0..4] == "ECA2"`, legacy compatibility):**
   - 68-byte header: `magic[4] = "ECA2"`, `flags: u32 = 0`, 5 × `u64` = `[tx_addr, tx_off, tx_size, ro_off, ro_size]`, 5 × `u32` = `[n_bl, n_b, n_adrp, n_lo12, n_ptr]`
   - Followed by:
     - `bl_targets: u32[n_bl]` (`BL` 26-bit PC-rel → absolute target word address)

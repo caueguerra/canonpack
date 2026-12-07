@@ -1590,12 +1590,17 @@ fn security_and_malformed_input_rejection() {
     }
     for bad_sb in [
         &b""[..],
+        &b"ECX4"[..],
         &b"ECX3"[..],
         &b"ECX2"[..],
+        &b"ECA3"[..],
         &b"ECA2"[..],
         &b"ECA1"[..],
         &b"OFS1\x00\x00\x00\x00OFS1"[..],
+        &b"OFS2\x00\x00\x00\x00OFS2"[..],
         &b"EHF1\x00\x00\x00\x00EHF1"[..],
+        &b"EHF2\x00\x00\x00\x00EHF2"[..],
+        &b"LKM1\x00\x00\x00\x00LKM1"[..],
     ] {
         assert!(reconstruct_elf(&mut dummy_body, bad_sb).is_err());
     }
@@ -1628,6 +1633,177 @@ fn security_and_malformed_input_rejection() {
     let trunc_cpk = td.join("trunc.cpk");
     fs::write(&trunc_cpk, &full_bytes[..full_bytes.len() / 2]).unwrap();
     assert!(verify(&trunc_cpk, None).is_err());
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn split_entropy_compact_meta_and_cross_entry_dedup_prefix_roundtrip() {
+    use canonpack::{pack, sync, unpack, verify, CreateOpts, ExtractOpts};
+    use canonpack::format::{Header, FLAG_COMPACT_META, FLAG_SHORT_CHUNK_HASH, FLAG_SPLIT_ENTROPY, FLAG_STRIPE_PREFIX};
+
+    let td = temp_dir("v060_split_entropy");
+    let src_v1 = td.join("v1");
+    let src_v2 = td.join("v2");
+    fs::create_dir_all(src_v1.join("plat-a")).unwrap();
+    fs::create_dir_all(src_v1.join("plat-b")).unwrap();
+    fs::create_dir_all(src_v2.join("plat-a")).unwrap();
+    fs::create_dir_all(src_v2.join("plat-b")).unwrap();
+
+    // Build two >= 1 MiB synthetic ELF64 x86-64 binaries in separate platform subtrees
+    // that intentionally share a large identical `.rodata` chunk (triggering cross-entry dedup!)
+    // so we test BOTH `FLAG_SPLIT_ENTROPY` + `FLAG_COMPACT_META` + `FLAG_SHORT_CHUNK_HASH` AND
+    // `--prefix` extraction/sync when chunks deduplicate across subtrees!
+    let make_elf = |seed: u32, text_shift: usize, shared_rodata: &[u8]| -> Vec<u8> {
+        let ehdr_sz = 64usize;
+        let text_off = 0x1000usize;
+        let text_sz = 1_280 * 1024usize;
+        let ro_off = text_off + text_sz;
+        let ro_sz = shared_rodata.len();
+        let text_va = 0x40_1000u64;
+        let ro_va = text_va + text_sz as u64;
+        let shstr_off = ro_off + ro_sz;
+        let shstr = b"\0.text\0.rodata\0.shstrtab\0";
+        let sh_off = (shstr_off + shstr.len() + 15) & !15;
+        let total = sh_off + 4 * 64;
+        let mut buf = vec![0u8; total];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // 64-bit
+        buf[5] = 1; // LE
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let phoff = 64u64;
+        buf[32..40].copy_from_slice(&phoff.to_le_bytes());
+        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&(ehdr_sz as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&3u16.to_le_bytes());
+        // Write 1 PT_LOAD program header covering [text_va, ro_va + ro_sz)
+        let po = phoff as usize;
+        buf[po..po + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[po + 4..po + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[po + 8..po + 16].copy_from_slice(&(text_off as u64).to_le_bytes());
+        buf[po + 16..po + 24].copy_from_slice(&text_va.to_le_bytes());
+        buf[po + 32..po + 40].copy_from_slice(&((text_sz + ro_sz) as u64).to_le_bytes());
+        buf[po + 40..po + 48].copy_from_slice(&((text_sz + ro_sz) as u64).to_le_bytes());
+
+        // Fill .text with realistic repeatable x86-64 instructions + E8 calls shifted by `text_shift`
+        // (vary the non-call instruction bytes slightly across chunks so FastCDC produces distinct
+        // chunks across plat-a and plat-b while `.rodata` stays 100% deduplicated across both!)
+        let mut rng = seed;
+        let mut p = 0usize;
+        while p + 32 <= text_sz {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let idx = text_off + p;
+            let cur_va = text_va + p as u64;
+            buf[idx] = 0x55; // push rbp
+            buf[idx + 1] = 0x48; buf[idx + 2] = 0x89; buf[idx + 3] = 0xE5; // mov rbp, rsp
+            buf[idx + 4] = 0xE8; // call rel32
+            let tgt = text_va + ((p / 1024) * 512 + text_shift) as u64;
+            let rel = (tgt as i64 - (cur_va + 9) as i64) as i32;
+            buf[idx + 5..idx + 9].copy_from_slice(&rel.to_le_bytes());
+            buf[idx + 9] = 0x48; buf[idx + 10] = 0x8B; buf[idx + 11] = 0x05; // mov rax, [rip+disp]
+            let r_tgt = ro_va + ((rng as usize) % (ro_sz - 16)) as u64;
+            let rdisp = (r_tgt as i64 - (cur_va + 16) as i64) as i32;
+            buf[idx + 12..idx + 16].copy_from_slice(&rdisp.to_le_bytes());
+            // Unique register push/pop sequence per block so plat-a and plat-b `.text` do NOT dedup!
+            let mut y = rng ^ (p as u32);
+            for k in 16..32 {
+                y = y.wrapping_mul(1664525).wrapping_add(1013904223);
+                buf[idx + k] = 0x50 + ((y >> 28) as u8 & 0x0F);
+            }
+            p += 32;
+        }
+        buf[ro_off..ro_off + ro_sz].copy_from_slice(shared_rodata);
+        buf[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+
+        let write_shdr = |b: &mut [u8], i: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            let o = sh_off + i * 64;
+            b[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&ty.to_le_bytes());
+            b[o + 8..o + 16].copy_from_slice(&flags.to_le_bytes());
+            b[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            b[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            b[o + 32..o + 40].copy_from_slice(&sz.to_le_bytes());
+        };
+        write_shdr(&mut buf, 1, 1, 1, 0x6, text_va, text_off as u64, text_sz as u64);
+        write_shdr(&mut buf, 2, 7, 1, 0x2, ro_va, ro_off as u64, ro_sz as u64);
+        write_shdr(&mut buf, 3, 15, 3, 0x0, 0, shstr_off as u64, shstr.len() as u64);
+        buf
+    };
+
+    // Shared .rodata (512 KiB -> total binary > 1 MiB!) -> forces identical chunks across plat-a and plat-b!
+    let mut shared_ro = vec![0u8; 640 * 1024];
+    let mut s = 0x9E37_79B9u32;
+    for chunk in shared_ro.chunks_mut(4) {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        chunk.copy_from_slice(&(s & 0x00FF_FFFF).to_le_bytes());
+    }
+    let a_v1 = make_elf(0x1111_2222, 0, &shared_ro);
+    let b_v1 = make_elf(0x3333_4444, 0, &shared_ro);
+    let mut a_v2 = make_elf(0x1111_2222, 128, &shared_ro);
+    // Perturb one small patch inside a_v2
+    a_v2[0x5000..0x5040].fill(0x90);
+    let b_v2 = make_elf(0x3333_4444, 64, &shared_ro);
+
+    fs::write(src_v1.join("plat-a/app.so"), &a_v1).unwrap();
+    fs::write(src_v1.join("plat-b/app.so"), &b_v1).unwrap();
+    fs::write(src_v2.join("plat-a/app.so"), &a_v2).unwrap();
+    fs::write(src_v2.join("plat-b/app.so"), &b_v2).unwrap();
+
+    let cpk = td.join("v2.cpk");
+    let opts = CreateOpts {
+        level: 3,
+        block_bytes: 1 << 20,
+        cdc_avg_kb: 16,
+        elf_canon: true,
+        dict_chunks: true,
+        order_invariant: false,
+        sign_key: None,
+    };
+    pack(&src_v2, &cpk, opts).unwrap();
+
+    // Verify all v0.6.0 header flags are active!
+    let raw_cpk = fs::read(&cpk).unwrap();
+    let hdr = Header::decode(&raw_cpk[..64]).unwrap();
+    assert_ne!(hdr.flags & FLAG_COMPACT_META, 0, "expected FLAG_COMPACT_META");
+    assert_ne!(hdr.flags & FLAG_SHORT_CHUNK_HASH, 0, "expected FLAG_SHORT_CHUNK_HASH");
+    assert_ne!(hdr.flags & FLAG_STRIPE_PREFIX, 0, "expected FLAG_STRIPE_PREFIX");
+    assert_ne!(hdr.flags & FLAG_SPLIT_ENTROPY, 0, "expected FLAG_SPLIT_ENTROPY");
+
+    // Verify full verify + full unpack + selective --prefix unpack & sync for BOTH subtrees
+    verify(&cpk, None).unwrap();
+
+    let out_full = td.join("out_full");
+    unpack(&cpk, &out_full, &ExtractOpts::default()).unwrap();
+    assert_eq!(fs::read(out_full.join("plat-a/app.so")).unwrap(), a_v2);
+    assert_eq!(fs::read(out_full.join("plat-b/app.so")).unwrap(), b_v2);
+
+    for (plat, expected) in [("plat-a", &a_v2), ("plat-b", &b_v2)] {
+        let out_p = td.join(format!("out_{plat}"));
+        unpack(&cpk, &out_p, &ExtractOpts { prefix: Some(plat.into()), ..Default::default() }).unwrap();
+        assert_eq!(fs::read(out_p.join("app.so")).unwrap(), *expected);
+    }
+
+    let out_sync_a = td.join("out_sync_a");
+    let base_a = src_v1.join("plat-a");
+    let st = sync(
+        cpk.to_str().unwrap(),
+        Some(base_a.as_path()),
+        &out_sync_a,
+        &ExtractOpts {
+            prefix: Some("plat-a".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(st.reused_chunks > 0, "expected chunk reuse during --prefix sync");
+    assert_eq!(fs::read(out_sync_a.join("app.so")).unwrap(), a_v2);
 
     let _ = fs::remove_dir_all(&td);
 }

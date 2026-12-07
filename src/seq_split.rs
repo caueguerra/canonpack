@@ -419,6 +419,9 @@ pub unsafe fn decompress_split_entropy_block_contiguous(
             Ok(())
         }
         SPLIT_BLK_COMP => {
+            if !prefix.is_empty() && prefix.as_ptr().add(prefix.len()) != dst.as_ptr() {
+                bail!("split-entropy prefix and dst must be contiguous");
+            }
             check_zstd(ZSTD_decompressBegin_usingDDict(dctx.0, entropy_ddict.0), "decompBeginDDict")?;
             if !prefix.is_empty() {
                 check_zstd(

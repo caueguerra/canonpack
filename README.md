@@ -69,14 +69,15 @@ ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function layout across 
 
 ## How it works
 
-1. **Address-invariant canonicalization (`src/elf_canon.rs`):**
-   - **ELF64 x86-64 (`ECX3`) & PE32+ x86-64:** A 256-entry LUT instruction-length scanner walks `.text`, zeroes `CALL`/`RIP`-relative displacements, leaves intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) verbatim in `.text`, masks far branches (`>= 32 KiB`) and in-range 32-bit addresses / MSVC jump-table RVAs, masks aligned 64-bit pointers in `.rodata`/`.rdata`, and embeds 4 MiB checkpoints for parallel decode.
-   - **ELF64 ARM64, Mach-O ARM64, & PE32+ ARM64 (`ECA2`):** Masks fixed-width `B`/`BL` 26-bit PC-relative branches (splitting `BL` absolute targets from zigzag byte-planed `B` offsets), `ADRP` 21-bit page-relative loads with a 64-instruction SIMD-safe register window, paired `ADD`/`LDR`/`STR` 12-bit offsets, and 64-bit constant pointers.
-   - **DWARF `.eh_frame` (`EHF1`):** Rewrites FDE `cie_id` back-offsets to invariant 1-based CIE indices and stores monotonic `pc_begin` deltas as zigzag byte planes in an `EHF1` trailer, recovering 93–100% of `.eh_frame` across x86-64 releases.
-2. **Per-stripe predecessor self-dictionaries (`--dict-chunks`, `FLAG_STRIPE_PREFIX`):**
-   - Canonical `.text`, `.rodata`, `.eh_frame`, and large string sections (`.dynstr`, `__TEXT,__cstring`, `.rsrc`) are cut with normalized FastCDC (`src/cdc.rs`) and stored as independent 1-chunk blocks (zero block amplification on Range sync). Each `768 KiB` stripe `j ≥ 1` compresses its chunks using up to `6 MiB` of preceding canonical bytes from the same section as a Zstd raw-prefix dictionary (`ZSTD_CDict` / `ZSTD_DCtx_refPrefix`), avoiding embedded dictionary overhead while supporting parallel per-stripe decode.
-3. **Self-describing `CPX5` container (`src/format.rs`, `src/source.rs`):**
-   - The `64 B` header, compressed manifest, block table, and optional `100 B` Ed25519 signature sit contiguously at byte `0`.
+1. **Address-invariant canonicalization & derived-table synthesis (`src/elf_canon.rs`):**
+   - **ELF64 x86-64 & PE32+ x86-64 (`ECX4`):** A 256-entry LUT instruction-length scanner walks `.text`, zeroes `CALL`/`RIP`-relative displacements, leaves intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) verbatim in `.text`, masks far branches (`>= 32 KiB`) and in-range 32-bit addresses / MSVC jump-table RVAs, masks aligned 64-bit pointers in `.rodata`/`.rdata`, encodes target sidebands with frequency-ranked hot dictionaries + 4-bank closest-predictor byte planes, and embeds 4 MiB checkpoints for parallel decode.
+   - **ELF64 ARM64, Mach-O ARM64, & PE32+ ARM64 (`ECA3`):** Preserves intra-function near `B` branches (`|imm26| < 32 KiB`) verbatim, masks `BL` and far `B` branches with hot-dict + 4-bank cold target predictors, masks `ADRP` 21-bit page-relative loads with a 64-instruction SIMD-safe register window, paired `ADD`/`LDR`/`STR` 12-bit offsets, and 64-bit constant pointers (including Mach-O `__DATA_CONST.__const`).
+   - **DWARF `.eh_frame` (`EHF2`), Order-Invariant `OFS2`, and Linker Metadata (`LKM1`):** Rewrites FDE `cie_id` back-offsets, `pc_begin`, and LSDA pointers (with BWT-sorted FDEs/LSDAs in `--fn-order` / `OFS2`), synthesizes derived linker tables at decode with 0 bytes stored (ELF `.eh_frame_hdr`, `.gnu.hash`, Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 hashes, Mach-O dyld export trie, `LC_FUNCTION_STARTS`, PE Export AON/AOO, PE `.reloc`), and columnar-compresses Mach-O `nlist_64`, PE `.pdata`/`UNWIND_INFO`, and ELF `.rela.dyn`/`.symtab`/`.dynsym`.
+2. **Single-Pass Zero-Blind-Gap Zstd Sequence Splitter + Split-Entropy Codec (`--dict-chunks`, `src/seq_split.rs`):**
+   - Canonical `.text`, `.rodata`, `.eh_frame`, and large string sections (`.dynstr`, `.strtab`, Mach-O `LC_SYMTAB` strtab / `__cstring` / `__ustring`, `.rsrc`) are cut with normalized FastCDC (`src/cdc.rs`) and stored as independent 1-chunk blocks (zero block amplification on Range sync).
+   - Runs `ZSTD_generateSequences` **once** per section with up to a `64 MiB` sliding window (`WindowLog=26`, zero blind gap between adjacent chunks, 1.7× faster pack than per-stripe CDicts), builds a tiny `~200 B` section-wide Huffman+FSE entropy dictionary (`FLAG_SPLIT_ENTROPY`), and emits 1-byte-tagged raw Zstd blocks with 0-byte treeless Huffman and repeat-mode FSE tables decoded zero-copy directly into memory.
+3. **Compact self-describing `CPX5` container (`src/format.rs`, `src/source.rs`):**
+   - The `64 B` header, columnar compressed manifest (`FLAG_COMPACT_META` + 128-bit chunk IDs `FLAG_SHORT_CHUNK_HASH`, embedded varint block table, RLE `block_prefixes`), and optional `100 B` Ed25519 signature sit contiguously at byte `0` (while keeping 100% backward compatibility with `v0.1.0`–`v0.5.0` `.cpk` archives).
    - Remote `sync` verifies the Ed25519 signature before trusting any path or offset, pins the HTTP `ETag`/`Last-Modified`/`Content-Range` total length (`If-Match` fails fast with HTTP `412` on mid-sync file overwrites), caches redirect targets (e.g. GitHub Releases `302` → CDN), retries transient `429`/`5xx`/transport failures with exponential backoff, and swaps into place with `--atomic`.
 4. **Universal multi-platform archives (`--prefix`):**
    - Because the manifest sits at byte `0` and entries map to independent blocks, one `.cpk` can hold multiple OS/architecture subdirectories (`linux-x86_64/`, `darwin-arm64/`, `windows-x86_64/`, shared assets). Passing `--prefix darwin-arm64` reads only the manifest and fetches only the ranges needed for that subtree.
@@ -147,7 +148,7 @@ canonpack -t4 --pubkey release.pub --reflink --atomic apply ./old-dir ./update.c
 
 - **GitHub Action (`action.yml`):** Dual-publish `.cpk` alongside existing `.tar.gz`/`.zip` releases:
   ```yaml
-  - uses: caueguerra/canonpack@v0.5.0
+  - uses: caueguerra/canonpack@v0.6.0
     with:
       mode: import          # or "pack" for a directory
       source: dist/myapp-v2.tar.gz
@@ -184,7 +185,7 @@ cargo build --release --locked
 
 ## Limitations & Tradeoffs
 
-- **Status:** Early release (`v0.5`). The `CPX5` format is guarded by committed golden compatibility tests (`tests/golden/`), but external APIs and CLI flags may still evolve before `v1.0`.
+- **Status:** Early release (`v0.6`). The `CPX5` format is guarded by committed golden compatibility tests (`tests/golden/`), but external APIs and CLI flags may still evolve before `v1.0`.
 - **Where stateless HTTP sync has lower gains:** Unstripped binaries with large `.symtab`/`.debug_*` sections, ARM64 builds with heavy compiler codegen churn (e.g. Homebrew `libLLVM.23.1.dylib`, where single-file sync saves 23% while `diff -l19` still reaches -86.5%), and non-ELF opaque binary blobs like Rust `.rmeta`/`.rlib` or fine-tuned BF16 weights where every value shifts by a few ULPs (use `diff`/`apply` for those).
 - **Peak sync memory:** Streaming canonicalization holds roughly 1× the largest canonicalized binary in RAM (`~200 MiB` on 173 MB `llvm-libs`, `~83 MiB` on 65 MB `nodejs`).
 - **Metadata scope:** Preserves regular files, directories, symlinks, and POSIX permission bits (`07777` on Unix). Timestamps (`mtime`), UID/GID ownership, hardlinks, ACLs, and xattrs are not stored.
