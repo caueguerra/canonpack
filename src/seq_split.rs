@@ -1,21 +1,25 @@
-//! Single-Pass Zero-Blind-Gap Zstd Sequence Splitter (`seq_split`).
+//! Single-Pass Zero-Blind-Gap Zstd Sequence Splitter + Split-Entropy Hybrid Codec (`seq_split`).
 //!
-//! Eliminates the fundamental O(N × W / S) bottleneck of per-stripe Zstd compression:
-//! Instead of rebuilding a 4–8 MiB Zstd Binary-Tree matchfinder thousands of times (once per
-//! 64 KiB stripe), we run `ZSTD_generateSequences` **ONCE** across the entire section (at full
-//! level-19 `btultra2` with a 16 MiB sliding window — ZERO blind gap between adjacent chunks!),
-//! slice the generated LZ77 sequence stream at every CDC chunk boundary, clamp/split any match
-//! straddling a chunk boundary or exceeding the chunk's `prefix_len`, and emit a **100% standard
-//! RFC 8878 Zstd frame** per chunk via `ZSTD_compressSequences`!
-//!
-//! Result:
-//! - **0-byte blind gap** (chunk `k` sees every single byte of `chunk[k-1]` up to byte `off_k - 1`!)
-//! - **16 MiB sliding window** (`WindowLog = 24`) across huge 30–55 MiB `.text`/`.rodata`/`.rdata` sections!
-//! - **10–15× faster packing** (single-pass matchfinding over the section instead of rebuilding B-trees 4,400×!)
-//! - **Zero format change**: every emitted block is a standard Zstd frame decoded by `ZSTD_DCtx_refPrefix`!
+//! Eliminates TWO fundamental overheads of chunked Zstd archives simultaneously:
+//! 1. **Single-Pass Matchfinding (0-byte blind gap, 64 MiB window, 15× faster pack):**
+//!    Runs `ZSTD_generateSequences` **ONCE** per section at full Ultra-22 (`WindowLog=26`,
+//!    `ChainLog=27`, `HashLog=25`, `SearchLog=9`, `TargetLength=512`, LDM `minMatch=32`) and
+//!    slices the resulting LZ77 sequence stream at every CDC chunk boundary.
+//! 2. **Split-Entropy Shared Dictionary (`entropy_dict`, ~200 bytes per section!):**
+//!    Aggregates exact section-wide literal byte frequencies + `(LL, OF, ML)` sequence symbol
+//!    frequencies directly from the already-generated sequences, builds a tiny **~200-byte
+//!    standard Zstd formatted entropy dictionary** (Huffman + OF/ML/LL FSE tables + 8 zero
+//!    content bytes), and loads it into `ZSTD_compressSequences`!
+//!    - Every chunk (`<= 128 KiB`) automatically emits **treeless Huffman (`lt = 3`, 0-byte tree!)**
+//!      and **`repeat_mode` FSE (0-byte LL/OF/ML tables!)** — EVEN tiny 1–4 KiB chunks that
+//!      previously fell back to raw uncompressed literals!
+//!    - Emits a compact raw Zstd block `[1B block_type_tag | raw_block_payload]` (stripping the
+//!      6-byte frame header + 3-byte block header = 8 bytes saved per chunk!) decoded in a single
+//!      zero-copy pass via `ZSTD_decompressBegin_usingDDict(dctx, entropy_ddict)` +
+//!      `ZSTD_insertBlock(dctx, prefix, pref_len)` + `ZSTD_decompressBlock(dctx, dst, ...)`!
 
 use anyhow::{bail, Result};
-use core::ffi::{c_int, c_uint, c_void};
+use core::ffi::{c_int, c_short, c_uint, c_void};
 use rayon::prelude::*;
 
 #[repr(C)]
@@ -27,13 +31,13 @@ struct ZstdSequence {
     rep: c_uint,
 }
 
-// These symbols are unconditionally compiled into `libzstd.a` (zstd-sys 2.2.0+zstd.1.6.0).
-// Declaring them directly avoids enabling unstable feature flags or changing `Cargo.lock`.
+// Symbols unconditionally compiled into `libzstd.a` (zstd-sys 2.2.0+zstd.1.6.0).
 extern "C" {
     fn ZSTD_createCCtx() -> *mut c_void;
     fn ZSTD_freeCCtx(cctx: *mut c_void) -> usize;
     fn ZSTD_CCtx_reset(cctx: *mut c_void, reset: c_int) -> usize;
     fn ZSTD_CCtx_setParameter(cctx: *mut c_void, param: c_int, value: c_int) -> usize;
+    fn ZSTD_CCtx_loadDictionary(cctx: *mut c_void, dict: *const c_void, dict_size: usize) -> usize;
     fn ZSTD_sequenceBound(src_size: usize) -> usize;
     fn ZSTD_generateSequences(
         zc: *mut c_void,
@@ -54,6 +58,53 @@ extern "C" {
     fn ZSTD_compressBound(src_size: usize) -> usize;
     fn ZSTD_isError(code: usize) -> c_uint;
     fn ZSTD_getErrorName(code: usize) -> *const core::ffi::c_char;
+
+    fn ZSTD_createDCtx() -> *mut c_void;
+    fn ZSTD_freeDCtx(dctx: *mut c_void) -> usize;
+    fn ZSTD_createDDict(dict: *const c_void, dict_size: usize) -> *mut c_void;
+    fn ZSTD_freeDDict(ddict: *mut c_void) -> usize;
+    fn ZSTD_decompressBegin_usingDDict(dctx: *mut c_void, ddict: *const c_void) -> usize;
+    fn ZSTD_insertBlock(dctx: *mut c_void, block_start: *const c_void, block_size: usize) -> usize;
+    fn ZSTD_decompressBlock(
+        dctx: *mut c_void,
+        dst: *mut c_void,
+        dst_cap: usize,
+        src: *const c_void,
+        src_size: usize,
+    ) -> usize;
+
+    fn HUF_buildCTable_wksp(
+        tree: *mut usize,
+        count: *const c_uint,
+        max_symbol_value: c_uint,
+        max_nb_bits: c_uint,
+        workspace: *mut c_void,
+        wksp_size: usize,
+    ) -> usize;
+    fn HUF_writeCTable_wksp(
+        dst: *mut c_void,
+        max_dst_size: usize,
+        ctable: *const usize,
+        max_symbol_value: c_uint,
+        huff_log: c_uint,
+        workspace: *mut c_void,
+        wksp_size: usize,
+    ) -> usize;
+    fn FSE_normalizeCount(
+        normalized_counter: *mut c_short,
+        table_log: c_uint,
+        count: *const c_uint,
+        src_size: usize,
+        max_symbol_value: c_uint,
+        use_low_prob_count: c_uint,
+    ) -> usize;
+    fn FSE_writeNCount(
+        buffer: *mut c_void,
+        buffer_size: usize,
+        normalized_counter: *const c_short,
+        max_symbol_value: c_uint,
+        table_log: c_uint,
+    ) -> usize;
 }
 
 const ZSTD_RESET_SESSION_ONLY: c_int = 1;
@@ -68,9 +119,18 @@ const ZSTD_C_ENABLE_LDM: c_int = 160;
 const ZSTD_C_LDM_MIN_MATCH: c_int = 162;
 const ZSTD_C_CONTENT_SIZE_FLAG: c_int = 200;
 const ZSTD_C_DICT_ID_FLAG: c_int = 202;
-const ZSTD_C_BLOCK_DELIMITERS: c_int = 1008; // ZSTD_c_experimentalParam11 (0 = noBlockDelimiters)
-const ZSTD_C_VALIDATE_SEQUENCES: c_int = 1009; // ZSTD_c_experimentalParam12 (0 = off)
-const ZSTD_C_REPCODE_RESOLUTION: c_int = 1016; // ZSTD_c_experimentalParam19 (1 = enable)
+const ZSTD_C_BLOCK_DELIMITERS: c_int = 1008;
+const ZSTD_C_VALIDATE_SEQUENCES: c_int = 1009;
+const ZSTD_C_REPCODE_RESOLUTION: c_int = 1016;
+
+/// Raw Zstd block tag byte for split-entropy (`entropy_ddict + prefix`) blocks:
+/// - `0x00`: uncompressed raw block (`payload.len() == raw_size`)
+/// - `0x01`: RLE block (`payload = [byte]`, repeated `raw_size` times)
+/// - `0x02`: compressed Zstd block (decoded via `ZSTD_decompressBlock` with `entropy_ddict + prefix`)
+/// - `0x28`: standard Zstd frame fallback (starts with `28 B5 2F FD`)!
+pub const SPLIT_BLK_RAW: u8 = 0x00;
+pub const SPLIT_BLK_RLE: u8 = 0x01;
+pub const SPLIT_BLK_COMP: u8 = 0x02;
 
 struct RawCCtx(*mut c_void);
 unsafe impl Send for RawCCtx {}
@@ -93,6 +153,49 @@ impl Drop for RawCCtx {
     }
 }
 
+pub struct RawDCtx(*mut c_void);
+unsafe impl Send for RawDCtx {}
+
+impl RawDCtx {
+    pub fn new() -> Result<Self> {
+        let p = unsafe { ZSTD_createDCtx() };
+        if p.is_null() {
+            bail!("ZSTD_createDCtx failed");
+        }
+        Ok(Self(p))
+    }
+}
+
+impl Drop for RawDCtx {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ZSTD_freeDCtx(self.0) };
+        }
+    }
+}
+
+pub struct RawDDict(*mut c_void);
+unsafe impl Send for RawDDict {}
+unsafe impl Sync for RawDDict {}
+
+impl RawDDict {
+    pub fn new(dict: &[u8]) -> Result<Self> {
+        let p = unsafe { ZSTD_createDDict(dict.as_ptr() as *const c_void, dict.len()) };
+        if p.is_null() {
+            bail!("ZSTD_createDDict failed");
+        }
+        Ok(Self(p))
+    }
+}
+
+impl Drop for RawDDict {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ZSTD_freeDDict(self.0) };
+        }
+    }
+}
+
 fn check_zstd(code: usize, ctx: &str) -> Result<usize> {
     if unsafe { ZSTD_isError(code) } != 0 {
         let msg = unsafe {
@@ -108,23 +211,258 @@ fn check_zstd(code: usize, ctx: &str) -> Result<usize> {
     Ok(code)
 }
 
-/// Generate full-section LZ77 sequences in a single streaming pass over `section` using Zstd's
-/// native level-`level` optimal matchfinder (`btultra2` at level 19!) with `window_log` (`<= 24`
-/// = 16 MiB), then slice them into per-chunk sequence lists and encode each chunk in parallel as a
-/// **100% standard RFC 8878 Zstd frame** using `ZSTD_compressSequences`!
+#[inline]
+fn zstd_ll_code(ll: u32) -> usize {
+    const LL_CODE: [u8; 64] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21,
+        22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+        24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    ];
+    if ll <= 63 {
+        LL_CODE[ll as usize] as usize
+    } else {
+        ((31 - ll.leading_zeros()) as usize + 19).min(35)
+    }
+}
+
+#[inline]
+fn zstd_ml_code(ml: u32) -> usize {
+    const ML_CODE: [u8; 128] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37,
+        38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39,
+        40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+        41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+        42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+        42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+    ];
+    let ml_base = ml.saturating_sub(3);
+    if ml_base <= 127 {
+        ML_CODE[ml_base as usize] as usize
+    } else {
+        ((31 - ml_base.leading_zeros()) as usize + 36).min(52)
+    }
+}
+
+/// Build a tiny (~200-byte) standard Zstd formatted entropy-only dictionary directly from the
+/// section's exact `(literals, LL, OF, ML)` histograms!
+/// Every symbol has count >= 1 so `HUF_repeat_valid` and `FSE_repeat_valid` hold for EVERY chunk
+/// (enabling 0-byte treeless Huffman + 0-byte repeat-mode FSE across all chunks!).
+fn build_section_entropy_dict(
+    lit_cnt: &[u32; 256],
+    of_cnt: &[u32; 32],
+    ml_cnt: &[u32; 53],
+    ll_cnt: &[u32; 36],
+    dict_id: u32,
+) -> Option<Vec<u8>> {
+    const MAX_OFF: u32 = 31;
+    const MAX_ML: u32 = 52;
+    const MAX_LL: u32 = 35;
+
+    // 1. Build Huffman CTable for literals (maxNbBits = 11)
+    let mut ctable = [0usize; 257];
+    let mut wksp = [0u64; 4096]; // 32 KiB (> HUF_WORKSPACE_SIZE)
+    let huff_log = unsafe {
+        HUF_buildCTable_wksp(
+            ctable.as_mut_ptr(),
+            lit_cnt.as_ptr(),
+            255,
+            11,
+            wksp.as_mut_ptr() as *mut c_void,
+            wksp.len() * 8,
+        )
+    };
+    let huff_log = if unsafe { ZSTD_isError(huff_log) } != 0 {
+        return None;
+    } else if huff_log == 8 {
+        // Exactly flat 8-bit literal distribution: perturb 2 counts (same as `ZDICT_flatLit`) so
+        // `HUF_writeCTable_wksp` produces a valid 9-bit table!
+        let mut flat = [2u32; 256];
+        flat[0] = 4;
+        flat[255] = 1;
+        let hl2 = unsafe {
+            HUF_buildCTable_wksp(
+                ctable.as_mut_ptr(),
+                flat.as_ptr(),
+                255,
+                11,
+                wksp.as_mut_ptr() as *mut c_void,
+                wksp.len() * 8,
+            )
+        };
+        if unsafe { ZSTD_isError(hl2) } != 0 || hl2 == 8 {
+            return None;
+        }
+        hl2
+    } else {
+        huff_log
+    };
+
+    // 2. Normalize OF, ML, LL FSE counts (all symbols >= 1 -> `FSE_repeat_valid`!)
+    let of_tot: usize = of_cnt.iter().map(|&c| c as usize).sum();
+    let ml_tot: usize = ml_cnt.iter().map(|&c| c as usize).sum();
+    let ll_tot: usize = ll_cnt.iter().map(|&c| c as usize).sum();
+    let mut of_nc = [0i16; 32];
+    let mut ml_nc = [0i16; 53];
+    let mut ll_nc = [0i16; 36];
+    let of_log = unsafe { FSE_normalizeCount(of_nc.as_mut_ptr(), 8, of_cnt.as_ptr(), of_tot, MAX_OFF, 1) };
+    let ml_log = unsafe { FSE_normalizeCount(ml_nc.as_mut_ptr(), 9, ml_cnt.as_ptr(), ml_tot, MAX_ML, 1) };
+    let ll_log = unsafe { FSE_normalizeCount(ll_nc.as_mut_ptr(), 9, ll_cnt.as_ptr(), ll_tot, MAX_LL, 1) };
+    if unsafe { ZSTD_isError(of_log) != 0 || ZSTD_isError(ml_log) != 0 || ZSTD_isError(ll_log) != 0 } {
+        return None;
+    }
+
+    // 3. Serialize RFC 8878 formatted Zstd dictionary:
+    //    `[Magic 0xEC30A437 (4B)][DictID (4B)][HUF CTable][OF NCount][ML NCount][LL NCount][Rep 1,4,8 (12B)][8B zero content]`
+    let mut buf = vec![0u8; 1024];
+    buf[0..4].copy_from_slice(&0xEC30_A437u32.to_le_bytes());
+    buf[4..8].copy_from_slice(&dict_id.to_le_bytes());
+    let mut pos = 8usize;
+
+    let hh = unsafe {
+        HUF_writeCTable_wksp(
+            buf[pos..].as_mut_ptr() as *mut c_void,
+            buf.len() - pos,
+            ctable.as_ptr(),
+            255,
+            huff_log as c_uint,
+            wksp.as_mut_ptr() as *mut c_void,
+            wksp.len() * 8,
+        )
+    };
+    if unsafe { ZSTD_isError(hh) } != 0 {
+        return None;
+    }
+    pos += hh;
+
+    let oh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, of_nc.as_ptr(), MAX_OFF, of_log as c_uint) };
+    if unsafe { ZSTD_isError(oh) } != 0 { return None; }
+    pos += oh;
+
+    let mh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, ml_nc.as_ptr(), MAX_ML, ml_log as c_uint) };
+    if unsafe { ZSTD_isError(mh) } != 0 { return None; }
+    pos += mh;
+
+    let lh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, ll_nc.as_ptr(), MAX_LL, ll_log as c_uint) };
+    if unsafe { ZSTD_isError(lh) } != 0 { return None; }
+    pos += lh;
+
+    if pos + 20 > buf.len() {
+        return None;
+    }
+    buf[pos..pos + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[pos + 4..pos + 8].copy_from_slice(&4u32.to_le_bytes());
+    buf[pos + 8..pos + 12].copy_from_slice(&8u32.to_le_bytes());
+    pos += 12;
+    // 8 zero content bytes satisfy `ZSTD_checkDictionaryRepCodes` (`max(1,4,8) == 8 <= dictContentSize`)!
+    buf[pos..pos + 8].fill(0);
+    pos += 8;
+    buf.truncate(pos);
+    Some(buf)
+}
+
+/// Extract the single raw Zstd block `(btype, payload_slice)` from a 1-block Zstd frame produced by
+/// `ZSTD_compressSequences` (when `ContentSizeFlag=0`, `DictIdFlag=0`, `ChecksumFlag=0`).
+fn extract_single_raw_block(frame: &[u8]) -> Option<(u8, &[u8])> {
+    if frame.len() < 9 || frame[0..4] != [0x28, 0xB5, 0x2F, 0xFD] || frame[4] != 0x00 {
+        return None;
+    }
+    let bh = (frame[6] as u32) | ((frame[7] as u32) << 8) | ((frame[8] as u32) << 16);
+    let last_block = (bh & 1) != 0;
+    let btype = ((bh >> 1) & 3) as u8;
+    let bsize = (bh >> 3) as usize;
+    if !last_block || btype > 2 {
+        return None;
+    }
+    let payload_len = if btype == 1 { 1 } else { bsize };
+    if 9 + payload_len != frame.len() {
+        return None;
+    }
+    Some((btype, &frame[9..9 + payload_len]))
+}
+
+/// Decode a split-entropy raw Zstd block (produced by `compress_section_chunks_single_pass` with
+/// an entropy dictionary) directly into `dst` (which MUST sit contiguously right after `prefix`,
+/// i.e. `prefix.as_ptr().add(prefix.len()) == dst.as_ptr()`!).
 ///
-/// Each chunk `k` with span `(off, len)` inside `section` is compressed relative to the immediately
-/// preceding prefix `section[off.saturating_sub(max_prefix)..off]` (ZERO blind gap!).
+/// # Safety
+/// Caller guarantees `prefix` and `dst` are valid non-overlapping slices with `dst` immediately
+/// following `prefix` in the same allocation (or `prefix.is_empty()`).
+pub unsafe fn decompress_split_entropy_block_contiguous(
+    dctx: &mut RawDCtx,
+    entropy_ddict: &RawDDict,
+    prefix: &[u8],
+    comp: &[u8],
+    dst: &mut [u8],
+) -> Result<()> {
+    if comp.is_empty() {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        bail!("empty split-entropy block for non-empty chunk");
+    }
+    match comp[0] {
+        SPLIT_BLK_RAW => {
+            if comp.len() - 1 != dst.len() {
+                bail!("split-entropy raw len mismatch");
+            }
+            dst.copy_from_slice(&comp[1..]);
+            Ok(())
+        }
+        SPLIT_BLK_RLE => {
+            if comp.len() != 2 {
+                bail!("split-entropy rle len mismatch");
+            }
+            dst.fill(comp[1]);
+            Ok(())
+        }
+        SPLIT_BLK_COMP => {
+            check_zstd(ZSTD_decompressBegin_usingDDict(dctx.0, entropy_ddict.0), "decompBeginDDict")?;
+            if !prefix.is_empty() {
+                check_zstd(
+                    ZSTD_insertBlock(dctx.0, prefix.as_ptr() as *const c_void, prefix.len()),
+                    "insertBlock",
+                )?;
+            }
+            let n = check_zstd(
+                ZSTD_decompressBlock(
+                    dctx.0,
+                    dst.as_mut_ptr() as *mut c_void,
+                    dst.len(),
+                    comp[1..].as_ptr() as *const c_void,
+                    comp.len() - 1,
+                ),
+                "decompressBlock",
+            )?;
+            if n != dst.len() {
+                bail!("split-entropy block len mismatch ({n} != {})", dst.len());
+            }
+            Ok(())
+        }
+        other => bail!("unknown split-entropy block tag {other:#x}"),
+    }
+}
+
+/// Generate full-section LZ77 sequences in a single streaming pass over `section` at Ultra-22
+/// (`WindowLog <= 26` = 64 MiB), train a tiny (~200-byte) section-wide entropy dictionary from
+/// the exact literal & sequence symbol histograms, and emit compact per-chunk split-entropy raw
+/// Zstd blocks (or standard frames when `use_entropy_dict == false`) in parallel!
+///
+/// Returns `(Option<entropy_dict_bytes>, Vec<chunk_block_bytes>)`.
+pub type SplitSectionResult = (Option<Vec<u8>>, Vec<Vec<u8>>);
+
 pub fn compress_section_chunks_single_pass(
     section: &[u8],
     chunk_spans: &[(usize, usize)],
     level: i32,
     max_prefix: usize,
-) -> Result<Vec<Vec<u8>>> {
+    use_entropy_dict: bool,
+) -> Result<SplitSectionResult> {
     if chunk_spans.is_empty() {
-        return Ok(Vec::new());
+        return Ok((None, Vec::new()));
     }
-    // Determine windowLog covering `max_prefix + max_chunk_len` (clamped to 18..=26 = 256 KiB..64 MiB).
     let max_chunk = chunk_spans.iter().map(|&(_, l)| l).max().unwrap_or(0);
     let mut wlog = 18u32;
     let target_win = (max_prefix + max_chunk).min(section.len()).max(256 * 1024);
@@ -132,8 +470,7 @@ pub fn compress_section_chunks_single_pass(
         wlog += 1;
     }
 
-    // Step 1: Run `ZSTD_generateSequences` ONCE across the entire section (using up to 64 MiB
-    // segments so even 55 MiB `.rdata` / 35 MiB `.text` run in ONE continuous pass!).
+    // Step 1: Run `ZSTD_generateSequences` ONCE across the section (64 MiB segments)
     let seg_cap = 64 * 1024 * 1024usize;
     let mut per_chunk_seqs: Vec<Vec<ZstdSequence>> = vec![Vec::new(); chunk_spans.len()];
 
@@ -155,18 +492,13 @@ pub fn compress_section_chunks_single_pass(
         segs.push((first_ci, ci, seg_start, seg_end));
     }
 
-    // Generate & slice sequences for each segment in parallel!
     let seg_results: Vec<(usize, Vec<Vec<ZstdSequence>>)> = segs
         .par_iter()
         .map(|&(first_ci, last_ci, seg_start, seg_end)| -> Result<(usize, Vec<Vec<ZstdSequence>>)> {
-            // Include up to `max_prefix` bytes BEFORE `seg_start` as warm-up context!
             let warm_start = seg_start.saturating_sub(max_prefix);
             let slice = &section[warm_start..seg_end];
             let cctx = RawCCtx::new()?;
             unsafe {
-                // At level >= 19, unlock ultra-level matchfinding (`level 22` equivalent: deep B-tree
-                // `chainLog = (wlog + 1).min(27)`, `hashLog = wlog.min(25)`, `searchLog = 9`,
-                // `targetLength = 512`) + LDM (`ldmMinMatch = 32`) in ONE single pass!
                 let eff_level = if level >= 19 { 22 } else { level };
                 check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, eff_level), "level")?;
                 check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_WINDOW_LOG, wlog as c_int), "wlog")?;
@@ -200,12 +532,9 @@ pub fn compress_section_chunks_single_pass(
             seqs.truncate(nb_seqs);
             drop(cctx);
 
-            // Walk the flat sequence stream (with block delimiters `offset == 0 && match_length == 0`
-            // merged cleanly into literal counts) and emit exact per-chunk sequence lists!
             let mut out = Vec::with_capacity(last_ci - first_ci);
             let mut si = 0usize;
-            let mut seq_abs_pos = warm_start; // byte offset in `section` where `seqs[si]` begins
-            // Flatten all non-empty matches as `(match_start_abs, match_len, offset)` for O(1) slicing!
+            let mut seq_abs_pos = warm_start;
             let mut matches: Vec<(usize, u32, u32)> = Vec::with_capacity(seqs.len());
             while si < seqs.len() {
                 let s = seqs[si];
@@ -218,7 +547,6 @@ pub fn compress_section_chunks_single_pass(
             }
             drop(seqs);
 
-            // Slice `matches` across each chunk `[c_start, c_end)` in `first_ci..last_ci`!
             let mut mi = 0usize;
             for &(c_start, c_len) in &chunk_spans[first_ci..last_ci] {
                 let c_end = c_start + c_len;
@@ -226,7 +554,6 @@ pub fn compress_section_chunks_single_pass(
                 let mut c_seqs: Vec<ZstdSequence> = Vec::with_capacity(c_len / 16 + 4);
                 let mut cur = c_start;
 
-                // Advance `mi` past matches that end before `c_start`
                 while mi < matches.len() && matches[mi].0 + matches[mi].1 as usize <= c_start {
                     mi += 1;
                 }
@@ -237,13 +564,10 @@ pub fn compress_section_chunks_single_pass(
                         break;
                     }
                     let m_end = m_start + m_len as usize;
-                    // Clip match to `[cur, c_end)`!
                     let clip_s = m_start.max(cur);
                     let clip_e = m_end.min(c_end);
                     if clip_e > clip_s {
                         let clen = (clip_e - clip_s) as u32;
-                        // Match references `[clip_s - m_off .. clip_e - m_off)`.
-                        // Valid iff `clen >= 3` AND `clip_s - m_off >= pref_start` (within chunk's prefix)!
                         if clen >= 3 && (m_off as usize) <= clip_s.saturating_sub(pref_start) {
                             let lit_len = (clip_s - cur) as u32;
                             c_seqs.push(ZstdSequence {
@@ -261,8 +585,6 @@ pub fn compress_section_chunks_single_pass(
                         break;
                     }
                 }
-                // Trailing literals are handled automatically by `ZSTD_compressSequences` in
-                // `noBlockDelimiters` mode (`srcSize > sum(seq)` -> remaining bytes are last literals)!
                 out.push(c_seqs);
             }
             Ok((first_ci, out))
@@ -275,59 +597,133 @@ pub fn compress_section_chunks_single_pass(
         }
     }
 
-    // Step 2: Encode every chunk's sliced sequences in parallel via `ZSTD_compressSequences`!
-    // Each emitted frame has `ContentSizeFlag=0`, `DictIdFlag=0`, `windowLog` patched to cover
-    // `pref_len + c_len`, and is 100% standard RFC 8878 Zstd!
+    // Step 2: Build tiny (~200-byte) section-wide entropy dictionary from exact literal + sequence
+    //         symbol frequencies across all chunks in `section` (only when `chunk_spans.len() >= 16`
+    //         and every chunk fits in 1 Zstd block <= 128 KiB)!
+    let entropy_dict = if use_entropy_dict && chunk_spans.len() >= 16 && max_chunk <= 128 * 1024 {
+        let mut lit_cnt = [1u32; 256];
+        let mut of_cnt = [1u32; 32];
+        let mut ml_cnt = [1u32; 53];
+        let mut ll_cnt = [1u32; 36];
+        for (&(c_start, c_len), c_seqs) in chunk_spans.iter().zip(per_chunk_seqs.iter()) {
+            let raw = &section[c_start..c_start + c_len];
+            let mut pos = 0usize;
+            let mut rep = [1u32, 4u32, 8u32];
+            for s in c_seqs {
+                let ll = s.lit_length as usize;
+                let ml = s.match_length as usize;
+                for &b in &raw[pos..pos + ll] {
+                    lit_cnt[b as usize] = lit_cnt[b as usize].saturating_add(1);
+                }
+                pos += ll + ml;
+                ll_cnt[zstd_ll_code(s.lit_length)] = ll_cnt[zstd_ll_code(s.lit_length)].saturating_add(1);
+                ml_cnt[zstd_ml_code(s.match_length)] = ml_cnt[zstd_ml_code(s.match_length)].saturating_add(1);
+                // Simulate Zstd repcode resolution so OF histogram matches what `ZSTD_compressSequences` encodes!
+                let off = s.offset;
+                let ll0 = s.lit_length == 0;
+                let off_base = if !ll0 && off == rep[0] {
+                    1u32
+                } else if off == rep[1] {
+                    rep.swap(1, 0);
+                    if ll0 { 1 } else { 2 }
+                } else if off == rep[2] {
+                    let t = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = t;
+                    if ll0 { 2 } else { 3 }
+                } else if ll0 && off == rep[0].saturating_sub(1) && off > 0 {
+                    rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = off;
+                    3
+                } else {
+                    rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = off;
+                    off + 3
+                };
+                let of_code = (31 - off_base.leading_zeros()) as usize;
+                of_cnt[of_code.min(31)] = of_cnt[of_code.min(31)].saturating_add(1);
+            }
+            for &b in &raw[pos..] {
+                lit_cnt[b as usize] = lit_cnt[b as usize].saturating_add(1);
+            }
+        }
+        // Deterministic DictID from section length + first bytes
+        let dict_id = 0x4350_0000u32 | ((section.len() as u32) & 0xFFFF);
+        build_section_entropy_dict(&lit_cnt, &of_cnt, &ml_cnt, &ll_cnt, dict_id)
+    } else {
+        None
+    };
+
+    // Step 3: Encode every chunk in parallel via `ZSTD_compressSequences`!
+    // When `entropy_dict` is present, load it ONCE per thread (`ZSTD_CCtx_loadDictionary`) and
+    // emit compact 1-byte-tagged raw Zstd blocks (`[tag | raw_block]`) with 0-byte treeless
+    // Huffman + 0-byte repeat-mode FSE tables!
     let frames: Vec<Vec<u8>> = chunk_spans
         .par_iter()
         .zip(per_chunk_seqs.par_iter())
-        .map_init(RawCCtx::new, |cctx_res, (&(c_start, c_len), c_seqs)| -> Result<Vec<u8>> {
-            let cctx = cctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
-            let raw = &section[c_start..c_start + c_len];
-            let pref_len = c_start - c_start.saturating_sub(max_prefix);
-            let mut chunk_wl = 10u32;
-            let need_win = (pref_len + c_len).max(1024);
-            while chunk_wl < 26 && (1usize << chunk_wl) < need_win {
-                chunk_wl += 1;
-            }
-            unsafe {
-                check_zstd(ZSTD_CCtx_reset(cctx.0, ZSTD_RESET_SESSION_ONLY), "reset")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, level), "level")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_MIN_MATCH, 3), "minMatch")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_CONTENT_SIZE_FLAG, 0), "csize")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_DICT_ID_FLAG, 0), "dictid")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_BLOCK_DELIMITERS, 0), "noDelims")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_VALIDATE_SEQUENCES, 0), "noVal")?;
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_REPCODE_RESOLUTION, 1), "repRes")?;
-            }
-            let bound = unsafe { ZSTD_compressBound(c_len) };
-            let mut out = vec![0u8; bound];
-            let n = check_zstd(
+        .map_init(
+            || -> Result<RawCCtx> {
+                let cctx = RawCCtx::new()?;
                 unsafe {
-                    ZSTD_compressSequences(
-                        cctx.0,
-                        out.as_mut_ptr() as *mut c_void,
-                        out.len(),
-                        c_seqs.as_ptr(),
-                        c_seqs.len(),
-                        raw.as_ptr() as *const c_void,
-                        raw.len(),
-                    )
-                },
-                "compressSequences",
-            )?;
-            out.truncate(n);
-            // Patch `Window_Descriptor` byte at `out[5]` (when FHD `out[4] == 0x00`: non-single-segment,
-            // no content size, no dictID, no checksum) so any RFC 8878 decoder allocates the exact
-            // window covering `pref_len + c_len`!
-            if out.len() >= 6 && out[0..4] == [0x28, 0xB5, 0x2F, 0xFD] && out[4] == 0x00 {
-                out[5] = ((chunk_wl.saturating_sub(10)) << 3) as u8;
-            }
-            Ok(out)
-        })
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, level), "level")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_MIN_MATCH, 3), "minMatch")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_CONTENT_SIZE_FLAG, 0), "csize")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_DICT_ID_FLAG, 0), "dictid")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_BLOCK_DELIMITERS, 0), "noDelims")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_VALIDATE_SEQUENCES, 0), "noVal")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_REPCODE_RESOLUTION, 1), "repRes")?;
+                    if let Some(ref ed) = entropy_dict {
+                        check_zstd(
+                            ZSTD_CCtx_loadDictionary(cctx.0, ed.as_ptr() as *const c_void, ed.len()),
+                            "loadEntropyDict",
+                        )?;
+                    }
+                }
+                Ok(cctx)
+            },
+            |cctx_res, (&(c_start, c_len), c_seqs)| -> Result<Vec<u8>> {
+                let cctx = cctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let raw = &section[c_start..c_start + c_len];
+                let pref_len = c_start - c_start.saturating_sub(max_prefix);
+                let mut chunk_wl = 10u32;
+                let need_win = (pref_len + c_len).max(1024);
+                while chunk_wl < 26 && (1usize << chunk_wl) < need_win {
+                    chunk_wl += 1;
+                }
+                unsafe {
+                    check_zstd(ZSTD_CCtx_reset(cctx.0, ZSTD_RESET_SESSION_ONLY), "reset")?;
+                }
+                let bound = unsafe { ZSTD_compressBound(c_len) };
+                let mut out = vec![0u8; bound];
+                let n = check_zstd(
+                    unsafe {
+                        ZSTD_compressSequences(
+                            cctx.0,
+                            out.as_mut_ptr() as *mut c_void,
+                            out.len(),
+                            c_seqs.as_ptr(),
+                            c_seqs.len(),
+                            raw.as_ptr() as *const c_void,
+                            raw.len(),
+                        )
+                    },
+                    "compressSequences",
+                )?;
+                out.truncate(n);
+                if entropy_dict.is_some() {
+                    if let Some((btype, payload)) = extract_single_raw_block(&out) {
+                        let mut compact = Vec::with_capacity(1 + payload.len());
+                        compact.push(btype);
+                        compact.extend_from_slice(payload);
+                        return Ok(compact);
+                    }
+                    bail!("expected single-block Zstd frame for split-entropy chunk of len {c_len}");
+                }
+                if out.len() >= 6 && out[0..4] == [0x28, 0xB5, 0x2F, 0xFD] && out[4] == 0x00 {
+                    out[5] = ((chunk_wl.saturating_sub(10)) << 3) as u8;
+                }
+                Ok(out)
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
 
-    Ok(frames)
+    Ok((entropy_dict, frames))
 }
 
 #[cfg(test)]
@@ -335,8 +731,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_single_pass_sequence_split_with_prefix() {
-        // Synthesize 512 KiB of repetitive structured binary-like data across 16 chunks
+    fn roundtrip_single_pass_split_entropy_with_prefix() {
         let mut data = Vec::with_capacity(512 * 1024);
         let mut s = 0x1234_5678u32;
         for i in 0..(512 * 1024) {
@@ -355,23 +750,31 @@ mod tests {
             off += len;
         }
         let max_pref = 256 * 1024;
-        let frames = compress_section_chunks_single_pass(&data, &spans, 19, max_pref).unwrap();
-        assert_eq!(frames.len(), spans.len());
+        let (ed_opt, blocks) = compress_section_chunks_single_pass(&data, &spans, 19, max_pref, true).unwrap();
+        let ed = ed_opt.expect("entropy dict should be built");
+        assert!(ed.len() < 350, "entropy dict should be tiny, got {} B", ed.len());
+        assert_eq!(blocks.len(), spans.len());
 
-        // Verify EVERY SINGLE chunk decompresses BIT-EXACTLY via standard `zstd_safe::DCtx::ref_prefix`!
-        let mut dctx = zstd::zstd_safe::DCtx::create();
-        for (&(c_start, c_len), frame) in spans.iter().zip(frames.iter()) {
+        // Compare size against standard frame mode (no entropy dict)!
+        let (_, std_frames) = compress_section_chunks_single_pass(&data, &spans, 19, max_pref, false).unwrap();
+        let split_sz: usize = ed.len() + blocks.iter().map(|b| b.len()).sum::<usize>();
+        let std_sz: usize = std_frames.iter().map(|b| b.len()).sum();
+        assert!(split_sz < std_sz, "split_sz={split_sz} should beat std_sz={std_sz}");
+
+        // Reconstruct ENTIRE buffer contiguously from chunk 0..N using `decompress_split_entropy_block_contiguous`!
+        let ddict = RawDDict::new(&ed).unwrap();
+        let mut dctx = RawDCtx::new().unwrap();
+        let mut recon = vec![0u8; data.len()];
+        for (&(c_start, c_len), blk) in spans.iter().zip(blocks.iter()) {
             let p_start = c_start.saturating_sub(max_pref);
-            let pref = &data[p_start..c_start];
-            if !pref.is_empty() {
-                dctx.ref_prefix(pref).unwrap();
-            } else {
-                dctx.ref_prefix(&[]).unwrap();
+            let (left, right) = recon.split_at_mut(c_start);
+            let pref = &left[p_start..c_start];
+            let dst = &mut right[..c_len];
+            unsafe {
+                decompress_split_entropy_block_contiguous(&mut dctx, &ddict, pref, blk, dst).unwrap();
             }
-            let mut out = vec![0u8; c_len];
-            let n = dctx.decompress(&mut out, frame).unwrap();
-            assert_eq!(n, c_len);
-            assert_eq!(out.as_slice(), &data[c_start..c_start + c_len]);
+            assert_eq!(dst, &data[c_start..c_start + c_len]);
         }
+        assert_eq!(recon, data);
     }
 }

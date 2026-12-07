@@ -17,7 +17,9 @@ use crate::elf_canon::{
     try_canonicalize_elf_with_opts,
 };
 use crate::format::*;
-use crate::seq_split::compress_section_chunks_single_pass;
+use crate::seq_split::{
+    compress_section_chunks_single_pass, decompress_split_entropy_block_contiguous, RawDCtx, RawDDict,
+};
 use crate::source::{batch_spans, coalesce_ranges, FileRangeSource, HttpRangeSource, RangeSource};
 use crate::tensor_canon::{
     bf16_exp_plane_decode, bf16_exp_plane_encode, bf16_ordered_sub_decode, bf16_ordered_sub_encode,
@@ -522,7 +524,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     type PlannedChunk = (u64, u32, [u8; 32], u8, u8, BlockPrefixRef, Option<Vec<u8>>);
     type SeqSplitSection = (usize, usize, Vec<(usize, usize)>);
     type SeqSplitJob = (usize, usize, usize, Vec<(usize, usize)>);
-    type SeqSplitOut = (usize, usize, Vec<(usize, usize)>, Vec<Vec<u8>>);
+    type SeqSplitOut = (usize, usize, Vec<(usize, usize)>, Option<Vec<u8>>, Vec<Vec<u8>>);
 
     struct FilePlan {
         blake3: [u8; 32],
@@ -1048,21 +1050,35 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                 .as_ref()
                 .and_then(|p| p.canon_body.as_deref())
                 .context("missing canon_body for seq_split")?;
-            let frames = compress_section_chunks_single_pass(
+            let (ed_opt, frames) = compress_section_chunks_single_pass(
                 &body[s..end],
                 &ranges,
                 opts.level,
                 SEQ_SPLIT_PREFIX_BYTES,
+                true,
             )?;
-            Ok((ei, s, ranges, frames))
+            Ok((ei, s, ranges, ed_opt, frames))
         })
         .collect::<Result<Vec<_>>>()?;
-    for (ei, s, ranges, frames) in sec_frames {
+    let mut any_split_entropy = false;
+    for (ei, s, ranges, ed_opt, frames) in sec_frames {
+        // Assign a tiny (~200 B) section entropy dict ID (`1..=255`) when available
+        let mut ed_id = 0u8;
+        if let Some(ed) = ed_opt {
+            if dicts.len() < 255 {
+                dicts.push(ed);
+                ed_id = dicts.len() as u8;
+            }
+        }
         for (&(ro, len), frame) in ranges.iter().zip(frames) {
             let off = (s + ro) as u64;
             if let Some(&bi) = blk_by_pos.get(&(ei as u32, off, len as u32)) {
                 if !seq_split_done[bi] {
                     comp_blocks[bi] = frame;
+                    if ed_id > 0 {
+                        block_ranges[bi].3 = ed_id;
+                        any_split_entropy = true;
+                    }
                     seq_split_done[bi] = true;
                 }
             }
@@ -1251,6 +1267,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         version: VERSION,
         flags: FLAG_COMPACT_META
             | (if short_chunk_hash { FLAG_SHORT_CHUNK_HASH } else { 0 })
+            | (if any_split_entropy { FLAG_SPLIT_ENTROPY } else { 0 })
             | (if use_cdc { FLAG_CDC } else { 0 })
             | (if signed { FLAG_SIGNED } else { 0 })
             | (if any_canon_elf { FLAG_ELF_CANON } else { 0 })
@@ -1737,6 +1754,16 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
     let ddicts = prepare_ddicts(&arch.manifest);
     let has_pref = arch.hdr.has_stripe_prefix();
     let short_ch = arch.hdr.has_short_chunk_hash();
+    let has_split_ent = arch.hdr.has_split_entropy();
+    let raw_ddicts: Vec<RawDDict> = if has_split_ent {
+        arch.manifest
+            .dicts
+            .iter()
+            .map(|d| RawDDict::new(d))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
 
     // Fast path for stripe-prefixed archives (`--dict-chunks`):
     // Stream stripe-prefixed entries ONE ENTRY AT A TIME directly into an in-memory buffer with
@@ -1942,18 +1969,38 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                 bail!("unexpected staged size on {}", e.rel);
             }
 
-            // 2a. Decode entry-owned independent blocks (stripe 0) in parallel
+            // 2a. Decode entry-owned independent blocks (stripe 0 / chunk 0) in parallel
             if let Some(indep_bis) = entry_indep.get(&ei) {
                 let decoded: Vec<(usize, Vec<u8>)> = indep_bis
                     .par_iter()
-                    .map(|&bi| -> Result<(usize, Vec<u8>)> {
+                    .map_init(RawDCtx::new, |rdctx_res, &bi| -> Result<(usize, Vec<u8>)> {
                         let blk = arch.blocks[bi];
                         let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
-                        let mut raw = zstd_decompress_block(
-                            &comp,
-                            blk.raw_size as usize,
-                            ddict_for_block(&arch.manifest, &ddicts, bi),
-                        )?;
+                        let did = if bi < arch.manifest.block_dicts.len() {
+                            arch.manifest.block_dicts[bi] as usize
+                        } else {
+                            0
+                        };
+                        let mut raw = if has_split_ent && did > 0 {
+                            let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                            let mut out = vec![0u8; blk.raw_size as usize];
+                            unsafe {
+                                decompress_split_entropy_block_contiguous(
+                                    rdctx,
+                                    &raw_ddicts[did - 1],
+                                    &[],
+                                    &comp,
+                                    &mut out,
+                                )?;
+                            }
+                            out
+                        } else {
+                            zstd_decompress_block(
+                                &comp,
+                                blk.raw_size as usize,
+                                ddict_for_block(&arch.manifest, &ddicts, bi),
+                            )?
+                        };
                         for &cid in &block_chunks[bi] {
                             let cm = &arch.manifest.chunks[cid];
                             let s = cm.block_off as usize;
@@ -2008,9 +2055,73 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                 // (safe: `pref_slice` is strictly `< dst_off` and `dctx.ref_prefix(&[])` clears the
                 // borrow immediately before mutating `buf`!).
                 let mut fast_dctx = zstd::zstd_safe::DCtx::create();
+                let mut split_dctx = if has_split_ent { Some(RawDCtx::new()?) } else { None };
                 for ((poff, plen), mut bis) in stripes {
                     bis.sort_unstable();
                     if bis.len() <= 2 {
+                        // Fast zero-copy direct-into-`buf` path for 1-block split-entropy chunks!
+                        let can_direct_split = has_split_ent
+                            && bis.len() == 1
+                            && {
+                                let bi = bis[0];
+                                let did = if bi < arch.manifest.block_dicts.len() { arch.manifest.block_dicts[bi] } else { 0 };
+                                did > 0 && block_chunks[bi].len() == 1
+                            };
+                        if can_direct_split {
+                            let bi = bis[0];
+                            let blk = arch.blocks[bi];
+                            let cid = block_chunks[bi][0];
+                            let cm = &arch.manifest.chunks[cid];
+                            let did = arch.manifest.block_dicts[bi] as usize;
+                            let comp_owned: Vec<u8>;
+                            let comp: &[u8] = if let Some(ref ec) = entry_comp {
+                                let ro = (blk.file_off - min_off) as usize;
+                                &ec[ro..ro + blk.comp_size as usize]
+                            } else {
+                                comp_owned = src.read_range(blk.file_off, blk.comp_size as usize)?;
+                                &comp_owned
+                            };
+                            let dst_off = (poff as usize) + (plen as usize);
+                            if dst_off + (blk.raw_size as usize) <= buf.len()
+                                && cm.block_off == 0
+                                && cm.len as u64 == blk.raw_size
+                            {
+                                let (left, right) = buf.split_at_mut(dst_off);
+                                let pref = &left[poff as usize..dst_off];
+                                let dst = &mut right[..blk.raw_size as usize];
+                                unsafe {
+                                    decompress_split_entropy_block_contiguous(
+                                        split_dctx.as_mut().unwrap(),
+                                        &raw_ddicts[did - 1],
+                                        pref,
+                                        comp,
+                                        dst,
+                                    )?;
+                                }
+                                apply_chunk_xform(dst, cm.xform, false);
+                                if !chunk_hash_matches(blake3::hash(dst).as_bytes(), &cm.blake3, short_ch) {
+                                    bail!("chunk {cid} BLAKE3 mismatch in split-entropy block {bi}");
+                                }
+                                // Copy to any additional deduplicated targets (if chunk appears >1 time)
+                                for w in &chunk_writes[cid] {
+                                    if !w.is_sideband && w.file_idx == ei {
+                                        let o = w.file_off as usize;
+                                        if o != dst_off {
+                                            buf.copy_within(dst_off..dst_off + cm.len as usize, o);
+                                        }
+                                    } else if !w.is_sideband {
+                                        let f = match extra_fds.entry(w.file_idx) {
+                                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                            std::collections::hash_map::Entry::Vacant(v) => {
+                                                v.insert(OpenOptions::new().write(true).open(&file_paths[w.file_idx])?)
+                                            }
+                                        };
+                                        file_write_all_at(f, &buf[dst_off..dst_off + cm.len as usize], w.file_off)?;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         let mut decoded: Vec<(usize, Vec<u8>)> = Vec::with_capacity(bis.len());
                         {
                             // SAFETY: `buf` is not mutated inside this scope; we clear `fast_dctx`'s
@@ -2672,13 +2783,44 @@ pub fn sync_from_source(
             }
         }
 
-        indep_bids.par_iter().try_for_each(|&bid| -> Result<()> {
+        let has_split_ent = arch.hdr.has_split_entropy();
+        let raw_ddicts: Vec<RawDDict> = if has_split_ent {
+            arch.manifest
+                .dicts
+                .iter()
+                .map(|d| RawDDict::new(d))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        indep_bids.par_iter().try_for_each_init(RawDCtx::new, |rdctx_res, &bid| -> Result<()> {
             let blk = arch.blocks[bid as usize];
-            let mut raw = zstd_decompress_block(
-                &comp_map[&bid],
-                blk.raw_size as usize,
-                ddict_for_block(&arch.manifest, &ddicts, bid as usize),
-            )?;
+            let did = if (bid as usize) < arch.manifest.block_dicts.len() {
+                arch.manifest.block_dicts[bid as usize] as usize
+            } else {
+                0
+            };
+            let mut raw = if has_split_ent && did > 0 {
+                let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mut out = vec![0u8; blk.raw_size as usize];
+                unsafe {
+                    decompress_split_entropy_block_contiguous(
+                        rdctx,
+                        &raw_ddicts[did - 1],
+                        &[],
+                        &comp_map[&bid],
+                        &mut out,
+                    )?;
+                }
+                out
+            } else {
+                zstd_decompress_block(
+                    &comp_map[&bid],
+                    blk.raw_size as usize,
+                    ddict_for_block(&arch.manifest, &ddicts, bid as usize),
+                )?
+            };
             let mut multi_fds: HashMap<(usize, bool), File> = HashMap::new();
             for &cid in &needed_blocks_map[&bid] {
                 let cm = &arch.manifest.chunks[cid];
@@ -2722,10 +2864,71 @@ pub fn sync_from_source(
             let mut entry_buf = fs::read(&file_paths[eidx as usize])?;
             let mut extra_fds: HashMap<(usize, bool), File> = HashMap::new();
             let mut fast_dctx = zstd::zstd_safe::DCtx::create();
+            let mut split_dctx = if has_split_ent { Some(RawDCtx::new()?) } else { None };
             let mut scratch = Vec::new();
             for ((poff, plen), bids) in stripes {
                 if (poff as usize).saturating_add(plen as usize) > entry_buf.len() {
                     bail!("synced stripe prefix out of bounds");
+                }
+                if has_split_ent && bids.len() == 1 {
+                    let bid = bids[0];
+                    let did = if (bid as usize) < arch.manifest.block_dicts.len() {
+                        arch.manifest.block_dicts[bid as usize] as usize
+                    } else {
+                        0
+                    };
+                    if did > 0 {
+                        let blk = arch.blocks[bid as usize];
+                        let dst_off = (poff as usize) + (plen as usize);
+                        if dst_off + (blk.raw_size as usize) <= entry_buf.len() {
+                            {
+                                let (left, right) = entry_buf.split_at_mut(dst_off);
+                                let pref = &left[poff as usize..dst_off];
+                                let dst = &mut right[..blk.raw_size as usize];
+                                unsafe {
+                                    decompress_split_entropy_block_contiguous(
+                                        split_dctx.as_mut().unwrap(),
+                                        &raw_ddicts[did - 1],
+                                        pref,
+                                        &comp_map[&bid],
+                                        dst,
+                                    )?;
+                                }
+                                for &cid in &needed_blocks_map[&bid] {
+                                    let cm = &arch.manifest.chunks[cid];
+                                    let s = cm.block_off as usize;
+                                    let slice = &mut dst[s..s + cm.len as usize];
+                                    apply_chunk_xform(slice, cm.xform, false);
+                                    if !chunk_hash_matches(blake3::hash(slice).as_bytes(), &cm.blake3, short_ch) {
+                                        bail!("synced split-entropy chunk {cid} BLAKE3 mismatch");
+                                    }
+                                }
+                            }
+                            for &cid in &needed_blocks_map[&bid] {
+                                let cm = &arch.manifest.chunks[cid];
+                                let s = cm.block_off as usize;
+                                for w in &chunk_writes[cid] {
+                                    if !w.is_sideband && w.file_idx == eidx as usize {
+                                        let o = w.file_off as usize;
+                                        if o != dst_off + s {
+                                            entry_buf.copy_within(dst_off + s..dst_off + s + cm.len as usize, o);
+                                        }
+                                    } else {
+                                        let key = (w.file_idx, w.is_sideband);
+                                        let f = match extra_fds.entry(key) {
+                                            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                                            std::collections::hash_map::Entry::Vacant(v) => {
+                                                let tp = if w.is_sideband { sideband_tmp_path(&file_paths[w.file_idx]) } else { file_paths[w.file_idx].clone() };
+                                                v.insert(OpenOptions::new().write(true).open(tp)?)
+                                            }
+                                        };
+                                        file_write_all_at(f, &entry_buf[dst_off + s..dst_off + s + cm.len as usize], w.file_off)?;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let mut decoded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(bids.len());
                 {
@@ -3762,12 +3965,42 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                 indep.push(bi);
             }
         }
+        let has_split_ent = arch.hdr.has_split_entropy();
+        let raw_ddicts: Vec<RawDDict> = if has_split_ent {
+            arch.manifest
+                .dicts
+                .iter()
+                .map(|d| RawDDict::new(d))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let decoded_indep: Vec<(usize, Vec<u8>)> = indep
             .par_iter()
-            .map(|&bi| -> Result<(usize, Vec<u8>)> {
+            .map_init(RawDCtx::new, |rdctx_res, &bi| -> Result<(usize, Vec<u8>)> {
                 let blk = arch.blocks[bi];
                 let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
-                let mut raw = zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?;
+                let did = if bi < arch.manifest.block_dicts.len() {
+                    arch.manifest.block_dicts[bi] as usize
+                } else {
+                    0
+                };
+                let mut raw = if has_split_ent && did > 0 {
+                    let rdctx = rdctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let mut out = vec![0u8; blk.raw_size as usize];
+                    unsafe {
+                        decompress_split_entropy_block_contiguous(
+                            rdctx,
+                            &raw_ddicts[did - 1],
+                            &[],
+                            &comp,
+                            &mut out,
+                        )?;
+                    }
+                    out
+                } else {
+                    zstd_decompress_block(&comp, blk.raw_size as usize, ddict_for_block(&arch.manifest, &ddicts, bi))?
+                };
                 for &cid in &block_chunks[bi] {
                     let cm = &arch.manifest.chunks[cid];
                     let s = cm.block_off as usize;
@@ -3796,7 +4029,60 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
         }
         let mut stripes: Vec<((u32, u64, u32), Vec<usize>)> = by_stripe.into_iter().collect();
         stripes.sort_by_key(|&((ei, po, pl), _)| (ei, po, pl));
+        let mut split_dctx = if has_split_ent { Some(RawDCtx::new()?) } else { None };
         for ((ei, po, pl), bis) in stripes {
+            if has_split_ent && bis.len() == 1 {
+                let bi = bis[0];
+                let did = if bi < arch.manifest.block_dicts.len() {
+                    arch.manifest.block_dicts[bi] as usize
+                } else {
+                    0
+                };
+                if did > 0 {
+                    let blk = arch.blocks[bi];
+                    let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
+                    let dst_off = (po as usize) + (pl as usize);
+                    let buf = entry_bufs.get_mut(&ei).context("missing verify entry_buf")?;
+                    if dst_off + (blk.raw_size as usize) <= buf.len() {
+                        let (left, right) = buf.split_at_mut(dst_off);
+                        let pref = &left[po as usize..dst_off];
+                        let dst = &mut right[..blk.raw_size as usize];
+                        unsafe {
+                            decompress_split_entropy_block_contiguous(
+                                split_dctx.as_mut().unwrap(),
+                                &raw_ddicts[did - 1],
+                                pref,
+                                &comp,
+                                dst,
+                            )?;
+                        }
+                        for &cid in &block_chunks[bi] {
+                            let cm = &arch.manifest.chunks[cid];
+                            let s = cm.block_off as usize;
+                            let slice = &mut dst[s..s + cm.len as usize];
+                            apply_chunk_xform(slice, cm.xform, false);
+                            if !chunk_hash_matches(blake3::hash(slice).as_bytes(), &cm.blake3, short_ch) {
+                                bail!("stripe chunk {cid} BLAKE3 mismatch");
+                            }
+                        }
+                        for &cid in &block_chunks[bi] {
+                            if let Some(places) = chunk_to_entry_off.get(&cid) {
+                                let cm = &arch.manifest.chunks[cid];
+                                let s = cm.block_off as usize;
+                                let sl = entry_bufs[&ei][dst_off + s..dst_off + s + cm.len as usize].to_vec();
+                                for &(e2, eoff) in places {
+                                    if e2 != ei || eoff != dst_off + s {
+                                        if let Some(b2) = entry_bufs.get_mut(&e2) {
+                                            b2[eoff..eoff + sl.len()].copy_from_slice(&sl);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             let pref = entry_bufs[&ei][po as usize..po as usize + pl as usize].to_vec();
             let decoded: Vec<(usize, Vec<u8>)> = bis
                 .par_iter()

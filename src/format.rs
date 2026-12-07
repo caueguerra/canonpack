@@ -41,6 +41,10 @@ pub const FLAG_COMPACT_META: u32 = 1 << 7;
 /// Store 128-bit (16-byte) BLAKE3-128 chunk digests in compact manifest (half the incompressible hash slab!)
 /// while preserving full 256-bit whole-file BLAKE3 verification on every extracted/synced file.
 pub const FLAG_SHORT_CHUNK_HASH: u32 = 1 << 8;
+/// Split-Entropy Hybrid Blocks: blocks with `dict_id > 0` inside a `FLAG_STRIPE_PREFIX` archive
+/// combine `manifest.dicts[dict_id - 1]` (a tiny ~200-byte section entropy dictionary) with the
+/// block's predecessor prefix `block_prefixes[bi]` using compact 1-byte-tagged raw Zstd blocks!
+pub const FLAG_SPLIT_ENTROPY: u32 = 1 << 9;
 
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
@@ -155,6 +159,10 @@ impl Header {
 
     pub fn has_short_chunk_hash(&self) -> bool {
         (self.flags & FLAG_SHORT_CHUNK_HASH) != 0
+    }
+
+    pub fn has_split_entropy(&self) -> bool {
+        (self.flags & FLAG_SPLIT_ENTROPY) != 0
     }
 }
 
