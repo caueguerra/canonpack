@@ -30,38 +30,38 @@ Content-defined chunking tools (`casync`, `desync`, OCI `zstd:chunked`) work wel
 
 ### 1. Stripped Arch Linux packages vs. `desync` (`casync`) and `zstd --patch-from`
 
-Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Native Linux x86-64 CI results (`AMD EPYC 9V74`, 2 vCPU) are checked into [`benchmarks/data/linux_x86_64_rtt40.json`](benchmarks/data/linux_x86_64_rtt40.json).
+Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Raw `v0.6.0` results are checked into [`benchmarks/data/repro_v0_6_0_rtt40.json`](benchmarks/data/repro_v0_6_0_rtt40.json) (prior `v0.5.0` Linux x86-64 CI run in [`benchmarks/data/linux_x86_64_rtt40.json`](benchmarks/data/linux_x86_64_rtt40.json)).
 
 | Package transition | Official `.pkg.tar.zst` | `canonpack` full `.cpk` | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | `canonpack` multi-range HTTP `sync` | `canonpack diff`/`apply` (`-l9` / `-l19`) |
 |---|---:|---:|---:|---:|---:|---:|
-| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | **43.26 MB** (-0.5%) | 57.21 MB (6,780 reqs, 75.7 s) | 21.09 MB | **7.65 MB** (-82.4%, 6 reqs, 1.42 s) | **3.86 MB** (-91.1%) / **3.08 MB** (-92.9%) |
-| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | **43.26 MB** (-0.5%) | 57.40 MB (6,815 reqs, 75.9 s) | 21.93 MB | **8.77 MB** (-79.8%, 7 reqs, 1.45 s) | **4.12 MB** (-90.5%) / **3.20 MB** (-92.6%) |
-| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **16.92 MB** (-0.9%) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **2.53 MB** (-85.2%, 3 reqs, 0.61 s) | **0.89 MB** (-94.8%) / **0.73 MB** (-95.7%) |
-| `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 87.98 MB | — (raw CDC: 96.4 MB) | 58.23 MB | 77.93 MB (-7.0%; see notes below) | **26.35 MB** (-68.6%) / **19.07 MB** (-77.3%) |
+| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | **37.76 MB** (-13.1%) | 57.21 MB (6,780 reqs, 75.7 s) | 21.09 MB | **6.11 MB** (-85.9%, 6 reqs, 1.23 s) | **2.00 MB** (-95.4%) / **1.60 MB** (-96.3%) |
+| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | **37.76 MB** (-13.1%) | 57.40 MB (6,815 reqs, 75.9 s) | 21.93 MB | **7.15 MB** (-83.5%, 7 reqs, 1.16 s) | **2.12 MB** (-95.1%) / **1.71 MB** (-96.1%) |
+| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.78 MB** (-13.5%) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.66 MB** (-90.3%, 3 reqs, 0.52 s) | **0.32 MB** (-98.1%) / **0.25 MB** (-98.5%) |
+| `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 86.95 MB | — (raw CDC: 96.4 MB) | 58.23 MB | 74.90 MB (-10.7%; see notes below) | **22.69 MB** (-72.9%) / **16.22 MB** (-80.7%) |
 
-- On `llvm-libs` and `nodejs`, the same single static `.cpk` file matches `.pkg.tar.zst` on first-install size (`43.26` vs `43.46 MB`; `16.92` vs `17.08 MB`) and extraction speed (`154 ms` vs `177 ms` on `llvm-libs`, `81 ms` vs `95 ms` on `nodejs`, including Ed25519 + BLAKE3 + `--atomic`), while cutting incremental HTTP updates by 80–85%.
-- RFC 9110 `multipart/byteranges` batches `llvm-libs` from `242 → 6` HTTP requests, with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
-- On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (operating directly on installed trees without cached tarballs) reduces the update to `19.07 MB` (-77.3%).
+- On `llvm-libs` and `nodejs`, the same single static `.cpk` file now **beats `.pkg.tar.zst` on first-install size by 13.1–13.5%** (`37.76` vs `43.46 MB`; `14.78` vs `17.08 MB`, extracting in `314 ms` / `134 ms` with BLAKE3 + `--atomic`), while cutting incremental HTTP updates by **86–90%**.
+- RFC 9110 `multipart/byteranges` batches `llvm-libs` from `239 → 6` HTTP requests, with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
+- On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (operating directly on installed trees without cached tarballs) reduces the update to **`16.22 MB` (-80.7%)**.
 
-### 2. Order-invariant function chunking (`--fn-order` / `OFS1`) on LTO / Rust CGU builds
+### 2. Order-invariant function & unwind chunking (`--fn-order` / `OFS2`) on LTO / Rust CGU builds
 
-ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function layout across releases, breaking linear CDC even after address canonicalization. `--fn-order` extracts function spans from `.eh_frame` FDEs (ELF64) or `.pdata` (PE32+), deduplicates and lexicographically sorts them before 2-tier function-aligned chunking, and appends a compact permutation table (`OFS1`). Measured on Arch `rust 1.99.0 → 1.99.1`:
+ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function layout across releases, breaking linear CDC even after address canonicalization. `--fn-order` extracts function spans from `.eh_frame` FDEs (ELF64) or `.pdata` (PE32+), deduplicates and lexicographically sorts functions, FDEs, and `.gcc_except_table` LSDAs before 2-tier function-aligned chunking, and appends a compact permutation table (`OFS2`). Measured on Arch `rust 1.99.0 → 1.99.1`:
 
-| Binary (`1.99.0 → 1.99.1`) | Raw | `zstd -19` | Raw FastCDC 16K | Linear `ECX3` sync | `--fn-order` (`OFS1`) full / sync |
+| Binary (`1.99.0 → 1.99.1`) | Raw | `zstd -19` | Raw FastCDC 16K | Linear `ECX3` sync | `--fn-order` (`OFS2`) full / sync |
 |---|---:|---:|---:|---:|---:|
-| `cargo` (34,913 funcs, 98.6% exact) | 26.7 MB | 7.89 MB | 9.36 MB (+18.7%) | 5.25 MB (-33.5%) | **7.97 MB** (55 ms) / **2.91 MB** (-63.1%, 4 reqs) |
-| `clippy-driver` (14,000 funcs, 99.1% exact) | 12.3 MB | 3.31 MB | 3.77 MB (+13.7%) | 1.99 MB (-40.1%) | **3.18 MB** (32 ms) / **1.27 MB** (-61.5%, 3 reqs) |
-| `rustdoc` (10,830 funcs, 97.3% exact) | 11.4 MB | 4.31 MB | 3.27 MB (-24.3%) | 1.91 MB (-55.8%) | **4.32 MB** (29 ms) / **1.08 MB** (-75.0%, 3 reqs) |
-| `librustc_driver.so` (173,574 funcs, 80.6% exact) | 97.8 MB | 29.21 MB | 35.46 MB (+21.4%) | 22.92 MB (-21.5%) | **28.26 MB** (150 ms) / **17.13 MB** (-41.4%, 12 reqs) |
+| `cargo` (34,913 funcs, 98.6% exact) | 26.7 MB | 7.89 MB | 9.36 MB (+18.7%) | 5.25 MB (-33.5%) | **6.41 MB** (-18.8%, 74 ms) / **2.13 MB** (-73.0%) |
+| `clippy-driver` (14,000 funcs, 99.1% exact) | 12.3 MB | 3.31 MB | 3.77 MB (+13.7%) | 1.99 MB (-40.1%) | **2.76 MB** (-16.6%, 44 ms) / **0.98 MB** (-70.4%) |
+| `rustdoc` (10,830 funcs, 97.3% exact) | 11.4 MB | 4.31 MB | 3.27 MB (-24.3%) | 1.91 MB (-55.8%) | **3.90 MB** (-9.5%, 47 ms) / **0.73 MB** (-83.1%) |
+| `librustc_driver.so` (173,574 funcs, 80.6% exact) | 97.8 MB | 29.21 MB | 35.46 MB (+21.4%) | 22.92 MB (-21.5%) | **22.73 MB** (-22.2%, 227 ms) / **14.68 MB** (-49.7%) |
 
 ### 3. Cross-platform binaries, OCI images, and BF16 `.safetensors`
 
 | Workload (100% SHA-256 bit-exact) | Baseline | Intermediate baseline | `canonpack` full | `canonpack` update (`sync` / `diff`) |
 |---|---:|---:|---:|---:|
-| `Node.js 22.14 → 22.15` Linux ARM64 (unstripped, 118.3 MB) | `zstd -19`: 30.50 MB | Raw FastCDC: 24–25 MB | 31.40 MB | `sync` **13.96 MB** (-54.2%) / `diff -l19` **7.53 MB** (-75.3%) |
-| `Node.js 22.14 → 22.15` macOS ARM64 (Mach-O, 109.4 MB) | `zstd -19`: 25.77 MB | Raw FastCDC: ~23 MB | 26.78 MB | `sync` **10.84 MB** (-57.9%) / `diff -l19` **7.50 MB** (-70.9%) |
-| `Node.js 22.14 → 22.15` Windows x86-64 (`node.exe`, 84.5 MB) | `zstd -19`: 24.08 MB | Raw FastCDC: 17.02 MB | 25.00 MB | `sync` **13.47 MB** (-44.1%) / `diff -l19` **6.89 MB** (-71.4%) |
-| OCI `node:22.14 → 22.15-bookworm-slim` (224.2 MB, 6,152 files) | `tar.gz`: 76.35 MB | `zstd:chunked`: 33.53 MB | 57.69 MB | `sync` **18.41 MB** (-75.9%, 8 reqs, 6,084 reflinks) / `diff -l9` **9.36 MB** |
+| `Node.js 22.14 → 22.15` Linux ARM64 (unstripped, 118.3 MB) | `zstd -19`: 30.50 MB | Raw FastCDC: 24–25 MB | **27.61 MB** (-9.5%) | `sync` **11.37 MB** (-62.7%) / `diff -l19` **5.65 MB** (-81.5%) |
+| `Node.js 22.14 → 22.15` macOS ARM64 (Mach-O, 109.4 MB) | `zstd -19`: 25.77 MB | Raw FastCDC: ~23 MB | **21.98 MB** (-14.7%) | `sync` **6.77 MB** (-73.7%) / `diff -l19` **4.64 MB** (-82.0%) |
+| `Node.js 22.14 → 22.15` Windows x86-64 (`node.exe`, 84.5 MB) | `zstd -19`: 24.08 MB | Raw FastCDC: 17.02 MB | **22.00 MB** (-8.6%) | `sync` **11.47 MB** (-52.4%) / `diff -l19` **5.94 MB** (-75.3%) |
+| OCI `node:22.14 → 22.15-bookworm-slim` (224.2 MB, 6,152 files) | `tar.gz`: 76.35 MB | `zstd:chunked`: 33.53 MB | 57.89 MB | `sync` **13.83 MB** (-81.9%) / `diff -l9` **7.54 MB** (-90.1%) |
 | HuggingFace `SmolLM2-135M` BF16 Base → Instruct (269.06 MB) | Raw: 269.06 MB | `zstd --patch-from`: 208.54 MB (0% delta) | **186.96 MB** (-30.5%, 1.52 GB/s) | `diff` **138.05 MB** (-48.7% vs raw, 849 MB/s apply) |
 | `.NET 8.0.400 → 8.0.401` SDK (579.2 MB, 4,631 files) | `tar.zst -19`: 153.40 MB | — | **135.32 MB** (0.41 s, 2.4× faster) | `sync` **14.34 MB** (-90.6%, 19 reqs) / `diff` **1.61 MB** (-98.9%) |
 
