@@ -85,12 +85,16 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Pack universal multi-platform canonpack.cpk (all 4 OS/arch in 1 static file!)
+      - name: Pack & Ed25519-sign universal multi-platform canonpack.cpk
+        env:
+          CANONPACK_SIGN_KEY_B64: ${{ secrets.CANONPACK_SIGN_KEY_B64 }}
         run: |
+          set -euo pipefail
           chmod +x artifacts/canonpack-linux-x86_64-musl
           mkdir -p universal/linux-x86_64 universal/linux-aarch64 universal/darwin-arm64 universal/windows-x86_64
           cp artifacts/canonpack-linux-x86_64-musl universal/linux-x86_64/canonpack
@@ -98,14 +102,23 @@ jobs:
           cp artifacts/canonpack-darwin-arm64 universal/darwin-arm64/canonpack
           cp artifacts/canonpack-windows-x86_64.exe universal/windows-x86_64/canonpack.exe
           chmod +x universal/linux-x86_64/canonpack universal/linux-aarch64/canonpack universal/darwin-arm64/canonpack
-          # Pack ALL 4 platforms into ONE single universal .cpk archive!
-          # Each OS client runs `canonpack self-update` (or `sync --prefix <os>-<arch>`) and Range-fetches
-          # ONLY its own OS/arch chunks—never downloading a single byte of the other 3 platforms.
+          TMP_KEY=""
+          trap '[ -n "$TMP_KEY" ] && rm -f "$TMP_KEY"' EXIT
+          SIGN_ARGS=()
+          VERIFY_ARGS=()
+          if [ -n "${CANONPACK_SIGN_KEY_B64:-}" ]; then
+            TMP_KEY="${RUNNER_TEMP}/canonpack-release.key"
+            umask 077
+            printf '%s' "$CANONPACK_SIGN_KEY_B64" | base64 -d > "$TMP_KEY"
+            SIGN_ARGS=("--sign" "$TMP_KEY")
+            VERIFY_ARGS=("--pubkey" "release.pub")
+          fi
           ./artifacts/canonpack-linux-x86_64-musl --cdc=8 --dict-chunks --fn-order -b1024 -l19 -t4 \
-            c universal artifacts/canonpack.cpk
-          ./artifacts/canonpack-linux-x86_64-musl verify artifacts/canonpack.cpk
+            "${SIGN_ARGS[@]}" c universal artifacts/canonpack.cpk
+          ./artifacts/canonpack-linux-x86_64-musl "${VERIFY_ARGS[@]}" verify artifacts/canonpack.cpk
+          cp release.pub artifacts/release.pub
           (cd artifacts && sha256sum canonpack.cpk > canonpack.cpk.sha256)
-          ls -lh artifacts/canonpack.cpk
+          ls -lh artifacts/canonpack.cpk artifacts/release.pub
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

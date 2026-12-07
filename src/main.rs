@@ -205,15 +205,19 @@ fn main() -> Result<()> {
         }
         ("self-update", []) => {
             let url = default_self_update_url()?;
-            run_self_update(&url, &extract_opts)?;
+            run_self_update(&url, &extract_opts, true)?;
         }
         ("self-update", [src]) => {
-            run_self_update(src, &extract_opts)?;
+            run_self_update(src, &extract_opts, false)?;
         }
         _ => bail!("invalid command or arguments; run `{bin}` with no args for usage"),
     }
     Ok(())
 }
+
+/// Official `canonpack` release Ed25519 public key (embedded at compile time from `release.pub`).
+/// Default `canonpack self-update` verifies official GitHub Releases against this key automatically!
+const OFFICIAL_RELEASE_PUBKEY: &[u8] = include_bytes!("../release.pub");
 
 fn self_update_platform_prefix() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -230,7 +234,7 @@ fn default_self_update_url() -> Result<String> {
     Ok("https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk".to_owned())
 }
 
-fn run_self_update(src: &str, opts: &ExtractOpts) -> Result<()> {
+fn run_self_update(src: &str, opts: &ExtractOpts, use_default_pubkey: bool) -> Result<()> {
     use anyhow::Context;
     let exe_path = std::env::current_exe().context("resolve current executable path")?;
     let exe_canon = exe_path.canonicalize().unwrap_or_else(|_| exe_path.clone());
@@ -267,8 +271,21 @@ fn run_self_update(src: &str, opts: &ExtractOpts) -> Result<()> {
             std::fs::copy(&exe_canon, &base_bin).context("copy current binary to staging base")?;
         }
 
+        // If updating from official GitHub Releases without an explicit `--pubkey`, verify against
+        // the embedded official Ed25519 release public key automatically!
+        let effective_pubkey = match opts.pubkey.clone() {
+            Some(p) => Some(p),
+            None if use_default_pubkey => {
+                let pk_path = stage_root.join("official-release.pub");
+                std::fs::write(&pk_path, OFFICIAL_RELEASE_PUBKEY)
+                    .context("stage embedded release public key")?;
+                Some(pk_path)
+            }
+            None => None,
+        };
+
         let sync_opts = ExtractOpts {
-            pubkey: opts.pubkey.clone(),
+            pubkey: effective_pubkey,
             reflink: opts.reflink,
             atomic: false,
             prefix: Some(platform_prefix.clone()),

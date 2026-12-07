@@ -5,6 +5,7 @@
 *.pub
 !tests/golden/*.cpk
 !tests/golden/*.pub
+!release.pub
 .DS_Store
 
 __pycache__/

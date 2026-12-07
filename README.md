@@ -95,15 +95,15 @@ Download prebuilt static binaries, shared libraries (`libcanonpack.so`, `libcano
 cargo install canonpack
 ```
 
-Every GitHub Release packs all 4 platforms (Linux x86-64/aarch64, macOS ARM64, Windows x86-64) into one universal `canonpack.cpk` (`6.80 MB` in `v0.5.0`). `canonpack self-update` uses `--prefix <os>-<arch>` to Range-fetch only the changed chunks for the host OS directly from GitHub Releases:
+Every GitHub Release packs all 4 platforms (Linux x86-64/aarch64, macOS ARM64, Windows x86-64) into one Ed25519-signed universal `canonpack.cpk` (`release.pub` is committed in this repository and embedded in the binary). `canonpack self-update` verifies the Ed25519 signature before fetching any data ranges, then uses `--prefix <os>-<arch>` to Range-fetch only the changed chunks for the host OS directly from GitHub Releases:
 
 ```sh
 canonpack self-update
 ```
 
-Measured on real `v0.4.1 → v0.4.2` live GitHub CDN HTTPS Range sync from the single `6.40 MB` universal `canonpack.cpk` (100% SHA-256 bit-exact):
+Measured on a real release-to-release GitHub CDN HTTPS Range sync from the single `6.40 MB` universal `canonpack.cpk` (100% SHA-256 bit-exact):
 
-| Platform (`v0.4.1 → v0.4.2`) | Raw binary | Downloaded from 6.40 MB universal `.cpk` | Chunks reused |
+| Platform (release-to-release self-update) | Raw binary | Downloaded from 6.40 MB universal `.cpk` | Chunks reused |
 |---|---:|---:|---:|
 | macOS ARM64 (`--prefix darwin-arm64`) | 3.54 MB | **0.71 MB** (13 reqs, 44 / 3,370 blocks) | 219 / 264 (83.0%) |
 | Linux x86-64 (`--prefix linux-x86_64`) | 4.44 MB | **0.79 MB** (19 reqs, 52 / 3,370 blocks) | 1,078 / 1,131 (95.3%) |
