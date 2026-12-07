@@ -53,6 +53,9 @@ const LKM_KIND_MACHO_NLIST_V2: u8 = 8;
 const LKM_KIND_ELF_SYM_V2: u8 = 9;
 const LKM_KIND_PE_PDATA_V2: u8 = 10;
 const LKM_KIND_MACHO_EXPORT_TRIE: u8 = 11;
+const LKM_KIND_PE_UNWIND: u8 = 12;
+const LKM_KIND_PE_EXPORT_AON: u8 = 13;
+const LKM_KIND_PE_EXPORT_AOO: u8 = 14;
 const ARM64_V2_ADRP_WIN: u8 = 64;
 const X64_CKPT_STRIDE: usize = 4 * 1024 * 1024; // 4 MiB instruction-aligned checkpoints for parallel decode!
 
@@ -100,6 +103,10 @@ struct ParsedBin {
     macho_codesig: Option<(usize, usize)>,
     /// Optional Mach-O Export Trie synthesis descriptor: `(exp_off, exp_sz, sym_off, sym_sz, str_off, str_sz, text_vmaddr)`
     macho_export_trie: Option<(usize, usize, usize, usize, usize, usize, u64)>,
+    /// Optional PE `UNWIND_INFO` canonicalization descriptor: `(rdata_rva, rdata_off, rdata_sz, pdata_off, pdata_sz)`
+    pe_unwind: Option<(u32, usize, usize, usize, usize)>,
+    /// Optional PE Export Directory AON/AOO synthesis descriptor: `(aon_off, aoo_off, n_names, rdata_rva, rdata_off, rdata_sz)`
+    pe_export: Option<(usize, usize, usize, u32, usize, usize)>,
     pdata: Option<BinSec>,
     /// Linker tables eligible for `LKM1` in-place columnar delta-planing: `(lkm_kind, off, size, str_off, str_size)`
     lkm_tables: Vec<(u8, usize, usize, usize, usize)>,
@@ -228,6 +235,8 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         gnu_hash,
         macho_codesig: None,
         macho_export_trie: None,
+        pe_unwind: None,
+        pe_export: None,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -378,6 +387,8 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         gnu_hash: None,
         macho_codesig,
         macho_export_trie,
+        pe_unwind: None,
+        pe_export: None,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -426,6 +437,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
 
     let mut text: Option<BinSec> = None;
     let mut rodata: Option<BinSec> = None;
+    let mut rdata_rva = 0u32;
     let mut pdata: Option<BinSec> = None;
     let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
@@ -447,6 +459,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
             text = Some(BinSec { addr: va, off: raw_ptr, size: eff_sz });
         } else if rodata.is_none() && (name.starts_with(b".rdata\0") || name == b".rdata\0\0") {
             rodata = Some(BinSec { addr: va, off: raw_ptr, size: eff_sz });
+            rdata_rva = v_addr as u32;
         } else if pdata.is_none() && (name.starts_with(b".pdata\0") || name == b".pdata\0\0") {
             pdata = Some(BinSec { addr: image_base, off: raw_ptr, size: eff_sz });
             if eff_sz >= 64 * 1024 {
@@ -457,6 +470,36 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         }
     }
     let tx = text?;
+    let pe_unwind = match (rodata, pdata) {
+        (Some(ro), Some(pd)) if ro.size >= 64 * 1024 && pd.size >= 64 * 1024 => {
+            Some((rdata_rva, ro.off as usize, ro.size as usize, pd.off as usize, pd.size as usize))
+        }
+        _ => None,
+    };
+    let mut pe_export = None;
+    if let Some(ro) = rodata {
+        if opt_sz >= 120 && opt_off + 120 <= data.len() {
+            let exp_rva = u32::from_le_bytes(data[opt_off + 112..opt_off + 116].try_into().ok()?);
+            let exp_sz = u32::from_le_bytes(data[opt_off + 116..opt_off + 120].try_into().ok()?) as usize;
+            let ro_end_rva = rdata_rva.saturating_add(ro.size as u32);
+            if exp_sz >= 40 && exp_rva >= rdata_rva && exp_rva.saturating_add(40) <= ro_end_rva {
+                let eoff = ro.off as usize + (exp_rva - rdata_rva) as usize;
+                let n_names = u32::from_le_bytes(data[eoff + 24..eoff + 28].try_into().ok()?) as usize;
+                let aon_rva = u32::from_le_bytes(data[eoff + 32..eoff + 36].try_into().ok()?);
+                let aoo_rva = u32::from_le_bytes(data[eoff + 36..eoff + 40].try_into().ok()?);
+                if n_names >= 64
+                    && aon_rva >= rdata_rva
+                    && aoo_rva >= rdata_rva
+                    && (aon_rva - rdata_rva) as usize + n_names * 4 <= ro.size as usize
+                    && (aoo_rva - rdata_rva) as usize + n_names * 2 <= ro.size as usize
+                {
+                    let aon_off = ro.off as usize + (aon_rva - rdata_rva) as usize;
+                    let aoo_off = ro.off as usize + (aoo_rva - rdata_rva) as usize;
+                    pe_export = Some((aon_off, aoo_off, n_names, rdata_rva, ro.off as usize, ro.size as usize));
+                }
+            }
+        }
+    }
     // For PE32+ x86-64, MSVC/Clang emit 32-bit image-relative RVAs `[0x10000, size_of_image)` in
     // jump-table disp32 operands (`mov ecx, [rdx + rax*4 + RVA]`), while 64-bit pointers in `.rdata`
     // live in `[image_base, image_base + size_of_image)`.
@@ -475,6 +518,8 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         gnu_hash: None,
         macho_codesig: None,
         macho_export_trie: None,
+        pe_unwind,
+        pe_export,
         pdata,
         lkm_tables,
         extra_cdc,
@@ -2134,9 +2179,211 @@ fn synthesize_macho_export_trie(
     Some(out)
 }
 
-/// Apply `LKM1` (zero-byte derived `.eh_frame_hdr`, `.gnu.hash`, Mach-O export trie, and
-/// Mach-O `LC_CODE_SIGNATURE` SHA-256 CodeDirectory synthesis + predictive columnar delta-planed
-/// linker tables) in place!
+/// Canonicalize Windows PE32+ `UNWIND_INFO` structures inside `.rdata` referenced by `.pdata`:
+/// - Replaces 12-byte chained `RUNTIME_FUNCTION` records (`UNW_FLAG_CHAININFO`) with zeros in `.rdata`
+///   and encodes each as a tiny `zigzag(parent_pdata_idx - self_pdata_idx)` varint (almost always -1/-2 -> ~5.6 KiB!).
+/// - Replaces 4-byte `ExceptionHandler` RVAs (`UNW_FLAG_EHANDLER`/`UHANDLER`) with zeros in `.rdata`
+///   and encodes them via `encode_hot_u32_stream` (~2 KiB!).
+///
+/// Returns `Some(payload_bytes)` only if 100% of chained records exist verbatim in `.pdata` and 0 slots collide with `ABS_SENTINEL64`!
+fn encode_pe_unwind_in_place(
+    body: &mut [u8],
+    rdata_rva: u32,
+    rdata_off: usize,
+    rdata_sz: usize,
+    pdata_off: usize,
+    pdata_sz: usize,
+) -> Option<Vec<u8>> {
+    if rdata_off.saturating_add(rdata_sz) > body.len()
+        || pdata_off.saturating_add(pdata_sz) > body.len()
+        || (rdata_off < pdata_off + pdata_sz && pdata_off < rdata_off + rdata_sz)
+    {
+        return None;
+    }
+    let n_pdata = pdata_sz / 12;
+    if n_pdata < 64 {
+        return None;
+    }
+    let mut pdata_map: std::collections::HashMap<(u32, u32, u32), u32> =
+        std::collections::HashMap::with_capacity(n_pdata);
+    let mut first_owner: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::with_capacity(n_pdata / 2);
+    for idx in 0..n_pdata {
+        let o = pdata_off + idx * 12;
+        let b = u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+        let e = u32::from_le_bytes(body[o + 4..o + 8].try_into().unwrap());
+        let u = u32::from_le_bytes(body[o + 8..o + 12].try_into().unwrap());
+        if b == 0 && e == 0 && u == 0 {
+            continue;
+        }
+        pdata_map.entry((b, e, u)).or_insert(idx as u32);
+        if u >= rdata_rva && (u - rdata_rva) as usize + 4 <= rdata_sz {
+            first_owner.entry(u).or_insert(idx as u32);
+        }
+    }
+    let mut u_list: Vec<(u32, u32)> = first_owner.into_iter().collect();
+    u_list.sort_unstable_by_key(|&(u, _)| u);
+
+    let sent64 = ABS_SENTINEL64.to_le_bytes();
+    let has_sentinel64 = |rdata: &[u8], rel_s: usize, rel_e: usize| -> bool {
+        let a0 = rel_s & !7;
+        let a1 = (rel_e + 7) & !7;
+        let mut p = a0;
+        while p + 8 <= a1 && p + 8 <= rdata.len() {
+            if rdata[p..p + 8] == sent64 {
+                return true;
+            }
+            p += 8;
+        }
+        false
+    };
+
+    let mut chain_slots: Vec<(usize, i32)> = Vec::new();
+    let mut eh_slots: Vec<(usize, u32)> = Vec::new();
+    {
+        let rdata = &body[rdata_off..rdata_off + rdata_sz];
+        for &(urva, self_idx) in &u_list {
+            let rel = (urva - rdata_rva) as usize;
+            if rel + 4 > rdata.len() {
+                continue;
+            }
+            let vf = rdata[rel];
+            let ver = vf & 7;
+            if ver != 1 && ver != 2 {
+                continue;
+            }
+            let flags = vf >> 3;
+            let ncodes = rdata[rel + 2] as usize;
+            let after = rel + 4 + ((ncodes + 1) & !1) * 2;
+            if (flags & 4) != 0 && after + 12 <= rdata.len() {
+                if has_sentinel64(rdata, after, after + 12) {
+                    return None;
+                }
+                let b = u32::from_le_bytes(rdata[after..after + 4].try_into().unwrap());
+                let e = u32::from_le_bytes(rdata[after + 4..after + 8].try_into().unwrap());
+                let u = u32::from_le_bytes(rdata[after + 8..after + 12].try_into().unwrap());
+                let &parent_idx = pdata_map.get(&(b, e, u))?;
+                chain_slots.push((after, (parent_idx as i32) - (self_idx as i32)));
+            } else if (flags & 3) != 0 && after + 4 <= rdata.len() {
+                if has_sentinel64(rdata, after, after + 4) {
+                    return None;
+                }
+                let h = u32::from_le_bytes(rdata[after..after + 4].try_into().unwrap());
+                eh_slots.push((after, h));
+            }
+        }
+    }
+    if chain_slots.len() + eh_slots.len() < 64 {
+        return None;
+    }
+    // Zero the canonicalized slots in `.rdata`!
+    let rdata = &mut body[rdata_off..rdata_off + rdata_sz];
+    for &(rel, _) in &chain_slots {
+        rdata[rel..rel + 12].fill(0);
+    }
+    for &(rel, _) in &eh_slots {
+        rdata[rel..rel + 4].fill(0);
+    }
+    let mut payload = Vec::with_capacity(16 + chain_slots.len() * 2 + eh_slots.len() * 2);
+    payload.extend_from_slice(&(chain_slots.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&(eh_slots.len() as u32).to_le_bytes());
+    for &(_, diff) in &chain_slots {
+        push_uleb64(&mut payload, zz32(diff) as u64);
+    }
+    let eh_vals: Vec<u32> = eh_slots.into_iter().map(|(_, h)| h).collect();
+    encode_hot_u32_stream(&mut payload, &eh_vals, 3);
+    Some(payload)
+}
+
+fn restore_pe_unwind_in_place(
+    body: &mut [u8],
+    rdata_rva: u32,
+    rdata_off: usize,
+    rdata_sz: usize,
+    pdata_off: usize,
+    pdata_sz: usize,
+    payload: &[u8],
+) -> Result<()> {
+    if payload.len() < 8
+        || rdata_off.saturating_add(rdata_sz) > body.len()
+        || pdata_off.saturating_add(pdata_sz) > body.len()
+        || (rdata_off < pdata_off + pdata_sz && pdata_off < rdata_off + rdata_sz)
+    {
+        bail!("LKM1 PE_UNWIND invalid bounds");
+    }
+    let n_chain = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let n_eh = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let mut pos = 8usize;
+    let mut chain_diffs = Vec::with_capacity(n_chain);
+    for _ in 0..n_chain {
+        chain_diffs.push(unzz32(read_uleb64(payload, &mut pos)? as u32));
+    }
+    let eh_vals = decode_hot_u32_stream(payload, &mut pos, n_eh)?;
+    if pos != payload.len() {
+        bail!("LKM1 PE_UNWIND trailing bytes ({pos} != {})", payload.len());
+    }
+
+    let n_pdata = pdata_sz / 12;
+    let mut pdata_recs: Vec<[u8; 12]> = Vec::with_capacity(n_pdata);
+    let mut first_owner: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::with_capacity(n_pdata / 2);
+    for idx in 0..n_pdata {
+        let o = pdata_off + idx * 12;
+        let rec: [u8; 12] = body[o..o + 12].try_into().unwrap();
+        let b = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let e = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+        let u = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+        pdata_recs.push(rec);
+        if (b != 0 || e != 0 || u != 0) && u >= rdata_rva && (u - rdata_rva) as usize + 4 <= rdata_sz {
+            first_owner.entry(u).or_insert(idx as u32);
+        }
+    }
+    let mut u_list: Vec<(u32, u32)> = first_owner.into_iter().collect();
+    u_list.sort_unstable_by_key(|&(u, _)| u);
+
+    let rdata = &mut body[rdata_off..rdata_off + rdata_sz];
+    let mut ic = 0usize;
+    let mut ie = 0usize;
+    for &(urva, self_idx) in &u_list {
+        let rel = (urva - rdata_rva) as usize;
+        if rel + 4 > rdata.len() {
+            continue;
+        }
+        let vf = rdata[rel];
+        let ver = vf & 7;
+        if ver != 1 && ver != 2 {
+            continue;
+        }
+        let flags = vf >> 3;
+        let ncodes = rdata[rel + 2] as usize;
+        let after = rel + 4 + ((ncodes + 1) & !1) * 2;
+        if (flags & 4) != 0 && after + 12 <= rdata.len() {
+            if ic >= chain_diffs.len() {
+                bail!("LKM1 PE_UNWIND chain underrun");
+            }
+            let pidx = (self_idx as i64 + chain_diffs[ic] as i64) as usize;
+            ic += 1;
+            if pidx >= pdata_recs.len() {
+                bail!("LKM1 PE_UNWIND parent pdata idx {pidx} OOB");
+            }
+            rdata[after..after + 12].copy_from_slice(&pdata_recs[pidx]);
+        } else if (flags & 3) != 0 && after + 4 <= rdata.len() {
+            if ie >= eh_vals.len() {
+                bail!("LKM1 PE_UNWIND eh underrun");
+            }
+            rdata[after..after + 4].copy_from_slice(&eh_vals[ie].to_le_bytes());
+            ie += 1;
+        }
+    }
+    if ic != n_chain || ie != n_eh {
+        bail!("LKM1 PE_UNWIND count mismatch (chain {ic}/{n_chain}, eh {ie}/{n_eh})");
+    }
+    Ok(())
+}
+
+/// Apply `LKM1` (zero-byte derived `.eh_frame_hdr`, `.gnu.hash`, Mach-O export trie, PE Export AON/AOO,
+/// PE `UNWIND_INFO` chained-index canonicalization, and Mach-O `LC_CODE_SIGNATURE` SHA-256 CodeDirectory
+/// synthesis + predictive columnar delta-planed linker tables) in place!
 #[allow(clippy::too_many_arguments)]
 fn apply_lkm_in_place(
     body: &mut [u8],
@@ -2145,6 +2392,8 @@ fn apply_lkm_in_place(
     eh_hdr_opt: Option<BinSec>,
     gnu_hash_opt: Option<(BinSec, BinSec, BinSec)>,
     macho_export_opt: Option<(usize, usize, usize, usize, usize, usize, u64)>,
+    pe_unwind_opt: Option<(u32, usize, usize, usize, usize)>,
+    pe_export_opt: Option<(usize, usize, usize, u32, usize, usize)>,
     macho_codesig_opt: Option<(usize, usize)>,
     tables: &[(u8, usize, usize, usize, usize)],
 ) -> Option<Vec<u8>> {
@@ -2222,6 +2471,83 @@ fn apply_lkm_in_place(
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    // PE32+ UNWIND_INFO canonicalization (MUST run BEFORE `.pdata` gets columnar-transformed!)
+    if let Some((rdata_rva, rdata_off, rdata_sz, pdata_off, pdata_sz)) = pe_unwind_opt {
+        if let Some(payload) = encode_pe_unwind_in_place(body, rdata_rva, rdata_off, rdata_sz, pdata_off, pdata_sz) {
+            rec_bytes.push(LKM_KIND_PE_UNWIND);
+            rec_bytes.extend_from_slice(&rdata_rva.to_le_bytes());
+            for v in [rdata_off as u64, rdata_sz as u64, pdata_off as u64, pdata_sz as u64] {
+                rec_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            rec_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            rec_bytes.extend_from_slice(&payload);
+            n_recs += 1;
+        }
+    }
+
+    // Zero-byte PE32+ Export Directory AON (sequential next-NUL strings) & AOO (0..n-1) synthesis!
+    if let Some((aon_off, aoo_off, n_names, rdata_rva, rdata_off, rdata_sz)) = pe_export_opt {
+        let sent64 = ABS_SENTINEL64.to_le_bytes();
+        let no_sent = |buf: &[u8], off: usize, len: usize| -> bool {
+            let rel_s = off.saturating_sub(rdata_off);
+            let rel_e = rel_s + len;
+            let mut p = rel_s & !7;
+            let a1 = (rel_e + 7) & !7;
+            while p + 8 <= a1 && p + 8 <= rdata_sz {
+                if buf[rdata_off + p..rdata_off + p + 8] == sent64 {
+                    return false;
+                }
+                p += 8;
+            }
+            true
+        };
+        if aon_off >= rdata_off && aon_off + n_names * 4 <= rdata_off + rdata_sz && no_sent(body, aon_off, n_names * 4) {
+            let rva0 = u32::from_le_bytes(body[aon_off..aon_off + 4].try_into().unwrap());
+            let mut ok = rva0 >= rdata_rva && ((rva0 - rdata_rva) as usize) < rdata_sz;
+            let mut cur_rva = rva0;
+            for i in 1..n_names {
+                if !ok { break; }
+                let str_off = rdata_off + (cur_rva - rdata_rva) as usize;
+                let Some(rel_nul) = body[str_off..rdata_off + rdata_sz].iter().position(|&b| b == 0) else {
+                    ok = false; break;
+                };
+                let pred = cur_rva.wrapping_add((rel_nul + 1) as u32);
+                let got = u32::from_le_bytes(body[aon_off + i * 4..aon_off + (i + 1) * 4].try_into().unwrap());
+                if got != pred {
+                    ok = false; break;
+                }
+                cur_rva = pred;
+            }
+            if ok {
+                body[aon_off..aon_off + n_names * 4].fill(0);
+                rec_bytes.push(LKM_KIND_PE_EXPORT_AON);
+                for v in [aon_off as u64, rdata_off as u64, rdata_sz as u64] {
+                    rec_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                rec_bytes.extend_from_slice(&(n_names as u32).to_le_bytes());
+                rec_bytes.extend_from_slice(&rdata_rva.to_le_bytes());
+                rec_bytes.extend_from_slice(&rva0.to_le_bytes());
+                n_recs += 1;
+            }
+        }
+        if aoo_off >= rdata_off
+            && aoo_off + n_names * 2 <= rdata_off + rdata_sz
+            && n_names <= u16::MAX as usize
+            && no_sent(body, aoo_off, n_names * 2)
+        {
+            let ok = (0..n_names).all(|i| {
+                u16::from_le_bytes(body[aoo_off + i * 2..aoo_off + (i + 1) * 2].try_into().unwrap()) == i as u16
+            });
+            if ok {
+                body[aoo_off..aoo_off + n_names * 2].fill(0);
+                rec_bytes.push(LKM_KIND_PE_EXPORT_AOO);
+                rec_bytes.extend_from_slice(&(aoo_off as u64).to_le_bytes());
+                rec_bytes.extend_from_slice(&(n_names as u32).to_le_bytes());
+                n_recs += 1;
             }
         }
     }
@@ -2312,10 +2638,15 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
     type EhHdrRec = (u64, usize, usize, u64, usize, usize, [u8; 4]);
     type GnuHashRec = (usize, usize, usize, usize, usize, usize, [u8; 16]);
     type ExportTrieRec = (usize, usize, usize, usize, usize, usize, u64, u8);
+    type PeUnwindRec<'a> = (u32, usize, usize, usize, usize, &'a [u8]);
+    type PeAonRec = (usize, usize, usize, usize, u32, u32);
     let mut table_recs: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut eh_hdr_recs: Vec<EhHdrRec> = Vec::new();
     let mut gnu_hash_recs: Vec<GnuHashRec> = Vec::new();
     let mut export_trie_recs: Vec<ExportTrieRec> = Vec::new();
+    let mut pe_unwind_recs: Vec<PeUnwindRec<'_>> = Vec::new();
+    let mut pe_aon_recs: Vec<PeAonRec> = Vec::new();
+    let mut pe_aoo_recs: Vec<(usize, usize)> = Vec::new();
     let mut codesig_recs: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     for _ in 0..n_recs {
@@ -2368,6 +2699,36 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                     tr[pos + 56],
                 ));
                 pos += 57;
+            }
+            LKM_KIND_PE_UNWIND => {
+                if pos + 40 > end { bail!("truncated LKM1 PE_UNWIND record"); }
+                let rdata_rva = u32_at(pos);
+                let rdata_off = u64_at(pos + 4) as usize;
+                let rdata_sz = u64_at(pos + 12) as usize;
+                let pdata_off = u64_at(pos + 20) as usize;
+                let pdata_sz = u64_at(pos + 28) as usize;
+                let plen = u32_at(pos + 36) as usize;
+                pos += 40;
+                if pos + plen > end { bail!("truncated LKM1 PE_UNWIND payload"); }
+                pe_unwind_recs.push((rdata_rva, rdata_off, rdata_sz, pdata_off, pdata_sz, &tr[pos..pos + plen]));
+                pos += plen;
+            }
+            LKM_KIND_PE_EXPORT_AON => {
+                if pos + 36 > end { bail!("truncated LKM1 PE_EXPORT_AON record"); }
+                pe_aon_recs.push((
+                    u64_at(pos) as usize,
+                    u64_at(pos + 8) as usize,
+                    u64_at(pos + 16) as usize,
+                    u32_at(pos + 24) as usize,
+                    u32_at(pos + 28),
+                    u32_at(pos + 32),
+                ));
+                pos += 36;
+            }
+            LKM_KIND_PE_EXPORT_AOO => {
+                if pos + 12 > end { bail!("truncated LKM1 PE_EXPORT_AOO record"); }
+                pe_aoo_recs.push((u64_at(pos) as usize, u32_at(pos + 8) as usize));
+                pos += 12;
             }
             LKM_KIND_MACHO_CODESIG => {
                 if pos + 24 > end { bail!("truncated LKM1 CODESIG record"); }
@@ -2463,6 +2824,37 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
             }
             body[eo..eo + es].copy_from_slice(&rebuilt);
         }
+        for (rdata_rva, rdata_off, rdata_sz, pdata_off, pdata_sz, payload) in pe_unwind_recs {
+            restore_pe_unwind_in_place(body, rdata_rva, rdata_off, rdata_sz, pdata_off, pdata_sz, payload)?;
+        }
+        for (aon_off, rdata_off, rdata_sz, n_names, rdata_rva, rva0) in pe_aon_recs {
+            if aon_off < rdata_off || aon_off + n_names * 4 > rdata_off + rdata_sz || rdata_off + rdata_sz > body.len() {
+                bail!("LKM1 PE_EXPORT_AON bounds invalid");
+            }
+            let mut cur_rva = rva0;
+            for i in 0..n_names {
+                body[aon_off + i * 4..aon_off + (i + 1) * 4].copy_from_slice(&cur_rva.to_le_bytes());
+                if i + 1 < n_names {
+                    if cur_rva < rdata_rva {
+                        bail!("LKM1 PE_EXPORT_AON RVA underflow");
+                    }
+                    let str_off = rdata_off + (cur_rva - rdata_rva) as usize;
+                    let rel_nul = body[str_off..rdata_off + rdata_sz]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or_else(|| anyhow::anyhow!("LKM1 PE_EXPORT_AON missing NUL"))?;
+                    cur_rva = cur_rva.wrapping_add((rel_nul + 1) as u32);
+                }
+            }
+        }
+        for (aoo_off, n_names) in pe_aoo_recs {
+            if aoo_off.saturating_add(n_names * 2) > body.len() {
+                bail!("LKM1 PE_EXPORT_AOO bounds invalid");
+            }
+            for i in 0..n_names {
+                body[aoo_off + i * 2..aoo_off + (i + 1) * 2].copy_from_slice(&(i as u16).to_le_bytes());
+            }
+        }
     } else {
         for (arr_off, code_lim, page_sz, n_code) in codesig_recs {
             let arr_len = n_code.saturating_mul(32);
@@ -2538,6 +2930,8 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
             pb.eh_hdr,
             pb.gnu_hash,
             pb.macho_export_trie,
+            pb.pe_unwind,
+            pb.pe_export,
             None,
             &pb.lkm_tables,
         );

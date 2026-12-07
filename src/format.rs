@@ -38,6 +38,9 @@ pub const FLAG_ORDER_INVARIANT: u32 = 1 << 6;
 /// Compact columnar manifest + embedded varint block table (`btab` lives inside compressed manifest;
 /// header `btab_off` still marks the end of manifest+dtab, and external uncompressed block table is 0 bytes!).
 pub const FLAG_COMPACT_META: u32 = 1 << 7;
+/// Store 128-bit (16-byte) BLAKE3-128 chunk digests in compact manifest (half the incompressible hash slab!)
+/// while preserving full 256-bit whole-file BLAKE3 verification on every extracted/synced file.
+pub const FLAG_SHORT_CHUNK_HASH: u32 = 1 << 8;
 
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
@@ -148,6 +151,10 @@ impl Header {
 
     pub fn is_compact_meta(&self) -> bool {
         (self.flags & FLAG_COMPACT_META) != 0
+    }
+
+    pub fn has_short_chunk_hash(&self) -> bool {
+        (self.flags & FLAG_SHORT_CHUNK_HASH) != 0
     }
 }
 
@@ -461,7 +468,7 @@ impl Manifest {
     /// - RLE-encodes `block_prefixes` (stripes share identical `(entry_idx, pref_off, pref_len)`).
     /// - Embeds the block table `(raw_size, comp_size)` as two varint columns inside the compressed
     ///   manifest so the external uncompressed `n_blocks * 16 B` block table shrinks to 0 bytes!
-    pub fn encode_compact(&self, block_sizes: &[(u64, u64)]) -> Vec<u8> {
+    pub fn encode_compact(&self, block_sizes: &[(u64, u64)], short_chunk_hash: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         out.extend_from_slice(&self.root_mode.to_le_bytes());
         out.extend_from_slice(&self.base_fp);
@@ -475,10 +482,16 @@ impl Manifest {
             push_uvar(&mut out, c);
         }
 
-        // 2. Columnar ChunkMeta: contiguous hashes slab, then len, delta block_id, block_off, xform
+        // 2. Columnar ChunkMeta: contiguous hashes slab (16B or 32B), then len, delta block_id, block_off, xform
         push_uvar(&mut out, self.chunks.len() as u64);
-        for c in &self.chunks {
-            out.extend_from_slice(&c.blake3);
+        if short_chunk_hash {
+            for c in &self.chunks {
+                out.extend_from_slice(&c.blake3[..16]);
+            }
+        } else {
+            for c in &self.chunks {
+                out.extend_from_slice(&c.blake3);
+            }
         }
         for c in &self.chunks {
             push_uvar(&mut out, c.len as u64);
@@ -603,6 +616,7 @@ impl Manifest {
         is_delta: bool,
         has_dicts: bool,
         has_stripe_prefix: bool,
+        short_chunk_hash: bool,
     ) -> Result<(Self, Vec<(u64, u64)>)> {
         let mut r = Reader::new(data);
         let root_mode = r.u32()?;
@@ -626,8 +640,16 @@ impl Manifest {
         // 2. Columnar ChunkMeta
         let n_chunks = r.uvar()? as usize;
         let mut hashes = Vec::with_capacity(n_chunks);
-        for _ in 0..n_chunks {
-            hashes.push(r.hash32()?);
+        if short_chunk_hash {
+            for _ in 0..n_chunks {
+                let mut h = [0u8; 32];
+                h[..16].copy_from_slice(r.take(16)?);
+                hashes.push(h);
+            }
+        } else {
+            for _ in 0..n_chunks {
+                hashes.push(r.hash32()?);
+            }
         }
         let mut lens = Vec::with_capacity(n_chunks);
         for _ in 0..n_chunks {
