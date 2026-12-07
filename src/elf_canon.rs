@@ -43,6 +43,10 @@ const LKM_KIND_ELF_RELA: u8 = 4;
 const LKM_KIND_ELF_SYM: u8 = 5;
 const LKM_KIND_GNU_HASH: u8 = 6;
 const LKM_KIND_MACHO_CODESIG: u8 = 7;
+const LKM_KIND_MACHO_NLIST_V2: u8 = 8;
+const LKM_KIND_ELF_SYM_V2: u8 = 9;
+const LKM_KIND_PE_PDATA_V2: u8 = 10;
+const LKM_KIND_MACHO_EXPORT_TRIE: u8 = 11;
 const ARM64_V2_ADRP_WIN: u8 = 64;
 const X64_CKPT_STRIDE: usize = 4 * 1024 * 1024; // 4 MiB instruction-aligned checkpoints for parallel decode!
 
@@ -88,9 +92,11 @@ struct ParsedBin {
     gnu_hash: Option<(BinSec, BinSec, BinSec)>,
     /// Optional Mach-O `LC_CODE_SIGNATURE` `(dataoff, datasize)` for 0-byte CodeDirectory SHA-256 synthesis.
     macho_codesig: Option<(usize, usize)>,
+    /// Optional Mach-O Export Trie synthesis descriptor: `(exp_off, exp_sz, sym_off, sym_sz, str_off, str_sz, text_vmaddr)`
+    macho_export_trie: Option<(usize, usize, usize, usize, usize, usize, u64)>,
     pdata: Option<BinSec>,
-    /// Linker tables eligible for `LKM1` in-place columnar delta-planing: `(lkm_kind, off, size)`
-    lkm_tables: Vec<(u8, usize, usize)>,
+    /// Linker tables eligible for `LKM1` in-place columnar delta-planing: `(lkm_kind, off, size, str_off, str_size)`
+    lkm_tables: Vec<(u8, usize, usize, usize, usize)>,
     extra_cdc: Vec<(usize, usize)>,
 }
 
@@ -132,7 +138,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
     let mut gnu_hash_sec: Option<BinSec> = None;
     let mut dynsym_sec: Option<BinSec> = None;
     let mut dynstr_sec: Option<BinSec> = None;
-    let mut lkm_tables: Vec<(u8, usize, usize)> = Vec::new();
+    let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
     for i in 0..e_shnum {
@@ -143,6 +149,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         let sh_addr = u64::from_le_bytes(h[16..24].try_into().ok()?);
         let sh_off = u64::from_le_bytes(h[24..32].try_into().ok()?);
         let sh_size = u64::from_le_bytes(h[32..40].try_into().ok()?);
+        let sh_link = u32::from_le_bytes(h[40..44].try_into().ok()?) as usize;
 
         if (sh_flags & 2) != 0 && sh_addr >= 0x40_0000 && sh_addr.saturating_add(sh_size) < 0x8000_0000 {
             va_lo = va_lo.min(sh_addr);
@@ -162,13 +169,25 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
                 } else if sh_type == 0x6fff_fff6 && nm == ".gnu.hash" && sh_size >= 16 * 1024 {
                     gnu_hash_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 4 && nm == ".rela.dyn" && sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
-                    lkm_tables.push((LKM_KIND_ELF_RELA, sh_off as usize, sh_size as usize));
+                    lkm_tables.push((LKM_KIND_ELF_RELA, sh_off as usize, sh_size as usize, 0, 0));
                 } else if (sh_type == 2 || sh_type == 11) && (nm == ".symtab" || nm == ".dynsym") {
                     if nm == ".dynsym" {
                         dynsym_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                     }
                     if sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
-                        lkm_tables.push((LKM_KIND_ELF_SYM, sh_off as usize, sh_size as usize));
+                        let (st_off, st_sz) = if sh_link < e_shnum {
+                            let lh = &data[e_shoff + sh_link * e_shentsize..e_shoff + (sh_link + 1) * e_shentsize];
+                            let lo = u64::from_le_bytes(lh[24..32].try_into().ok()?) as usize;
+                            let ls = u64::from_le_bytes(lh[32..40].try_into().ok()?) as usize;
+                            if lo.saturating_add(ls) <= data.len() { (lo, ls) } else { (0, 0) }
+                        } else {
+                            (0, 0)
+                        };
+                        if st_sz > 0 {
+                            lkm_tables.push((LKM_KIND_ELF_SYM_V2, sh_off as usize, sh_size as usize, st_off, st_sz));
+                        } else {
+                            lkm_tables.push((LKM_KIND_ELF_SYM, sh_off as usize, sh_size as usize, 0, 0));
+                        }
                     }
                 } else if sh_type == 3 && (nm == ".dynstr" || nm == ".strtab") {
                     if nm == ".dynstr" {
@@ -202,6 +221,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         eh_hdr,
         gnu_hash,
         macho_codesig: None,
+        macho_export_trie: None,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -225,10 +245,13 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
 
     let mut va_lo = u64::MAX;
     let mut va_hi = 0u64;
+    let mut text_vmaddr = 0x1_0000_0000u64;
     let mut text: Option<BinSec> = None;
     let mut rodata: Option<BinSec> = None;
     let mut macho_codesig: Option<(usize, usize)> = None;
-    let mut lkm_tables: Vec<(u8, usize, usize)> = Vec::new();
+    let mut symtab_loc: Option<(usize, usize, usize, usize)> = None;
+    let mut export_loc: Option<(usize, usize)> = None;
+    let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
     let mut off = 32usize;
@@ -247,6 +270,9 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
             let vmaddr = u64::from_le_bytes(data[off + 24..off + 32].try_into().ok()?);
             let vmsize = u64::from_le_bytes(data[off + 32..off + 40].try_into().ok()?);
             let nsects = u32::from_le_bytes(data[off + 64..off + 68].try_into().ok()?) as usize;
+            if segname.starts_with(b"__TEXT\0") {
+                text_vmaddr = vmaddr;
+            }
             if !segname.starts_with(b"__PAGEZERO") && vmsize > 0 && vmaddr < 0x0001_0000_0000_0000 {
                 if vmaddr > 0 {
                     va_lo = va_lo.min(vmaddr);
@@ -268,7 +294,7 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
                         text = Some(BinSec { addr, off: foff, size });
                     } else if segnm.starts_with(b"__TEXT\0") && secname.starts_with(b"__const\0") {
                         rodata = Some(BinSec { addr, off: foff, size });
-                    } else if segnm.starts_with(b"__TEXT\0") && secname.starts_with(b"__cstring\0") && size >= 512 * 1024 {
+                    } else if segnm.starts_with(b"__TEXT\0") && (secname.starts_with(b"__cstring\0") || secname.starts_with(b"__ustring\0")) && size >= 512 * 1024 {
                         extra_cdc.push((foff as usize, size as usize));
                     }
                 }
@@ -277,17 +303,39 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         } else if cmd == 0x02 && cmdsize >= 24 {
             // LC_SYMTAB:
             //   1. Route large __LINKEDIT string table (>= 512 KiB) into Per-Stripe CDC
-            //   2. Columnar delta-plane large nlist_64 table (>= 64 KiB) in place via LKM1!
+            //   2. Predictive columnar delta-plane large nlist_64 table (>= 64 KiB) in place via LKM1!
             let symoff = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?) as usize;
             let nsyms = u32::from_le_bytes(data[off + 12..off + 16].try_into().ok()?) as usize;
             let symsz = nsyms.saturating_mul(16);
-            if symsz >= 64 * 1024 && symoff.saturating_add(symsz) <= data.len() {
-                lkm_tables.push((LKM_KIND_MACHO_NLIST, symoff, symsz));
-            }
             let stroff = u32::from_le_bytes(data[off + 16..off + 20].try_into().ok()?) as usize;
             let strsize = u32::from_le_bytes(data[off + 20..off + 24].try_into().ok()?) as usize;
+            let str_ok = strsize > 0 && stroff.saturating_add(strsize) <= data.len();
+            if symsz >= 64 * 1024 && symoff.saturating_add(symsz) <= data.len() {
+                if str_ok {
+                    lkm_tables.push((LKM_KIND_MACHO_NLIST_V2, symoff, symsz, stroff, strsize));
+                } else {
+                    lkm_tables.push((LKM_KIND_MACHO_NLIST, symoff, symsz, 0, 0));
+                }
+            }
+            if symsz > 0 && symoff.saturating_add(symsz) <= data.len() && str_ok {
+                symtab_loc = Some((symoff, symsz, stroff, strsize));
+            }
             if strsize >= 512 * 1024 && stroff.saturating_add(strsize) <= data.len() {
                 extra_cdc.push((stroff, strsize));
+            }
+        } else if (cmd == 0x8000_0022 || cmd == 0x22) && cmdsize >= 48 {
+            // LC_DYLD_INFO / LC_DYLD_INFO_ONLY: export trie at fields [8], [9] (bytes 40..48)
+            let eoff = u32::from_le_bytes(data[off + 40..off + 44].try_into().ok()?) as usize;
+            let esz = u32::from_le_bytes(data[off + 44..off + 48].try_into().ok()?) as usize;
+            if esz >= 4096 && eoff.saturating_add(esz) <= data.len() {
+                export_loc = Some((eoff, esz));
+            }
+        } else if cmd == 0x8000_0033 && cmdsize >= 16 {
+            // LC_DYLD_EXPORTS_TRIE
+            let eoff = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?) as usize;
+            let esz = u32::from_le_bytes(data[off + 12..off + 16].try_into().ok()?) as usize;
+            if esz >= 4096 && eoff.saturating_add(esz) <= data.len() {
+                export_loc = Some((eoff, esz));
             }
         } else if cmd == 0x1D && cmdsize >= 16 {
             // LC_CODE_SIGNATURE: zero-byte derived SHA-256 CodeDirectory page hash recomputation!
@@ -307,6 +355,10 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         va_lo = 0;
         va_hi = 0;
     }
+    let macho_export_trie = match (export_loc, symtab_loc) {
+        (Some((eo, es)), Some((syo, sys, sto, sts))) => Some((eo, es, syo, sys, sto, sts, text_vmaddr)),
+        _ => None,
+    };
     Some(ParsedBin {
         kind: BinKind::MachoArm64,
         va_lo,
@@ -319,6 +371,7 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         eh_hdr: None,
         gnu_hash: None,
         macho_codesig,
+        macho_export_trie,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -368,7 +421,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
     let mut text: Option<BinSec> = None;
     let mut rodata: Option<BinSec> = None;
     let mut pdata: Option<BinSec> = None;
-    let mut lkm_tables: Vec<(u8, usize, usize)> = Vec::new();
+    let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
     for i in 0..n_sects {
@@ -391,7 +444,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         } else if pdata.is_none() && (name.starts_with(b".pdata\0") || name == b".pdata\0\0") {
             pdata = Some(BinSec { addr: image_base, off: raw_ptr, size: eff_sz });
             if eff_sz >= 64 * 1024 {
-                lkm_tables.push((LKM_KIND_PE_PDATA, raw_ptr as usize, eff_sz as usize));
+                lkm_tables.push((LKM_KIND_PE_PDATA_V2, raw_ptr as usize, eff_sz as usize, 0, 0));
             }
         } else if name.starts_with(b".rsrc\0") && eff_sz >= 512 * 1024 {
             extra_cdc.push((raw_ptr as usize, eff_sz as usize));
@@ -415,6 +468,7 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         eh_hdr: None,
         gnu_hash: None,
         macho_codesig: None,
+        macho_export_trie: None,
         pdata,
         lkm_tables,
         extra_cdc,
@@ -1297,8 +1351,20 @@ fn unzz64(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
 
+#[inline]
+fn next_strtab_off(strtab: &[u8], prev_off: u32) -> u32 {
+    let p = prev_off as usize;
+    if p > 1 && p < strtab.len() {
+        if let Some(rel) = strtab[p..].iter().position(|&b| b == 0) {
+            return (p + rel + 1) as u32;
+        }
+    }
+    prev_off
+}
+
 /// Lossless, 100% bijective in-place columnar delta-plane transform for structured linker tables.
-fn transform_lkm_table_in_place(slice: &mut [u8], kind: u8, encode: bool) -> Result<()> {
+/// `strtab_opt` is required for `LKM_KIND_MACHO_NLIST_V2` and `LKM_KIND_ELF_SYM_V2` (next-NUL string prediction).
+fn transform_lkm_table_in_place(slice: &mut [u8], strtab_opt: Option<&[u8]>, kind: u8, encode: bool) -> Result<()> {
     match kind {
         LKM_KIND_MACHO_NLIST => {
             let n = slice.len() / 16;
@@ -1343,6 +1409,84 @@ fn transform_lkm_table_in_place(slice: &mut [u8], kind: u8, encode: bool) -> Res
                 slice[..n * 16].copy_from_slice(&tmp);
             }
         }
+        LKM_KIND_MACHO_NLIST_V2 => {
+            // STAB-aware predictive columnar delta-planing for Mach-O `nlist_64`:
+            // - Per `(n_type, n_sect != 0)` string-table predictor using `next_strtab_off(strtab, prev)`
+            // - Per `n_sect` address predictor (`sc != 0`), with `N_FUN(sc==0)` size lookahead for `N_BNSYM(0x2e)`
+            // - `sc == 0` values (function sizes/ordinals/abs) stay un-differenced small integers!
+            let strtab = strtab_opt.ok_or_else(|| anyhow::anyhow!("LKM1 NLIST_V2 missing strtab"))?;
+            let n = slice.len() / 16;
+            if n == 0 { return Ok(()); }
+            let mut tmp = vec![0u8; n * 16];
+            let mut prev_s = [0u32; 512]; // indexed by (n_type as usize) * 2 + usize::from(n_sect != 0)
+            let mut prev_v = [0u64; 256]; // indexed by n_sect
+            let mut pending_sz = 0u64;
+            if encode {
+                for i in 0..n {
+                    let o = i * 16;
+                    let s = u32::from_le_bytes(slice[o..o + 4].try_into().unwrap());
+                    let t = slice[o + 4];
+                    let sc = slice[o + 5];
+                    let v = u64::from_le_bytes(slice[o + 8..o + 16].try_into().unwrap());
+                    let ks = (t as usize) * 2 + usize::from(sc != 0);
+                    let pred_s = next_strtab_off(strtab, prev_s[ks]);
+                    let ds = zz32(s.wrapping_sub(pred_s) as i32).to_le_bytes();
+                    prev_s[ks] = s;
+                    let dv_raw = if sc != 0 {
+                        let pv = prev_v[sc as usize];
+                        let pred_v = if t == 0x2e { pv.wrapping_add(pending_sz) } else { pv };
+                        if t == 0x2e { pending_sz = 0; }
+                        prev_v[sc as usize] = v;
+                        v.wrapping_sub(pred_v)
+                    } else {
+                        if t == 0x24 { pending_sz = v; }
+                        v
+                    };
+                    let dv = zz64(dv_raw as i64).to_le_bytes();
+                    tmp[i] = t;
+                    tmp[n + i] = sc;
+                    tmp[2 * n + i] = slice[o + 6];
+                    tmp[3 * n + i] = slice[o + 7];
+                    for p in 0..4 { tmp[(4 + p) * n + i] = ds[p]; }
+                    for p in 0..8 { tmp[(8 + p) * n + i] = dv[p]; }
+                }
+                slice[..n * 16].copy_from_slice(&tmp);
+            } else {
+                for i in 0..n {
+                    let o = i * 16;
+                    let t = slice[i];
+                    let sc = slice[n + i];
+                    let ds = u32::from_le_bytes([
+                        slice[4 * n + i], slice[5 * n + i], slice[6 * n + i], slice[7 * n + i],
+                    ]);
+                    let mut vb = [0u8; 8];
+                    for p in 0..8 { vb[p] = slice[(8 + p) * n + i]; }
+                    let dv = unzz64(u64::from_le_bytes(vb)) as u64;
+                    let ks = (t as usize) * 2 + usize::from(sc != 0);
+                    let pred_s = next_strtab_off(strtab, prev_s[ks]);
+                    let s = pred_s.wrapping_add(unzz32(ds) as u32);
+                    prev_s[ks] = s;
+                    let v = if sc != 0 {
+                        let pv = prev_v[sc as usize];
+                        let pred_v = if t == 0x2e { pv.wrapping_add(pending_sz) } else { pv };
+                        if t == 0x2e { pending_sz = 0; }
+                        let val = pred_v.wrapping_add(dv);
+                        prev_v[sc as usize] = val;
+                        val
+                    } else {
+                        if t == 0x24 { pending_sz = dv; }
+                        dv
+                    };
+                    tmp[o..o + 4].copy_from_slice(&s.to_le_bytes());
+                    tmp[o + 4] = t;
+                    tmp[o + 5] = sc;
+                    tmp[o + 6] = slice[2 * n + i];
+                    tmp[o + 7] = slice[3 * n + i];
+                    tmp[o + 8..o + 16].copy_from_slice(&v.to_le_bytes());
+                }
+                slice[..n * 16].copy_from_slice(&tmp);
+            }
+        }
         LKM_KIND_PE_PDATA => {
             let n = slice.len() / 12;
             if n == 0 { return Ok(()); }
@@ -1379,6 +1523,50 @@ fn transform_lkm_table_in_place(slice: &mut [u8], kind: u8, encode: bool) -> Res
                     let e = pb.wrapping_add(fl);
                     pu = pu.wrapping_add(unzz32(du) as u32);
                     tmp[o..o + 4].copy_from_slice(&pb.to_le_bytes());
+                    tmp[o + 4..o + 8].copy_from_slice(&e.to_le_bytes());
+                    tmp[o + 8..o + 12].copy_from_slice(&pu.to_le_bytes());
+                }
+                slice[..n * 12].copy_from_slice(&tmp);
+            }
+        }
+        LKM_KIND_PE_PDATA_V2 => {
+            // Predict `begin[i]` from `prev_end` (inter-function gap is almost always 0..15 B padding!)
+            let n = slice.len() / 12;
+            if n == 0 { return Ok(()); }
+            let mut tmp = vec![0u8; n * 12];
+            if encode {
+                let mut pe = 0u32;
+                let mut pu = 0u32;
+                for i in 0..n {
+                    let o = i * 12;
+                    let b = u32::from_le_bytes(slice[o..o + 4].try_into().unwrap());
+                    let e = u32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap());
+                    let u = u32::from_le_bytes(slice[o + 8..o + 12].try_into().unwrap());
+                    let gap = zz32(b.wrapping_sub(pe) as i32).to_le_bytes();
+                    let fl = e.wrapping_sub(b).to_le_bytes();
+                    let du = zz32(u.wrapping_sub(pu) as i32).to_le_bytes();
+                    pe = e;
+                    pu = u;
+                    for p in 0..4 {
+                        tmp[p * n + i] = gap[p];
+                        tmp[(4 + p) * n + i] = fl[p];
+                        tmp[(8 + p) * n + i] = du[p];
+                    }
+                }
+                slice[..n * 12].copy_from_slice(&tmp);
+            } else {
+                let mut pe = 0u32;
+                let mut pu = 0u32;
+                for i in 0..n {
+                    let o = i * 12;
+                    let gap = u32::from_le_bytes([slice[i], slice[n + i], slice[2 * n + i], slice[3 * n + i]]);
+                    let fl = u32::from_le_bytes([slice[4 * n + i], slice[5 * n + i], slice[6 * n + i], slice[7 * n + i]]);
+                    let du = u32::from_le_bytes([slice[8 * n + i], slice[9 * n + i], slice[10 * n + i], slice[11 * n + i]]);
+                    let b = pe.wrapping_add(unzz32(gap) as u32);
+                    let e = b.wrapping_add(fl);
+                    pu = pu.wrapping_add(unzz32(du) as u32);
+                    pe = e;
+                    tmp[o..o + 4].copy_from_slice(&b.to_le_bytes());
                     tmp[o + 4..o + 8].copy_from_slice(&e.to_le_bytes());
                     tmp[o + 8..o + 12].copy_from_slice(&pu.to_le_bytes());
                 }
@@ -1474,6 +1662,104 @@ fn transform_lkm_table_in_place(slice: &mut [u8], kind: u8, encode: bool) -> Res
                     tmp[o + 6] = slice[6 * n + i];
                     tmp[o + 7] = slice[7 * n + i];
                     tmp[o + 8..o + 16].copy_from_slice(&pv.to_le_bytes());
+                    tmp[o + 16..o + 24].copy_from_slice(&sb);
+                }
+                slice[..n * 24].copy_from_slice(&tmp);
+            }
+        }
+        LKM_KIND_ELF_SYM_V2 => {
+            // Predictive ELF `.symtab`/`.dynsym`:
+            // - Next-NUL `st_name` prediction from linked `.strtab`/`.dynstr` (skipping `st_name == 0`)
+            // - Per-`shndx` `st_value` prediction using `prev_val[shndx] + prev_size[shndx]`
+            let strtab = strtab_opt.ok_or_else(|| anyhow::anyhow!("LKM1 ELF_SYM_V2 missing strtab"))?;
+            let n = slice.len() / 24;
+            if n == 0 { return Ok(()); }
+            let mut tmp = vec![0u8; n * 24];
+            let mut prev_n = 0u32;
+            let mut prev_v: std::collections::HashMap<u16, (u64, u64)> = std::collections::HashMap::new();
+            if encode {
+                for i in 0..n {
+                    let o = i * 24;
+                    let nm = u32::from_le_bytes(slice[o..o + 4].try_into().unwrap());
+                    let info = slice[o + 4];
+                    let oth = slice[o + 5];
+                    let shn = u16::from_le_bytes(slice[o + 6..o + 8].try_into().unwrap());
+                    let val = u64::from_le_bytes(slice[o + 8..o + 16].try_into().unwrap());
+                    let ssz = u64::from_le_bytes(slice[o + 16..o + 24].try_into().unwrap());
+                    let pred_n = if prev_n > 0 && (prev_n as usize) < strtab.len() {
+                        strtab[prev_n as usize..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|r| (prev_n as usize + r + 1) as u32)
+                            .unwrap_or(prev_n)
+                    } else {
+                        prev_n
+                    };
+                    let dn = zz32(nm.wrapping_sub(pred_n) as i32).to_le_bytes();
+                    if nm != 0 { prev_n = nm; }
+                    let dv_raw = if shn != 0 && shn < 0xfff0 {
+                        let (pv, psz) = prev_v.get(&shn).copied().unwrap_or((0, 0));
+                        let pred_v = pv.wrapping_add(psz);
+                        prev_v.insert(shn, (val, ssz));
+                        val.wrapping_sub(pred_v)
+                    } else {
+                        val
+                    };
+                    let dv = zz64(dv_raw as i64).to_le_bytes();
+                    let sb = ssz.to_le_bytes();
+                    tmp[i] = info;
+                    tmp[n + i] = oth;
+                    tmp[2 * n + i] = (shn & 0xff) as u8;
+                    tmp[3 * n + i] = (shn >> 8) as u8;
+                    for p in 0..4 { tmp[(4 + p) * n + i] = dn[p]; }
+                    for p in 0..8 {
+                        tmp[(8 + p) * n + i] = dv[p];
+                        tmp[(16 + p) * n + i] = sb[p];
+                    }
+                }
+                slice[..n * 24].copy_from_slice(&tmp);
+            } else {
+                for i in 0..n {
+                    let o = i * 24;
+                    let info = slice[i];
+                    let oth = slice[n + i];
+                    let shn = u16::from_le_bytes([slice[2 * n + i], slice[3 * n + i]]);
+                    let dn = u32::from_le_bytes([
+                        slice[4 * n + i], slice[5 * n + i], slice[6 * n + i], slice[7 * n + i],
+                    ]);
+                    let mut vb = [0u8; 8];
+                    let mut sb = [0u8; 8];
+                    for p in 0..8 {
+                        vb[p] = slice[(8 + p) * n + i];
+                        sb[p] = slice[(16 + p) * n + i];
+                    }
+                    let dv = unzz64(u64::from_le_bytes(vb)) as u64;
+                    let ssz = u64::from_le_bytes(sb);
+                    let pred_n = if prev_n > 0 && (prev_n as usize) < strtab.len() {
+                        strtab[prev_n as usize..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|r| (prev_n as usize + r + 1) as u32)
+                            .unwrap_or(prev_n)
+                    } else {
+                        prev_n
+                    };
+                    let nm = pred_n.wrapping_add(unzz32(dn) as u32);
+                    if nm != 0 { prev_n = nm; }
+                    let val = if shn != 0 && shn < 0xfff0 {
+                        let (pv, psz) = prev_v.get(&shn).copied().unwrap_or((0, 0));
+                        let pred_v = pv.wrapping_add(psz);
+                        let v = pred_v.wrapping_add(dv);
+                        prev_v.insert(shn, (v, ssz));
+                        v
+                    } else {
+                        dv
+                    };
+                    tmp[o..o + 4].copy_from_slice(&nm.to_le_bytes());
+                    tmp[o + 4] = info;
+                    tmp[o + 5] = oth;
+                    tmp[o + 6..o + 8].copy_from_slice(&shn.to_le_bytes());
+                    tmp[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
                     tmp[o + 16..o + 24].copy_from_slice(&sb);
                 }
                 slice[..n * 24].copy_from_slice(&tmp);
@@ -1649,16 +1935,212 @@ fn find_macho_codesig_sha256_slots(raw: &[u8], cs_off: usize, cs_sz: usize) -> V
     out
 }
 
-/// Apply `LKM1` (zero-byte derived `.eh_frame_hdr`, `.gnu.hash`, and Mach-O `LC_CODE_SIGNATURE`
-/// SHA-256 CodeDirectory synthesis + columnar delta-planed linker tables) in place!
+#[inline]
+fn uleb64_len(mut v: u64) -> usize {
+    let mut n = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn push_uleb64(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            out.push(b | 0x80);
+        } else {
+            out.push(b);
+            break;
+        }
+    }
+}
+
+/// Zero-byte derived synthesis of Apple `ld64`/`ld-prime` Mach-O dyld export trie from `LC_SYMTAB`
+/// (`nlist_64` + string table) + `__TEXT` `vmaddr`.
+/// Returns synthesized trie bytes (exact length `exp_sz` with trailing zero alignment padding) if valid.
+fn synthesize_macho_export_trie(
+    nlist: &[u8],
+    strtab: &[u8],
+    text_vmaddr: u64,
+    exp_sz: usize,
+    root_pad: u8,
+) -> Option<Vec<u8>> {
+    let nsyms = nlist.len() / 16;
+    let mut syms: Vec<(&[u8], u64, u64)> = Vec::new();
+    for i in 0..nsyms {
+        let o = i * 16;
+        let t = nlist[o + 4];
+        if t != 0x0F {
+            continue; // N_EXT | N_SECT
+        }
+        let s = u32::from_le_bytes(nlist[o..o + 4].try_into().unwrap()) as usize;
+        let desc = u16::from_le_bytes(nlist[o + 6..o + 8].try_into().unwrap());
+        let val = u64::from_le_bytes(nlist[o + 8..o + 16].try_into().unwrap());
+        if s >= strtab.len() || val < text_vmaddr {
+            return None;
+        }
+        let nul = strtab[s..].iter().position(|&b| b == 0)?;
+        let name = &strtab[s..s + nul];
+        if name.is_empty() {
+            return None;
+        }
+        let fl = if (desc & 0x0080) != 0 { 0x04u64 } else { 0u64 }; // N_WEAK_DEF -> EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION
+        syms.push((name, fl, val - text_vmaddr));
+    }
+    if syms.is_empty() {
+        return None;
+    }
+    syms.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    struct TrieNode<'a> {
+        term: Vec<u8>,
+        children: Vec<(&'a [u8], usize)>,
+        off: usize,
+    }
+    let mut nodes: Vec<TrieNode> = Vec::with_capacity(syms.len() * 2);
+    nodes.push(TrieNode { term: Vec::new(), children: Vec::new(), off: 0 });
+
+    for (name, fl, addr) in syms {
+        let mut cur = 0usize;
+        let mut rem = name;
+        while !rem.is_empty() {
+            let mut found = None;
+            for (ci, &(edge, child_idx)) in nodes[cur].children.iter().enumerate() {
+                if edge[0] == rem[0] {
+                    found = Some((ci, edge, child_idx));
+                    break;
+                }
+            }
+            match found {
+                None => {
+                    let nn = nodes.len();
+                    nodes.push(TrieNode { term: Vec::new(), children: Vec::new(), off: 0 });
+                    nodes[cur].children.push((rem, nn));
+                    cur = nn;
+                    rem = &[];
+                }
+                Some((ci, edge, child_idx)) => {
+                    let lim = edge.len().min(rem.len());
+                    let mut k = 0usize;
+                    while k < lim && edge[k] == rem[k] {
+                        k += 1;
+                    }
+                    if k == edge.len() {
+                        cur = child_idx;
+                        rem = &rem[k..];
+                    } else {
+                        let mid = nodes.len();
+                        nodes.push(TrieNode {
+                            term: Vec::new(),
+                            children: vec![(&edge[k..], child_idx)],
+                            off: 0,
+                        });
+                        nodes[cur].children[ci] = (&edge[..k], mid);
+                        cur = mid;
+                        rem = &rem[k..];
+                    }
+                }
+            }
+        }
+        let term = &mut nodes[cur].term;
+        term.clear();
+        push_uleb64(term, fl);
+        push_uleb64(term, addr);
+    }
+
+    // Sort children lexicographically at every node (ld64/ld-prime canonical order)
+    for nd in &mut nodes {
+        if nd.children.len() > 1 {
+            nd.children.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        }
+    }
+
+    // Order nodes: root FIRST, then post-order DFS of root's children (iterative stack, no recursion limit)
+    let mut ordered: Vec<usize> = Vec::with_capacity(nodes.len());
+    ordered.push(0);
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(128);
+    for &(_, ch) in nodes[0].children.iter().rev() {
+        stack.push((ch, 0));
+    }
+    while let Some((nid, ci)) = stack.pop() {
+        if ci < nodes[nid].children.len() {
+            stack.push((nid, ci + 1));
+            let ch = nodes[nid].children[ci].1;
+            stack.push((ch, 0));
+        } else {
+            ordered.push(nid);
+        }
+    }
+
+    // Fixed-point offset convergence
+    let pad = root_pad as usize;
+    let mut total = 0usize;
+    for _ in 0..16 {
+        let mut cur_off = 0usize;
+        let mut changed = false;
+        for (idx, &nid) in ordered.iter().enumerate() {
+            if nodes[nid].off != cur_off {
+                nodes[nid].off = cur_off;
+                changed = true;
+            }
+            let nd = &nodes[nid];
+            let mut sz = uleb64_len(nd.term.len() as u64) + nd.term.len() + 1;
+            for &(edge, ch) in &nd.children {
+                sz += edge.len() + 1 + uleb64_len(nodes[ch].off as u64);
+            }
+            cur_off += sz;
+            if idx == 0 {
+                cur_off += pad;
+            }
+        }
+        total = cur_off;
+        if !changed {
+            break;
+        }
+    }
+    if total > exp_sz {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(exp_sz);
+    for (idx, &nid) in ordered.iter().enumerate() {
+        let nd = &nodes[nid];
+        push_uleb64(&mut out, nd.term.len() as u64);
+        out.extend_from_slice(&nd.term);
+        if nd.children.len() > 255 {
+            return None;
+        }
+        out.push(nd.children.len() as u8);
+        for &(edge, ch) in &nd.children {
+            out.extend_from_slice(edge);
+            out.push(0);
+            push_uleb64(&mut out, nodes[ch].off as u64);
+        }
+        if idx == 0 && pad > 0 {
+            out.resize(out.len() + pad, 0);
+        }
+    }
+    out.resize(exp_sz, 0);
+    Some(out)
+}
+
+/// Apply `LKM1` (zero-byte derived `.eh_frame_hdr`, `.gnu.hash`, Mach-O export trie, and
+/// Mach-O `LC_CODE_SIGNATURE` SHA-256 CodeDirectory synthesis + predictive columnar delta-planed
+/// linker tables) in place!
+#[allow(clippy::too_many_arguments)]
 fn apply_lkm_in_place(
     body: &mut [u8],
     raw_orig: Option<&[u8]>,
     eh_opt: Option<BinSec>,
     eh_hdr_opt: Option<BinSec>,
     gnu_hash_opt: Option<(BinSec, BinSec, BinSec)>,
+    macho_export_opt: Option<(usize, usize, usize, usize, usize, usize, u64)>,
     macho_codesig_opt: Option<(usize, usize)>,
-    tables: &[(u8, usize, usize)],
+    tables: &[(u8, usize, usize, usize, usize)],
 ) -> Option<Vec<u8>> {
     let mut rec_bytes = Vec::new();
     let mut n_recs = 0u32;
@@ -1709,6 +2191,35 @@ fn apply_lkm_in_place(
         }
     }
 
+    // Zero-byte Mach-O Export Trie synthesis (check BEFORE `nlist_64` gets columnar-transformed!)
+    if let Some((eo, es, syo, sys, sto, sts, text_vm)) = macho_export_opt {
+        if eo.saturating_add(es) <= body.len()
+            && syo.saturating_add(sys) <= body.len()
+            && sto.saturating_add(sts) <= body.len()
+        {
+            for root_pad in [2u8, 3u8, 0u8, 1u8, 4u8] {
+                if let Some(rebuilt) = synthesize_macho_export_trie(
+                    &body[syo..syo + sys],
+                    &body[sto..sto + sts],
+                    text_vm,
+                    es,
+                    root_pad,
+                ) {
+                    if rebuilt.as_slice() == &body[eo..eo + es] {
+                        body[eo..eo + es].fill(0);
+                        rec_bytes.push(LKM_KIND_MACHO_EXPORT_TRIE);
+                        for v in [eo as u64, es as u64, syo as u64, sys as u64, sto as u64, sts as u64, text_vm] {
+                            rec_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        rec_bytes.push(root_pad);
+                        n_recs += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // Zero-byte Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 page hash recomputation!
     if let (Some(orig), Some((cs_off, cs_sz))) = (raw_orig, macho_codesig_opt) {
         for (arr_off, code_lim, page_sz, n_code) in find_macho_codesig_sha256_slots(orig, cs_off, cs_sz) {
@@ -1726,8 +2237,26 @@ fn apply_lkm_in_place(
         }
     }
 
-    for &(kind, off, sz) in tables {
-        if off.saturating_add(sz) <= body.len() && transform_lkm_table_in_place(&mut body[off..off + sz], kind, true).is_ok() {
+    for &(kind, off, sz, str_off, str_sz) in tables {
+        if off.saturating_add(sz) > body.len() {
+            continue;
+        }
+        let needs_str = kind == LKM_KIND_MACHO_NLIST_V2 || kind == LKM_KIND_ELF_SYM_V2;
+        if needs_str {
+            if str_off.saturating_add(str_sz) > body.len()
+                || (off < str_off + str_sz && str_off < off + sz)
+            {
+                continue;
+            }
+            let st_copy = body[str_off..str_off + str_sz].to_vec();
+            if transform_lkm_table_in_place(&mut body[off..off + sz], Some(&st_copy), kind, true).is_ok() {
+                rec_bytes.push(kind);
+                for v in [off as u64, sz as u64, str_off as u64, str_sz as u64] {
+                    rec_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                n_recs += 1;
+            }
+        } else if transform_lkm_table_in_place(&mut body[off..off + sz], None, kind, true).is_ok() {
             rec_bytes.push(kind);
             rec_bytes.extend_from_slice(&(off as u64).to_le_bytes());
             rec_bytes.extend_from_slice(&(sz as u64).to_le_bytes());
@@ -1765,20 +2294,22 @@ fn peel_lkm_trailer(sideband: &[u8]) -> (&[u8], Option<&[u8]>) {
 }
 
 /// Restore LKM1 records:
-/// - Phase A (`post_core == false`): restore columnar tables + `.eh_frame_hdr` + `.gnu.hash`
-///   (ordered so columnar `.dynsym` is restored BEFORE `.gnu.hash` synthesizes from it!)
+/// - Phase A (`post_core == false`): restore columnar tables + `.eh_frame_hdr` + `.gnu.hash` + Mach-O export trie
+///   (ordered so columnar `.dynsym` / `nlist_64` are restored BEFORE derived sections synthesize from them!)
 /// - Phase B (`post_core == true`): recompute Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256
 ///   page hashes AFTER core `ECA2`/`ECX3` has fully restored `[0..code_limit)`!
 fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> {
     let n_recs = u32::from_le_bytes(tr[4..8].try_into().unwrap()) as usize;
     let mut pos = 8usize;
     let end = tr.len() - 8;
-    // Collect records so we can run columnar tables before derived sections (`gnu.hash` depends on `.dynsym`!)
+    // Collect records so we can run columnar tables before derived sections (`gnu.hash` / export trie depend on symtab!)
     type EhHdrRec = (u64, usize, usize, u64, usize, usize, [u8; 4]);
     type GnuHashRec = (usize, usize, usize, usize, usize, usize, [u8; 16]);
-    let mut table_recs: Vec<(u8, usize, usize)> = Vec::new();
+    type ExportTrieRec = (usize, usize, usize, usize, usize, usize, u64, u8);
+    let mut table_recs: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut eh_hdr_recs: Vec<EhHdrRec> = Vec::new();
     let mut gnu_hash_recs: Vec<GnuHashRec> = Vec::new();
+    let mut export_trie_recs: Vec<ExportTrieRec> = Vec::new();
     let mut codesig_recs: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     for _ in 0..n_recs {
@@ -1818,6 +2349,20 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                 ));
                 pos += 64;
             }
+            LKM_KIND_MACHO_EXPORT_TRIE => {
+                if pos + 57 > end { bail!("truncated LKM1 EXPORT_TRIE record"); }
+                export_trie_recs.push((
+                    u64_at(pos) as usize,
+                    u64_at(pos + 8) as usize,
+                    u64_at(pos + 16) as usize,
+                    u64_at(pos + 24) as usize,
+                    u64_at(pos + 32) as usize,
+                    u64_at(pos + 40) as usize,
+                    u64_at(pos + 48),
+                    tr[pos + 56],
+                ));
+                pos += 57;
+            }
             LKM_KIND_MACHO_CODESIG => {
                 if pos + 24 > end { bail!("truncated LKM1 CODESIG record"); }
                 codesig_recs.push((
@@ -1828,9 +2373,20 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                 ));
                 pos += 24;
             }
+            LKM_KIND_MACHO_NLIST_V2 | LKM_KIND_ELF_SYM_V2 => {
+                if pos + 32 > end { bail!("truncated LKM1 V2 table record"); }
+                table_recs.push((
+                    kind,
+                    u64_at(pos) as usize,
+                    u64_at(pos + 8) as usize,
+                    u64_at(pos + 16) as usize,
+                    u64_at(pos + 24) as usize,
+                ));
+                pos += 32;
+            }
             _ => {
                 if pos + 16 > end { bail!("truncated LKM1 table record"); }
-                table_recs.push((kind, u64_at(pos) as usize, u64_at(pos + 8) as usize));
+                table_recs.push((kind, u64_at(pos) as usize, u64_at(pos + 8) as usize, 0, 0));
                 pos += 16;
             }
         }
@@ -1840,11 +2396,21 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
     }
 
     if !post_core {
-        for (kind, off, sz) in table_recs {
+        for (kind, off, sz, str_off, str_sz) in table_recs {
             if off.saturating_add(sz) > body.len() {
                 bail!("LKM1 table bounds exceed body");
             }
-            transform_lkm_table_in_place(&mut body[off..off + sz], kind, false)?;
+            if kind == LKM_KIND_MACHO_NLIST_V2 || kind == LKM_KIND_ELF_SYM_V2 {
+                if str_off.saturating_add(str_sz) > body.len()
+                    || (off < str_off + str_sz && str_off < off + sz)
+                {
+                    bail!("LKM1 V2 strtab bounds invalid");
+                }
+                let st_copy = body[str_off..str_off + str_sz].to_vec();
+                transform_lkm_table_in_place(&mut body[off..off + sz], Some(&st_copy), kind, false)?;
+            } else {
+                transform_lkm_table_in_place(&mut body[off..off + sz], None, kind, false)?;
+            }
         }
         for (eh_addr, eh_off, eh_sz, hdr_addr, hdr_off, hdr_sz, prefix) in eh_hdr_recs {
             if eh_off.saturating_add(eh_sz) > body.len() || hdr_off.saturating_add(hdr_sz) > body.len() {
@@ -1870,6 +2436,26 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                 bail!("LKM1 synthesized .gnu.hash len {} != {gs}", rebuilt.len());
             }
             body[go..go + gs].copy_from_slice(&rebuilt);
+        }
+        for (eo, es, syo, sys, sto, sts, text_vm, root_pad) in export_trie_recs {
+            if eo.saturating_add(es) > body.len()
+                || syo.saturating_add(sys) > body.len()
+                || sto.saturating_add(sts) > body.len()
+            {
+                bail!("LKM1 EXPORT_TRIE bounds exceed body");
+            }
+            let rebuilt = synthesize_macho_export_trie(
+                &body[syo..syo + sys],
+                &body[sto..sto + sts],
+                text_vm,
+                es,
+                root_pad,
+            )
+            .ok_or_else(|| anyhow::anyhow!("LKM1 failed to synthesize Mach-O export trie"))?;
+            if rebuilt.len() != es {
+                bail!("LKM1 synthesized export trie len {} != {es}", rebuilt.len());
+            }
+            body[eo..eo + es].copy_from_slice(&rebuilt);
         }
     } else {
         for (arr_off, code_lim, page_sz, n_code) in codesig_recs {
@@ -1945,6 +2531,7 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
             pb.eh,
             pb.eh_hdr,
             pb.gnu_hash,
+            pb.macho_export_trie,
             None,
             &pb.lkm_tables,
         );
