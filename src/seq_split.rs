@@ -59,8 +59,13 @@ extern "C" {
 const ZSTD_RESET_SESSION_ONLY: c_int = 1;
 const ZSTD_C_COMPRESSION_LEVEL: c_int = 100;
 const ZSTD_C_WINDOW_LOG: c_int = 101;
+const ZSTD_C_HASH_LOG: c_int = 102;
+const ZSTD_C_CHAIN_LOG: c_int = 103;
+const ZSTD_C_SEARCH_LOG: c_int = 104;
 const ZSTD_C_MIN_MATCH: c_int = 105;
+const ZSTD_C_TARGET_LENGTH: c_int = 106;
 const ZSTD_C_ENABLE_LDM: c_int = 160;
+const ZSTD_C_LDM_MIN_MATCH: c_int = 162;
 const ZSTD_C_CONTENT_SIZE_FLAG: c_int = 200;
 const ZSTD_C_DICT_ID_FLAG: c_int = 202;
 const ZSTD_C_BLOCK_DELIMITERS: c_int = 1008; // ZSTD_c_experimentalParam11 (0 = noBlockDelimiters)
@@ -119,23 +124,20 @@ pub fn compress_section_chunks_single_pass(
     if chunk_spans.is_empty() {
         return Ok(Vec::new());
     }
-    // Determine windowLog covering `max_prefix + max_chunk_len` (clamped to 18..=24 = 256 KiB..16 MiB).
+    // Determine windowLog covering `max_prefix + max_chunk_len` (clamped to 18..=26 = 256 KiB..64 MiB).
     let max_chunk = chunk_spans.iter().map(|&(_, l)| l).max().unwrap_or(0);
     let mut wlog = 18u32;
     let target_win = (max_prefix + max_chunk).min(section.len()).max(256 * 1024);
-    while wlog < 24 && (1usize << wlog) < target_win {
+    while wlog < 26 && (1usize << wlog) < target_win {
         wlog += 1;
     }
 
-    // Step 1: Run `ZSTD_generateSequences` ONCE across the entire section!
-    // Note: `ZSTD_generateSequences` runs in segments if section > 64 MiB to bound peak memory
-    // (keeping a `max_prefix` overlap so every chunk still gets full prefix context!).
-    let seg_cap = 32 * 1024 * 1024usize;
+    // Step 1: Run `ZSTD_generateSequences` ONCE across the entire section (using up to 64 MiB
+    // segments so even 55 MiB `.rdata` / 35 MiB `.text` run in ONE continuous pass!).
+    let seg_cap = 64 * 1024 * 1024usize;
     let mut per_chunk_seqs: Vec<Vec<ZstdSequence>> = vec![Vec::new(); chunk_spans.len()];
 
-    // Partition `chunk_spans` into contiguous segments of <= `seg_cap` bytes so large sections
-    // (e.g. 52 MiB PE `.rdata`) can even run `ZSTD_generateSequences` in parallel across segments!
-    let mut segs: Vec<(usize, usize, usize, usize)> = Vec::new(); // (first_ci, last_ci_excl, seg_start, seg_end)
+    let mut segs: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut ci = 0usize;
     while ci < chunk_spans.len() {
         let first_ci = ci;
@@ -162,10 +164,23 @@ pub fn compress_section_chunks_single_pass(
             let slice = &section[warm_start..seg_end];
             let cctx = RawCCtx::new()?;
             unsafe {
-                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, level), "level")?;
+                // At level >= 19, unlock ultra-level matchfinding (`level 22` equivalent: deep B-tree
+                // `chainLog = (wlog + 1).min(27)`, `hashLog = wlog.min(25)`, `searchLog = 9`,
+                // `targetLength = 512`) + LDM (`ldmMinMatch = 32`) in ONE single pass!
+                let eff_level = if level >= 19 { 22 } else { level };
+                check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, eff_level), "level")?;
                 check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_WINDOW_LOG, wlog as c_int), "wlog")?;
+                if level >= 19 {
+                    let clog = (wlog + 1).min(27);
+                    let hlog = wlog.min(25);
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_CHAIN_LOG, clog as c_int), "clog")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_HASH_LOG, hlog as c_int), "hlog")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_SEARCH_LOG, 9), "slog")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_TARGET_LENGTH, 512), "tlen")?;
+                }
                 if slice.len() > (4 << 20) && wlog >= 23 {
                     check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_ENABLE_LDM, 1), "ldm")?;
+                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_LDM_MIN_MATCH, 32), "ldm_mm")?;
                 }
             }
             let seq_cap = unsafe { ZSTD_sequenceBound(slice.len()) };
@@ -272,7 +287,7 @@ pub fn compress_section_chunks_single_pass(
             let pref_len = c_start - c_start.saturating_sub(max_prefix);
             let mut chunk_wl = 10u32;
             let need_win = (pref_len + c_len).max(1024);
-            while chunk_wl < 24 && (1usize << chunk_wl) < need_win {
+            while chunk_wl < 26 && (1usize << chunk_wl) < need_win {
                 chunk_wl += 1;
             }
             unsafe {

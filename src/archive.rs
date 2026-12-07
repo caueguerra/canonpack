@@ -329,9 +329,10 @@ fn zstd_compress_with_cdict_reuse<'a>(
 const OIFS_SOLO_BYTES: usize = 2048;
 const OIFS_SMALL_AVG_BYTES: usize = 8192;
 const STRIPE_BYTES: usize = 64 * 1024;
-/// Single-pass zero-blind-gap Zstd sequence-split predecessor window (16 MiB - 256 KiB so
-/// `prefix + chunk <= 16 MiB` fits cleanly inside `WindowLog = 24`!).
-const SEQ_SPLIT_PREFIX_BYTES: usize = 16 * 1024 * 1024 - 256 * 1024;
+/// Single-pass zero-blind-gap Zstd sequence-split predecessor window (64 MiB - 256 KiB so
+/// `prefix + chunk <= 64 MiB` fits cleanly inside `WindowLog = 26` — covering ENTIRE 30–55 MiB
+/// `.text` / `.rodata` / `.rdata` / `__const` sections end-to-end with ZERO blind gap!).
+const SEQ_SPLIT_PREFIX_BYTES: usize = 64 * 1024 * 1024 - 256 * 1024;
 const STRIPE_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 
 fn zstd_decompress_block(
