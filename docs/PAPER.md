@@ -2,7 +2,7 @@
 
 **Authors:** Caue Guerra (with experimental implementation in [`canonpack`](https://github.com/caueguerra/canonpack))
 **Date:** December 2026
-**Status:** Technical Report & Implementation Evaluation (`v0.4.0`, format `CPX5`)
+**Status:** Technical Report & Implementation Evaluation (`v0.5.0`, format `CPX5`)
 
 ---
 

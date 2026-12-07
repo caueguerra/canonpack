@@ -1373,7 +1373,11 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("SELF-UPDATE OK [ED25519 VERIFIED]"), "unexpected stdout: {stdout}");
+        assert!(
+            stdout.contains("SELF-UPDATE OK [ED25519 VERIFIED]")
+                || stdout.contains("SELF-UPDATE: already up to date [ED25519 VERIFIED]"),
+            "unexpected stdout: {stdout}"
+        );
         assert_eq!(redir_hits.load(Ordering::Relaxed), 1, "expected 302 redirect to be cached after first request");
         // Must have skipped the 3 MiB other-os blob completely!
         let fetched_b = cdn_bytes.load(Ordering::Relaxed);

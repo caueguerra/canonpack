@@ -284,9 +284,11 @@ fn run_self_update(src: &str, opts: &ExtractOpts, use_default_pubkey: bool) -> R
             None => None,
         };
 
+        // Always enable whole-file short-circuit reuse (`reflink: true`, falls back to fs::copy)
+        // so running `canonpack self-update` when already up to date fetches 0 payload blocks!
         let sync_opts = ExtractOpts {
             pubkey: effective_pubkey,
-            reflink: opts.reflink,
+            reflink: true,
             atomic: false,
             prefix: Some(platform_prefix.clone()),
             progress: None,
@@ -295,6 +297,17 @@ fn run_self_update(src: &str, opts: &ExtractOpts, use_default_pubkey: bool) -> R
         let new_bin = out_dir.join(bin_name);
         if !new_bin.is_file() {
             bail!("self-update archive did not contain `{platform_prefix}/{bin_name}`");
+        }
+
+        if stats.fetched_blocks == 0 {
+            println!(
+                "SELF-UPDATE: already up to date{} ({}) | verified manifest in {} reqs ({:.2} MB), 0 payload blocks fetched",
+                if stats.sig_verified { " [ED25519 VERIFIED]" } else { "" },
+                exe_canon.display(),
+                stats.http_requests,
+                stats.archive_bytes_downloaded as f64 / 1e6,
+            );
+            return Ok(());
         }
 
         // Atomic replace of the running executable (Unix rename replaces inode cleanly; Windows moves old aside first).

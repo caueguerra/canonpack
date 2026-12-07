@@ -1,4 +1,4 @@
-# `CPX5` Wire Format Specification (`canonpack` v0.1.1)
+# `CPX5` Wire Format Specification (`canonpack` v0.5.0)
 
 All multi-byte integers are **little-endian**. All cryptographic hashes are **256-bit `BLAKE3`**. All compressed sections use standard **Zstandard** (`zstd`).
 

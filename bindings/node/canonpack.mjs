@@ -10,6 +10,7 @@
  *     source: "https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk",
  *     baseDir: "./installed",
  *     outDir: "./updated",
+ *     pubkey: "./release.pub",
  *     prefix: "darwin-arm64",
  *     reflink: true,
  *     atomic: true,

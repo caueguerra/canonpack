@@ -6,8 +6,9 @@ Usage:
     cp = Canonpack()  # auto-locates libcanonpack.dylib / libcanonpack.so / canonpack.dll
     stats = cp.sync(
         "https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk",
-        base_dir="./installed",
         out_dir="./updated",
+        base_dir="./installed",
+        pubkey="./release.pub",
         prefix="darwin-arm64",
         reflink=True,
         atomic=True,
