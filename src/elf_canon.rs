@@ -28,8 +28,14 @@ const FAR_BR_SENTINEL32: i32 = 0x7FFF_FFFF;
 const FAR_BR_THRESH: i32 = 32_768;
 const MAGIC_ARM64_SB: &[u8; 4] = b"ECA1";
 const MAGIC_ARM64_V2_SB: &[u8; 4] = b"ECA2";
+const MAGIC_ARM64_V3_SB: &[u8; 4] = b"ECA3";
 const MAGIC_X64_V2_SB: &[u8; 4] = b"ECX2";
 const MAGIC_X64_V3_SB: &[u8; 4] = b"ECX3";
+const MAGIC_X64_V4_SB: &[u8; 4] = b"ECX4";
+/// Near-branch threshold for ARM64 `B`: keep |imm26| < 8192 insns (±32 KiB) verbatim in `__text`
+/// so intra-function branches take 0 sideband bytes; only far/tail-call `B` uses sentinel `0x0200_0000`!
+const ARM64_FAR_B_THRESH: i32 = 8192;
+const ARM64_FAR_B_SENTINEL: u32 = 0x0200_0000; // imm26 = -33_554_432 (minimum 26-bit signed int)
 const MAGIC_EH_TRAILER: &[u8; 4] = b"EHF1";
 const MAGIC_OIFS_TRAILER: &[u8; 4] = b"OFS1";
 /// Derived/Columnar Linker Metadata Trailer (`LKM1`):
@@ -2596,6 +2602,208 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
     Some(ce)
 }
 
+#[inline]
+fn read_uleb64(buf: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= buf.len() || shift > 63 {
+            bail!("truncated uleb64 in sideband");
+        }
+        let b = buf[*pos];
+        *pos += 1;
+        v |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(v);
+        }
+        shift += 7;
+    }
+}
+
+/// Frequency-ranked target-dictionary codec for high-repetition u32 address streams (`call`, `rip`, `bl`, `adrp`, `ptr`):
+/// - `top127` (frequency >= `min_count`, sorted by address for compact delta-varint) -> 1-byte rank `1..=127`
+/// - `rest` (other targets with frequency >= `min_count`, sorted by address) -> 2/3-byte varint rank `128..`
+/// - cold targets (frequency < `min_count`) -> rank `0` + delta-zigzag varint stream
+///
+/// Falls back to raw u32 (`mode = 0`) for tiny streams (`< 512` items).
+fn encode_hot_u32_stream(out: &mut Vec<u8>, vals: &[u32], min_count: u32) {
+    if vals.len() < 512 {
+        out.push(0); // mode 0: raw u32[]
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return;
+    }
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(vals.len() / 4);
+    for &v in vals {
+        *counts.entry(v).or_insert(0) += 1;
+    }
+    let mut multi: Vec<(u32, u32)> = counts
+        .into_iter()
+        .filter(|&(_, c)| c >= min_count)
+        .collect();
+    if multi.is_empty() {
+        out.push(0);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return;
+    }
+    multi.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let n_top = multi.len().min(127);
+    let mut top: Vec<u32> = multi[..n_top].iter().map(|&(k, _)| k).collect();
+    top.sort_unstable();
+    let mut rest: Vec<u32> = multi[n_top..].iter().map(|&(k, _)| k).collect();
+    rest.sort_unstable();
+
+    let mut rmap: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(top.len() + rest.len());
+    for (i, &k) in top.iter().enumerate() {
+        rmap.insert(k, (i + 1) as u32);
+    }
+    for (i, &k) in rest.iter().enumerate() {
+        rmap.insert(k, (128 + i) as u32);
+    }
+
+    out.push(1); // mode 1: top127 + sorted rest + delta-zigzag cold
+    push_uleb64(out, top.len() as u64);
+    push_uleb64(out, rest.len() as u64);
+    let mut pv = 0u32;
+    for &k in &top {
+        push_uleb64(out, k.wrapping_sub(pv) as u64);
+        pv = k;
+    }
+    pv = 0;
+    for &k in &rest {
+        push_uleb64(out, k.wrapping_sub(pv) as u64);
+        pv = k;
+    }
+    let mut cold = Vec::with_capacity(vals.len() / 2);
+    let mut ps = 0u32;
+    for &v in vals {
+        let r = rmap.get(&v).copied().unwrap_or(0);
+        push_uleb64(out, r as u64);
+        if r == 0 {
+            let d = v.wrapping_sub(ps) as i32;
+            ps = v;
+            push_uleb64(&mut cold, zz32(d) as u64);
+        }
+    }
+    out.extend_from_slice(&cold);
+}
+
+fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u32>> {
+    if *pos >= buf.len() {
+        bail!("truncated hot u32 stream mode");
+    }
+    let mode = buf[*pos];
+    *pos += 1;
+    let mut out = Vec::with_capacity(n);
+    if mode == 0 {
+        let need = n.checked_mul(4).ok_or_else(|| anyhow::anyhow!("hot u32 overflow"))?;
+        if *pos + need > buf.len() {
+            bail!("truncated raw u32 stream");
+        }
+        for i in 0..n {
+            let o = *pos + i * 4;
+            out.push(u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()));
+        }
+        *pos += need;
+        return Ok(out);
+    }
+    if mode != 1 {
+        bail!("unknown hot u32 stream mode {mode}");
+    }
+    let n_top = read_uleb64(buf, pos)? as usize;
+    let n_rest = read_uleb64(buf, pos)? as usize;
+    if n_top > 127 {
+        bail!("invalid n_top {n_top}");
+    }
+    let mut top = Vec::with_capacity(n_top);
+    let mut pv = 0u32;
+    for _ in 0..n_top {
+        pv = pv.wrapping_add(read_uleb64(buf, pos)? as u32);
+        top.push(pv);
+    }
+    let mut rest = Vec::with_capacity(n_rest);
+    pv = 0;
+    for _ in 0..n_rest {
+        pv = pv.wrapping_add(read_uleb64(buf, pos)? as u32);
+        rest.push(pv);
+    }
+    let mut ranks = Vec::with_capacity(n);
+    for _ in 0..n {
+        ranks.push(read_uleb64(buf, pos)? as u32);
+    }
+    let mut ps = 0u32;
+    for r in ranks {
+        if r == 0 {
+            let d = unzz32(read_uleb64(buf, pos)? as u32) as u32;
+            ps = ps.wrapping_add(d);
+            out.push(ps);
+        } else if r <= 127 {
+            let idx = (r - 1) as usize;
+            if idx >= top.len() { bail!("hot u32 top index OOB"); }
+            out.push(top[idx]);
+        } else {
+            let idx = (r - 128) as usize;
+            if idx >= rest.len() { bail!("hot u32 rest index OOB"); }
+            out.push(rest[idx]);
+        }
+    }
+    Ok(out)
+}
+
+/// Encode `u64` pointer stream: if all values fit within a 32-bit span from `min_v`, encode `(v - min_v) as u32`
+/// via `encode_hot_u32_stream`; otherwise emit raw `u64[]`.
+fn encode_hot_u64_stream(out: &mut Vec<u8>, vals: &[u64]) {
+    if vals.len() >= 512 {
+        let min_v = vals.iter().copied().min().unwrap();
+        let max_v = vals.iter().copied().max().unwrap();
+        if max_v.wrapping_sub(min_v) <= u32::MAX as u64 {
+            out.push(1);
+            out.extend_from_slice(&min_v.to_le_bytes());
+            let rel: Vec<u32> = vals.iter().map(|&v| (v - min_v) as u32).collect();
+            encode_hot_u32_stream(out, &rel, 3);
+            return;
+        }
+    }
+    out.push(0);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn decode_hot_u64_stream(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u64>> {
+    if *pos >= buf.len() {
+        bail!("truncated hot u64 stream mode");
+    }
+    let mode = buf[*pos];
+    *pos += 1;
+    if mode == 0 {
+        let need = n.checked_mul(8).ok_or_else(|| anyhow::anyhow!("hot u64 overflow"))?;
+        if *pos + need > buf.len() {
+            bail!("truncated raw u64 stream");
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let o = *pos + i * 8;
+            out.push(u64::from_le_bytes(buf[o..o + 8].try_into().unwrap()));
+        }
+        *pos += need;
+        return Ok(out);
+    }
+    if mode != 1 {
+        bail!("unknown hot u64 stream mode {mode}");
+    }
+    if *pos + 8 > buf.len() {
+        bail!("truncated hot u64 base");
+    }
+    let base = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    let rel = decode_hot_u32_stream(buf, pos, n)?;
+    Ok(rel.into_iter().map(|d| base.wrapping_add(d as u64)).collect())
+}
+
 fn push_zigzag_byte_planes(out: &mut Vec<u8>, vals: &[i32]) {
     let n = vals.len();
     let base = out.len();
@@ -2727,23 +2935,23 @@ fn canonicalize_x64_in_place(
         (0, 0)
     };
 
-    // ECX3 sideband header (72 bytes):
-    //   magic="ECX3"(4B), n_ckpts(4B; 0=serial, >0=parallel checkpoints at tail), tx_addr(8B), tx_off(8B),
-    //   tx_size(8B), ro_off(8B), ro_size(8B), n_call(4B), n_rip(4B), n_far_jmp(4B), n_far_jcc(4B), n_abs(4B), n_ptr(4B)
+    // ECX4 sideband header (72 bytes):
+    //   magic="ECX4"(4B), n_ckpts(4B), tx_addr(8B), tx_off(8B), tx_size(8B), ro_off(8B), ro_size(8B),
+    //   n_call(4B), n_rip(4B), n_far_jmp(4B), n_far_jcc(4B), n_abs(4B), n_ptr(4B)
     // Followed by:
-    //   call_targets(u32[]), rip_targets(u32[]), far_jmp_targets(u32[]), far_jcc_targets(u32[]),
-    //   abs32(u32[]), ptr64(u64[]), ckpts([u32; 6][n_ckpts])
+    //   hot_u32(call), hot_u32(rip), hot_u32(far_jmp), raw(far_jcc), hot_u32(abs), hot_u64(ptr), ckpts([u32; 6][n_ckpts])
     let n_ckpts = if ckpts.len() >= 2 && tx_sz <= u32::MAX as usize {
         ckpts.len() as u32
     } else {
         0u32
     };
-    let total_cap = 72
-        + (call_sb.len() + rip_sb.len() + far_jmp_sb.len() + far_jcc_sb.len() + abs_sb.len()) * 4
-        + ptr_sb.len() * 8
-        + (n_ckpts as usize) * 24;
-    let mut sb = Vec::with_capacity(total_cap);
-    sb.extend_from_slice(MAGIC_X64_V3_SB);
+    let mut sb = Vec::with_capacity(
+        72 + (call_sb.len() + rip_sb.len()) * 2
+            + (far_jmp_sb.len() + far_jcc_sb.len() + abs_sb.len()) * 4
+            + ptr_sb.len() * 4
+            + (n_ckpts as usize) * 24,
+    );
+    sb.extend_from_slice(MAGIC_X64_V4_SB);
     sb.extend_from_slice(&n_ckpts.to_le_bytes());
     for v in [tx.addr, tx.off, tx.size, ro_off, ro_sz] {
         sb.extend_from_slice(&v.to_le_bytes());
@@ -2758,12 +2966,12 @@ fn canonicalize_x64_in_place(
     ] {
         sb.extend_from_slice(&v.to_le_bytes());
     }
-    for v in call_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    for v in rip_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    for v in far_jmp_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    encode_hot_u32_stream(&mut sb, &call_sb, 3);
+    encode_hot_u32_stream(&mut sb, &rip_sb, 3);
+    encode_hot_u32_stream(&mut sb, &far_jmp_sb, 3);
     for v in far_jcc_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    for v in abs_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    for v in ptr_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    encode_hot_u32_stream(&mut sb, &abs_sb, 3);
+    encode_hot_u64_stream(&mut sb, &ptr_sb);
     if n_ckpts > 0 {
         for ck in &ckpts {
             for &v in ck {
@@ -2790,7 +2998,7 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
     let tc = &mut body[tx_off..tx_off + tx_sz];
 
     let mut bl_sb: Vec<u32> = Vec::with_capacity(tx_sz / 48);
-    let mut b_sb: Vec<i32> = Vec::with_capacity(tx_sz / 64);
+    let mut far_b_sb: Vec<u32> = Vec::with_capacity(tx_sz / 256);
     let mut adrp_sb: Vec<u32> = Vec::with_capacity(tx_sz / 32);
     let mut lo12_sb: Vec<u16> = Vec::with_capacity(tx_sz / 32);
 
@@ -2806,17 +3014,24 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
         }
 
         if (ins & 0x7C00_0000) == 0x1400_0000 {
-            let imm26 = (((ins & 0x03FF_FFFF) as i32) << 6) >> 6;
+            let imm26_raw = ins & 0x03FF_FFFF;
+            let imm26 = ((imm26_raw as i32) << 6) >> 6;
             if (ins & 0x8000_0000) != 0 {
-                // BL (call): store absolute target word address (high frequency reuse across calls)
+                // BL (call): store absolute target word address (already 4B-aligned!)
                 let tgt_word = ((pc >> 2) as i64).wrapping_add(imm26 as i64) as u32;
                 bl_sb.push(tgt_word);
+                let masked = ins & 0xFC00_0000;
+                tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
             } else {
-                // B (branch/tail-jump): store signed PC-relative imm26 (zigzag byte-planed in ECA2)
-                b_sb.push(imm26);
+                // B (branch/tail-call): keep intra-function near branches (|imm26| < 32 KiB) verbatim in __text
+                // (0 sideband bytes!); sentinel-mask only far/tail-call B as absolute target word!
+                if imm26.saturating_abs() >= ARM64_FAR_B_THRESH || imm26_raw == ARM64_FAR_B_SENTINEL {
+                    let tgt_word = ((pc >> 2) as i64).wrapping_add(imm26 as i64) as u32;
+                    far_b_sb.push(tgt_word);
+                    let masked = (ins & 0xFC00_0000) | ARM64_FAR_B_SENTINEL;
+                    tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
+                }
             }
-            let masked = ins & 0xFC00_0000;
-            tc[o..o + 4].copy_from_slice(&masked.to_le_bytes());
         } else if let Some(rd) = arm64_adrp_rd(ins) {
             let immlo = (ins >> 29) & 3;
             let immhi = (ins >> 5) & 0x7FFFF;
@@ -2863,33 +3078,34 @@ fn canonicalize_arm64_in_place(mut body: Vec<u8>, va_lo: u64, va_hi: u64, tx: Bi
         (0, 0)
     };
 
-    // ECA2 sideband header (68 bytes):
-    //   magic="ECA2"(4B), flags=0(4B), tx_addr(8B), tx_off(8B), tx_size(8B), ro_off(8B), ro_size(8B),
-    //   n_bl(4B), n_b(4B), n_adrp(4B), n_lo12(4B), n_ptr(4B)
+    // ECA3 sideband header (68 bytes):
+    //   magic="ECA3"(4B), flags=0(4B), tx_addr(8B), tx_off(8B), tx_size(8B), ro_off(8B), ro_size(8B),
+    //   n_bl(4B), n_far_b(4B), n_adrp(4B), n_lo12(4B), n_ptr(4B)
     // Followed by:
-    //   bl_targets(u32[]), zigzag_byte_planes(b_imm26: i32[]), adrp_pages(u32[]), lo12_imms(u16[]), ptr64(u64[])
+    //   hot_u32(bl), hot_u32(far_b), hot_u32(adrp), byte_planed_u16(lo12), hot_u64(ptr)
     let mut sb = Vec::with_capacity(
-        68 + (bl_sb.len() + b_sb.len() + adrp_sb.len()) * 4 + lo12_sb.len() * 2 + ptr_sb.len() * 8,
+        68 + (bl_sb.len() + far_b_sb.len() + adrp_sb.len()) * 2 + lo12_sb.len() * 2 + ptr_sb.len() * 4,
     );
-    sb.extend_from_slice(MAGIC_ARM64_V2_SB);
+    sb.extend_from_slice(MAGIC_ARM64_V3_SB);
     sb.extend_from_slice(&0u32.to_le_bytes());
     for v in [tx.addr, tx.off, tx.size, ro_off, ro_sz] {
         sb.extend_from_slice(&v.to_le_bytes());
     }
     for v in [
         bl_sb.len() as u32,
-        b_sb.len() as u32,
+        far_b_sb.len() as u32,
         adrp_sb.len() as u32,
         lo12_sb.len() as u32,
         ptr_sb.len() as u32,
     ] {
         sb.extend_from_slice(&v.to_le_bytes());
     }
-    for v in bl_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    push_zigzag_byte_planes(&mut sb, &b_sb);
-    for v in adrp_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    for v in lo12_sb { sb.extend_from_slice(&v.to_le_bytes()); }
-    for v in ptr_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    encode_hot_u32_stream(&mut sb, &bl_sb, 3);
+    encode_hot_u32_stream(&mut sb, &far_b_sb, 3);
+    encode_hot_u32_stream(&mut sb, &adrp_sb, 3);
+    for &v in &lo12_sb { sb.push((v & 0xFF) as u8); }
+    for &v in &lo12_sb { sb.push((v >> 8) as u8); }
+    encode_hot_u64_stream(&mut sb, &ptr_sb);
 
     Some(CanonicalElf {
         body,
@@ -2914,17 +3130,21 @@ pub fn reconstruct_elf(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     let after_oifs = reconstruct_oifs_trailer(body, after_lkm)?;
     // 2. Peel & restore optional `"EHF1"` `.eh_frame` trailer if present!
     let core_sb = reconstruct_eh_frame_trailer(body, after_oifs)?;
-    // 3. Restore `"LKM1"` phase A (columnar linker tables + `.eh_frame_hdr` + `.gnu.hash`)!
+    // 3. Restore `"LKM1"` phase A (columnar linker tables + `.eh_frame_hdr` + `.gnu.hash` + Mach-O export trie)!
     if let Some(lkm) = lkm_tr {
         apply_lkm_restore(body, lkm, false)?;
     }
     if core_sb.len() < 64 {
         bail!("truncated core binary canonicalization sideband");
     }
-    if &core_sb[0..4] == MAGIC_ARM64_V2_SB {
+    if &core_sb[0..4] == MAGIC_ARM64_V3_SB {
+        reconstruct_arm64_v3(body, core_sb)?;
+    } else if &core_sb[0..4] == MAGIC_ARM64_V2_SB {
         reconstruct_arm64_v2(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_ARM64_SB {
         reconstruct_arm64(body, core_sb)?;
+    } else if &core_sb[0..4] == MAGIC_X64_V4_SB {
+        reconstruct_x64_v4(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_X64_V3_SB {
         reconstruct_x64_v3(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_X64_V2_SB {
@@ -3537,6 +3757,236 @@ fn reconstruct_arm64_v2(body: &mut [u8], sideband: &[u8]) -> Result<()> {
         }
         if ip != n_ptr {
             bail!("ECA2 ptr64 count mismatch ({ip}/{n_ptr})");
+        }
+    }
+    Ok(())
+}
+
+fn reconstruct_x64_v4(body: &mut [u8], sideband: &[u8]) -> Result<()> {
+    if sideband.len() < 72 {
+        bail!("truncated ECX4 sideband");
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(sideband[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(sideband[o..o + 4].try_into().unwrap()) as usize;
+    let n_ckpts = u32_at(4);
+    let tx_addr = u64_at(8);
+    let tx_off = u64_at(16) as usize;
+    let tx_sz = u64_at(24) as usize;
+    let ro_off = u64_at(32) as usize;
+    let ro_sz = u64_at(40) as usize;
+    let n_call = u32_at(48);
+    let n_rip = u32_at(52);
+    let n_jmp = u32_at(56);
+    let n_jcc = u32_at(60);
+    let n_abs = u32_at(64);
+    let n_ptr = u32_at(68);
+    if tx_off.saturating_add(tx_sz) > body.len() || ro_off.saturating_add(ro_sz) > body.len() {
+        bail!("ECX4 section bounds exceed canonical body");
+    }
+
+    let mut pos = 72usize;
+    let call_v = decode_hot_u32_stream(sideband, &mut pos, n_call)?;
+    let rip_v = decode_hot_u32_stream(sideband, &mut pos, n_rip)?;
+    let jmp_v = decode_hot_u32_stream(sideband, &mut pos, n_jmp)?;
+    let jcc_len = n_jcc.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX4 jcc overflow"))?;
+    if pos + jcc_len > sideband.len() {
+        bail!("ECX4 truncated far_jcc");
+    }
+    let jcc_bytes = &sideband[pos..pos + jcc_len];
+    pos += jcc_len;
+    let abs_v = decode_hot_u32_stream(sideband, &mut pos, n_abs)?;
+    let ptr_v = decode_hot_u64_stream(sideband, &mut pos, n_ptr)?;
+    let ckpt_len = n_ckpts.checked_mul(24).ok_or_else(|| anyhow::anyhow!("ECX4 ckpt overflow"))?;
+    if pos + ckpt_len != sideband.len() {
+        bail!("ECX4 sideband length mismatch ({} != {})", pos + ckpt_len, sideband.len());
+    }
+    let o_ckpt = pos;
+
+    // Convert decoded u32 arrays to flat LE bytes once so we reuse the fast parallel `reconstruct_x64_v3_range`!
+    let to_le = |v: &[u32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for &x in v { b.extend_from_slice(&x.to_le_bytes()); }
+        b
+    };
+    let call_bytes = to_le(&call_v);
+    let rip_bytes = to_le(&rip_v);
+    let jmp_bytes = to_le(&jmp_v);
+    let abs_bytes = to_le(&abs_v);
+
+    let tc = &mut body[tx_off..tx_off + tx_sz];
+    if n_ckpts >= 2 {
+        let mut cks: Vec<[usize; 6]> = Vec::with_capacity(n_ckpts + 1);
+        for k in 0..n_ckpts {
+            let co = o_ckpt + k * 24;
+            cks.push([
+                u32_at(co), u32_at(co + 4), u32_at(co + 8),
+                u32_at(co + 12), u32_at(co + 16), u32_at(co + 20),
+            ]);
+        }
+        cks.push([tx_sz, n_call, n_rip, n_jmp, n_jcc, n_abs]);
+        if cks[0][0] != 0 {
+            bail!("ECX4 invalid initial checkpoint");
+        }
+        type X64ReconJob<'a> = (usize, &'a mut [u8], [usize; 6], [usize; 6]);
+        let mut jobs: Vec<X64ReconJob<'_>> = Vec::with_capacity(n_ckpts);
+        let mut rest = tc;
+        let mut cur_off = 0usize;
+        for w in cks.windows(2) {
+            let s = w[0][0];
+            let e = w[1][0];
+            if s != cur_off || e < s || e > tx_sz {
+                bail!("ECX4 non-monotonic checkpoints");
+            }
+            let (seg, tail) = rest.split_at_mut(e - s);
+            rest = tail;
+            cur_off = e;
+            jobs.push((s, seg, w[0], w[1]));
+        }
+        jobs.into_par_iter().try_for_each(|(base_pos, seg, a, b)| {
+            reconstruct_x64_v3_range(
+                seg, base_pos, tx_addr, &call_bytes, &rip_bytes, &jmp_bytes, jcc_bytes, &abs_bytes,
+                b[1], b[2], b[3], b[4], b[5], a[1], a[2], a[3], a[4], a[5],
+            )
+        })?;
+    } else {
+        reconstruct_x64_v3_range(
+            tc, 0, tx_addr, &call_bytes, &rip_bytes, &jmp_bytes, jcc_bytes, &abs_bytes,
+            n_call, n_rip, n_jmp, n_jcc, n_abs, 0, 0, 0, 0, 0,
+        )?;
+    }
+
+    if n_ptr > 0 && ro_sz >= 8 {
+        let rc = &mut body[ro_off..ro_off + ro_sz];
+        let mut ip = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= ro_sz {
+            let cur = u64::from_le_bytes(rc[i..i + 8].try_into().unwrap());
+            if cur == ABS_SENTINEL64 {
+                if ip >= n_ptr { bail!("ECX4 ptr64 underrun"); }
+                rc[i..i + 8].copy_from_slice(&ptr_v[ip].to_le_bytes());
+                ip += 1;
+            }
+            i += 8;
+        }
+        if ip != n_ptr {
+            bail!("ECX4 ptr64 count mismatch ({ip}/{n_ptr})");
+        }
+    }
+    Ok(())
+}
+
+fn reconstruct_arm64_v3(body: &mut [u8], sideband: &[u8]) -> Result<()> {
+    if sideband.len() < 68 {
+        bail!("truncated ECA3 sideband");
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(sideband[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(sideband[o..o + 4].try_into().unwrap()) as usize;
+    let tx_addr = u64_at(8);
+    let tx_off = u64_at(16) as usize;
+    let tx_sz = u64_at(24) as usize;
+    let ro_off = u64_at(32) as usize;
+    let ro_sz = u64_at(40) as usize;
+    let n_bl = u32_at(48);
+    let n_far_b = u32_at(52);
+    let n_adrp = u32_at(56);
+    let n_lo12 = u32_at(60);
+    let n_ptr = u32_at(64);
+    if tx_off.saturating_add(tx_sz) > body.len() || ro_off.saturating_add(ro_sz) > body.len() {
+        bail!("ECA3 section bounds exceed canonical body");
+    }
+
+    let mut pos = 68usize;
+    let bl_v = decode_hot_u32_stream(sideband, &mut pos, n_bl)?;
+    let far_b_v = decode_hot_u32_stream(sideband, &mut pos, n_far_b)?;
+    let adrp_v = decode_hot_u32_stream(sideband, &mut pos, n_adrp)?;
+    let lo12_len = n_lo12.checked_mul(2).ok_or_else(|| anyhow::anyhow!("ECA3 lo12 overflow"))?;
+    if pos + lo12_len > sideband.len() {
+        bail!("ECA3 truncated lo12");
+    }
+    let lo12_b0 = &sideband[pos..pos + n_lo12];
+    let lo12_b1 = &sideband[pos + n_lo12..pos + lo12_len];
+    pos += lo12_len;
+    let ptr_v = decode_hot_u64_stream(sideband, &mut pos, n_ptr)?;
+    if pos != sideband.len() {
+        bail!("ECA3 sideband length mismatch ({pos} != {})", sideband.len());
+    }
+
+    let tc = &mut body[tx_off..tx_off + tx_sz];
+    let (mut ibl, mut ifb, mut iad, mut ilo) = (0usize, 0usize, 0usize, 0usize);
+    let mut adrp_age = [0u8; 32];
+    let n_ins = tx_sz / 4;
+
+    for idx in 0..n_ins {
+        let o = idx * 4;
+        let ins = u32::from_le_bytes(tc[o..o + 4].try_into().unwrap());
+        let pc = tx_addr.wrapping_add(o as u64);
+
+        for a in &mut adrp_age {
+            if *a > 0 { *a -= 1; }
+        }
+
+        if (ins & 0x7C00_0000) == 0x1400_0000 {
+            if (ins & 0x8000_0000) != 0 {
+                if ibl >= n_bl { bail!("ECA3 bl sideband underrun"); }
+                let tgt_word = bl_v[ibl];
+                ibl += 1;
+                let imm26 = ((tgt_word as i64).wrapping_sub((pc >> 2) as i64) as u32) & 0x03FF_FFFF;
+                let orig = (ins & 0xFC00_0000) | imm26;
+                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            } else if (ins & 0x03FF_FFFF) == ARM64_FAR_B_SENTINEL {
+                if ifb >= n_far_b { bail!("ECA3 far_b sideband underrun"); }
+                let tgt_word = far_b_v[ifb];
+                ifb += 1;
+                let imm26 = ((tgt_word as i64).wrapping_sub((pc >> 2) as i64) as u32) & 0x03FF_FFFF;
+                let orig = (ins & 0xFC00_0000) | imm26;
+                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            }
+        } else if let Some(rd) = arm64_adrp_rd(ins) {
+            if iad >= n_adrp { bail!("ECA3 adrp sideband underrun"); }
+            let tgt_page = adrp_v[iad];
+            iad += 1;
+            let imm21 = ((tgt_page as i64).wrapping_sub((pc >> 12) as i64) as u32) & 0x001F_FFFF;
+            let immlo = (imm21 & 3) << 29;
+            let immhi = ((imm21 >> 2) & 0x7FFFF) << 5;
+            let orig = (ins & 0x9F00_001F) | immlo | immhi;
+            tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+            if rd < 31 {
+                adrp_age[rd as usize] = ARM64_V2_ADRP_WIN;
+            }
+        } else if let Some((rn, _)) = arm64_is_page_lo12(ins) {
+            if rn < 31 && adrp_age[rn as usize] > 0 {
+                if ilo >= n_lo12 { bail!("ECA3 lo12 sideband underrun"); }
+                let imm12 = u16::from_le_bytes([lo12_b0[ilo], lo12_b1[ilo]]) as u32;
+                ilo += 1;
+                let orig = (ins & !(0xFFF << 10)) | ((imm12 & 0xFFF) << 10);
+                tc[o..o + 4].copy_from_slice(&orig.to_le_bytes());
+                let is_simd = (ins & 0x0400_0000) != 0;
+                let rd = (ins & 31) as u8;
+                if !is_simd && rd == rn {
+                    adrp_age[rn as usize] = 0;
+                }
+            }
+        }
+    }
+    if ibl != n_bl || ifb != n_far_b || iad != n_adrp || ilo != n_lo12 {
+        bail!("ECA3 sideband count mismatch (bl {ibl}/{n_bl}, far_b {ifb}/{n_far_b}, adrp {iad}/{n_adrp}, lo12 {ilo}/{n_lo12})");
+    }
+
+    if n_ptr > 0 && ro_sz >= 8 {
+        let rc = &mut body[ro_off..ro_off + ro_sz];
+        let mut ip = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= ro_sz {
+            let cur = u64::from_le_bytes(rc[i..i + 8].try_into().unwrap());
+            if cur == ABS_SENTINEL64 {
+                if ip >= n_ptr { bail!("ECA3 ptr64 sideband underrun"); }
+                rc[i..i + 8].copy_from_slice(&ptr_v[ip].to_le_bytes());
+                ip += 1;
+            }
+            i += 8;
+        }
+        if ip != n_ptr {
+            bail!("ECA3 ptr64 count mismatch ({ip}/{n_ptr})");
         }
     }
     Ok(())
