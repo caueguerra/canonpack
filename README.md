@@ -17,7 +17,7 @@ Content-defined chunking tools (`casync`, `desync`, OCI `zstd:chunked`) work wel
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="canonpack syncing Arch Linux llvm-libs 23.1.4 to 23.1.5 in 7.65 MB over 6 HTTP Range requests" width="100%"/>
+  <img src="docs/assets/demo.gif" alt="canonpack syncing Arch Linux llvm-libs 23.1.4 to 23.1.5 in 6.11 MB over 6 HTTP Range requests" width="100%"/>
 </p>
 
 <p align="center">
@@ -96,25 +96,26 @@ Download prebuilt static binaries, shared libraries (`libcanonpack.so`, `libcano
 cargo install canonpack
 ```
 
-Every GitHub Release packs all 4 platforms (Linux x86-64/aarch64, macOS ARM64, Windows x86-64) into one Ed25519-signed universal `canonpack.cpk` (`6.79 MB` for `v0.5.0`; `release.pub` is committed in this repository and embedded in the binary). `canonpack self-update` verifies the Ed25519 signature before fetching any data ranges, then uses `--prefix <os>-<arch>` to Range-fetch only the missing chunks for the host OS directly from GitHub Releases (or exits immediately with `0` payload blocks fetched when already up to date):
+Every GitHub Release packs all 4 platforms (Linux x86-64/aarch64, macOS ARM64, Windows x86-64) into one Ed25519-signed universal `canonpack.cpk` (`6.08 MB` for `v0.6.0`; `release.pub` is committed in this repository and embedded in the binary). `canonpack self-update` verifies the Ed25519 signature before fetching any data ranges, then uses `--prefix <os>-<arch>` to Range-fetch only the missing chunks for the host OS directly from GitHub Releases (or exits immediately with `0` payload blocks fetched when already up to date):
 
 ```sh
 # Check for updates / update in-place from the signed universal release:
 canonpack self-update
 
-# Or test selective platform fetch directly from the 6.79 MB universal v0.5.0 archive
-# (downloads only ~1.85 MB for macOS ARM64, skipping the Linux & Windows binaries):
+# Or test selective platform fetch directly from the 6.08 MB universal v0.6.0 archive
+# (downloads only ~1.61 MB for macOS ARM64, skipping the Linux & Windows binaries):
 canonpack --prefix darwin-arm64 --pubkey release.pub sync \
-  https://github.com/caueguerra/canonpack/releases/download/v0.5.0/canonpack.cpk ./out
+  https://github.com/caueguerra/canonpack/releases/download/v0.6.0/canonpack.cpk ./out
 ```
 
-Measured on the `v0.5.0` universal `canonpack.cpk` (`6.79 MB`, all 4 platforms, 100% SHA-256 bit-exact):
+Measured live against the `v0.6.0` universal `canonpack.cpk` (`6.08 MB`, all 4 platforms, 100% SHA-256 bit-exact):
 
-| Platform (`v0.5.0` universal `.cpk` = 6.79 MB) | Raw binary | Cold `--prefix` sync (0 base) | Same-version re-sync (`--reflink`) |
+| Platform (`v0.6.0` universal `.cpk` = 6.08 MB) | Raw binary | Cold `--prefix` sync (0 base) | Same-version re-sync (`--reflink`) |
 |---|---:|---:|---:|
-| macOS ARM64 (`--prefix darwin-arm64`) | 3.74 MB | **1.85 MB** (3 reqs, 273 / 3,578 blocks) | **0.26 MB** (manifest only, 0 blocks) |
-| Linux x86-64 (`--prefix linux-x86_64`) | 4.66 MB | **2.48 MB** (10 reqs, 1,197 / 3,578 blocks) | **0.26 MB** (manifest only, 0 blocks) |
-| Windows x86-64 (`--prefix windows-x86_64`) | 4.26 MB | **2.20 MB** (9 reqs, 1,133 / 3,578 blocks) | **0.26 MB** (manifest only, 0 blocks) |
+| macOS ARM64 (`--prefix darwin-arm64`) | 4.04 MB | **1.61 MB** (3 reqs, 311 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
+| Linux x86-64 (`--prefix linux-x86_64`) | 5.00 MB | **2.13 MB** (10 reqs, 774 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
+| Linux ARM64 (`--prefix linux-aarch64`) | 4.27 MB | **2.02 MB** (7 reqs, 703 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
+| Windows x86-64 (`--prefix windows-x86_64`) | 4.68 MB | **1.87 MB** (9 reqs, 690 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
 
 *(Across consecutive releases of `canonpack` itself, incremental `--prefix` sync over GitHub CDN fetched **0.71–0.85 MB**—reusing 83–95% of chunks from the prior binary.)*
 
@@ -135,7 +136,7 @@ canonpack --cdc=16 --dict-chunks --strip-top --sign release.key import ./app-v2.
 canonpack -t4 --base ./llvm-23.1.4 --pubkey release.pub --reflink --atomic \
   sync https://cdn.example.com/llvm-23.1.5.cpk ./llvm-live
 
-# 5. Selectively sync one platform subtree from the signed universal v0.5.0 .cpk
+# 5. Selectively sync one platform subtree from the signed universal v0.6.0 .cpk
 canonpack -t4 --base ./installed --prefix darwin-arm64 --pubkey release.pub --reflink --atomic \
   sync https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk ./out
 
