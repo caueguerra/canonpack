@@ -571,7 +571,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                                     let stripe_abs_start = s + stripe_rel_start;
                                     let pref_start = stripe_abs_start.saturating_sub(STRIPE_PREFIX_BYTES).max(s);
                                     let pref_len = stripe_abs_start - pref_start;
-                                    let pref = if pref_len >= 4096 {
+                                    let pref = if pref_len >= 1024 {
                                         BlockPrefixRef {
                                             entry_idx: entry_idx as u32,
                                             pref_off: pref_start as u64,
@@ -580,10 +580,13 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
                                     } else {
                                         no_pref
                                     };
-                                    // Logarithmic bootstrap ramp-up at section start:
-                                    // 64K -> 128K -> 256K -> 384K stripes so chunks 1..20 get immediate
-                                    // local predecessor context instead of waiting 384 KiB with no prefix!
-                                    let stripe_cap = if stripe_rel_start < BOOTSTRAP_STRIPE_BYTES {
+                                    // Logarithmic bootstrap ramp-up from chunk 0:
+                                    // chunk 0 alone (0 B prefix) -> 64K -> 128K -> 384K stripes.
+                                    // Every chunk after chunk 0 gets predecessor prefix context -> ZERO
+                                    // embedded trained dictionaries needed in manifest!
+                                    let stripe_cap = if ri == 0 {
+                                        1 // solo chunk 0 so chunk 1 immediately gets chunk 0 as prefix!
+                                    } else if stripe_rel_start < BOOTSTRAP_STRIPE_BYTES {
                                         BOOTSTRAP_STRIPE_BYTES
                                     } else if stripe_rel_start < 4 * BOOTSTRAP_STRIPE_BYTES {
                                         2 * BOOTSTRAP_STRIPE_BYTES
@@ -863,11 +866,16 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     let mut dicts: Vec<Vec<u8>> = Vec::new();
     let mut zone_to_dict_id: [u8; 4] = [0; 4];
 
+    // Only train/embed a 64 KiB Zstd dict for zone `z` when enough unprefixed chunks remain
+    // (>= 16 unprefixed chunks, ~256 KiB); with chunk-0 solo bootstrap, only 1 chunk per section is
+    // unprefixed, saving ~128 KiB raw (~70 KiB compressed) from EVERY archive & sync manifest!
     if opts.dict_chunks && use_cdc {
         for z in [1u8, 2u8] {
-            // Only need trained dict if there are zone chunks without a predecessor stripe (e.g. stripe 0 or small section)
-            let need_fallback = uniq_chunks.iter().any(|c| c.zone == z && c.prefix_ref.entry_idx == u32::MAX);
-            if !need_fallback {
+            let unpref_chunks: usize = uniq_chunks
+                .iter()
+                .filter(|c| c.zone == z && c.prefix_ref.entry_idx == u32::MAX)
+                .count();
+            if unpref_chunks < 16 {
                 continue;
             }
             let z_chunks: Vec<&[u8]> = uniq_chunks
