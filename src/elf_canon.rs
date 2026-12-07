@@ -41,6 +41,8 @@ const LKM_KIND_MACHO_NLIST: u8 = 2;
 const LKM_KIND_PE_PDATA: u8 = 3;
 const LKM_KIND_ELF_RELA: u8 = 4;
 const LKM_KIND_ELF_SYM: u8 = 5;
+const LKM_KIND_GNU_HASH: u8 = 6;
+const LKM_KIND_MACHO_CODESIG: u8 = 7;
 const ARM64_V2_ADRP_WIN: u8 = 64;
 const X64_CKPT_STRIDE: usize = 4 * 1024 * 1024; // 4 MiB instruction-aligned checkpoints for parallel decode!
 
@@ -82,6 +84,10 @@ struct ParsedBin {
     ro: Option<BinSec>,
     eh: Option<BinSec>,
     eh_hdr: Option<BinSec>,
+    /// Optional ELF `.gnu.hash` triple: `(gnu_hash, dynsym, dynstr)` for 0-byte derived synthesis.
+    gnu_hash: Option<(BinSec, BinSec, BinSec)>,
+    /// Optional Mach-O `LC_CODE_SIGNATURE` `(dataoff, datasize)` for 0-byte CodeDirectory SHA-256 synthesis.
+    macho_codesig: Option<(usize, usize)>,
     pdata: Option<BinSec>,
     /// Linker tables eligible for `LKM1` in-place columnar delta-planing: `(lkm_kind, off, size)`
     lkm_tables: Vec<(u8, usize, usize)>,
@@ -123,6 +129,9 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
     let mut rodata: Option<BinSec> = None;
     let mut eh_frame: Option<BinSec> = None;
     let mut eh_hdr: Option<BinSec> = None;
+    let mut gnu_hash_sec: Option<BinSec> = None;
+    let mut dynsym_sec: Option<BinSec> = None;
+    let mut dynstr_sec: Option<BinSec> = None;
     let mut lkm_tables: Vec<(u8, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
@@ -150,12 +159,24 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
                     eh_frame = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 1 && nm == ".eh_frame_hdr" && sh_size >= 16 * 1024 {
                     eh_hdr = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
+                } else if sh_type == 0x6fff_fff6 && nm == ".gnu.hash" && sh_size >= 16 * 1024 {
+                    gnu_hash_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 4 && nm == ".rela.dyn" && sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
                     lkm_tables.push((LKM_KIND_ELF_RELA, sh_off as usize, sh_size as usize));
-                } else if (sh_type == 2 || sh_type == 11) && (nm == ".symtab" || nm == ".dynsym") && sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
-                    lkm_tables.push((LKM_KIND_ELF_SYM, sh_off as usize, sh_size as usize));
-                } else if sh_type == 3 && (nm == ".dynstr" || nm == ".strtab") && sh_size >= 512 * 1024 {
-                    extra_cdc.push((sh_off as usize, sh_size as usize));
+                } else if (sh_type == 2 || sh_type == 11) && (nm == ".symtab" || nm == ".dynsym") {
+                    if nm == ".dynsym" {
+                        dynsym_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
+                    }
+                    if sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
+                        lkm_tables.push((LKM_KIND_ELF_SYM, sh_off as usize, sh_size as usize));
+                    }
+                } else if sh_type == 3 && (nm == ".dynstr" || nm == ".strtab") {
+                    if nm == ".dynstr" {
+                        dynstr_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
+                    }
+                    if sh_size >= 512 * 1024 {
+                        extra_cdc.push((sh_off as usize, sh_size as usize));
+                    }
                 }
             }
         }
@@ -165,6 +186,10 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         va_lo = 0;
         va_hi = 0;
     }
+    let gnu_hash = match (gnu_hash_sec, dynsym_sec, dynstr_sec) {
+        (Some(gh), Some(ds), Some(st)) => Some((gh, ds, st)),
+        _ => None,
+    };
     Some(ParsedBin {
         kind,
         va_lo,
@@ -175,6 +200,8 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         ro: rodata,
         eh: eh_frame,
         eh_hdr,
+        gnu_hash,
+        macho_codesig: None,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -200,6 +227,7 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
     let mut va_hi = 0u64;
     let mut text: Option<BinSec> = None;
     let mut rodata: Option<BinSec> = None;
+    let mut macho_codesig: Option<(usize, usize)> = None;
     let mut lkm_tables: Vec<(u8, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
@@ -261,6 +289,13 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
             if strsize >= 512 * 1024 && stroff.saturating_add(strsize) <= data.len() {
                 extra_cdc.push((stroff, strsize));
             }
+        } else if cmd == 0x1D && cmdsize >= 16 {
+            // LC_CODE_SIGNATURE: zero-byte derived SHA-256 CodeDirectory page hash recomputation!
+            let doff = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?) as usize;
+            let dsz = u32::from_le_bytes(data[off + 12..off + 16].try_into().ok()?) as usize;
+            if dsz >= 64 && doff.saturating_add(dsz) <= data.len() {
+                macho_codesig = Some((doff, dsz));
+            }
         }
         off += cmdsize;
     }
@@ -282,6 +317,8 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
         ro: rodata,
         eh: None,
         eh_hdr: None,
+        gnu_hash: None,
+        macho_codesig,
         pdata: None,
         lkm_tables,
         extra_cdc,
@@ -376,6 +413,8 @@ fn parse_pe64(data: &[u8]) -> Option<ParsedBin> {
         ro: rodata,
         eh: None,
         eh_hdr: None,
+        gnu_hash: None,
+        macho_codesig: None,
         pdata,
         lkm_tables,
         extra_cdc,
@@ -1445,12 +1484,180 @@ fn transform_lkm_table_in_place(slice: &mut [u8], kind: u8, encode: bool) -> Res
     Ok(())
 }
 
-/// Apply `LKM1` (zero-byte `.eh_frame_hdr` synthesis + columnar delta-planed linker tables) in place,
-/// returning a tiny self-delimited `"LKM1"` trailer (~40-100 bytes total!).
+/// Minimal, self-contained FIPS 180-4 SHA-256 (0 external crate deps) for zero-byte recomputation
+/// of Mach-O `LC_CODE_SIGNATURE` CodeDirectory page hashes in parallel across all CPU cores!
+fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |h: &mut [u32; 8], blk: &[u8]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(blk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    };
+    let full = msg.len() & !63;
+    for chunk in msg[..full].as_chunks::<64>().0 {
+        compress(&mut h, chunk);
+    }
+    let mut tail = [0u8; 128];
+    let rem = msg.len() - full;
+    tail[..rem].copy_from_slice(&msg[full..]);
+    tail[rem] = 0x80;
+    let pad_len = if rem + 1 + 8 <= 64 { 64 } else { 128 };
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if pad_len == 128 {
+        compress(&mut h, &tail[64..128]);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+/// Zero-byte derived synthesis of ELF `.gnu.hash` from `.dynsym` + `.dynstr`.
+fn synthesize_gnu_hash(dynsym: &[u8], dynstr: &[u8], hdr16: [u8; 16]) -> Option<Vec<u8>> {
+    let nbuckets = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
+    let symoffset = u32::from_le_bytes(hdr16[4..8].try_into().unwrap()) as usize;
+    let bloom_sz = u32::from_le_bytes(hdr16[8..12].try_into().unwrap()) as usize;
+    let bloom_shift = u32::from_le_bytes(hdr16[12..16].try_into().unwrap());
+    let nsyms = dynsym.len() / 24;
+    if nbuckets == 0 || bloom_sz == 0 || symoffset > nsyms || bloom_shift >= 64 {
+        return None;
+    }
+    let mut bloom = vec![0u64; bloom_sz];
+    let mut buckets = vec![0u32; nbuckets];
+    let n_hashed = nsyms - symoffset;
+    let mut hashes = Vec::with_capacity(n_hashed);
+    for idx in symoffset..nsyms {
+        let st_name = u32::from_le_bytes(dynsym[idx * 24..idx * 24 + 4].try_into().unwrap()) as usize;
+        if st_name >= dynstr.len() {
+            return None;
+        }
+        let end = dynstr[st_name..].iter().position(|&b| b == 0).map(|p| st_name + p)?;
+        let mut h = 5381u32;
+        for &c in &dynstr[st_name..end] {
+            h = h.wrapping_shl(5).wrapping_add(h).wrapping_add(c as u32);
+        }
+        hashes.push(h);
+        let word = ((h as usize) / 64) % bloom_sz;
+        bloom[word] |= (1u64 << (h % 64)) | (1u64 << ((h >> bloom_shift) % 64));
+    }
+    let mut chains = Vec::with_capacity(n_hashed);
+    for (rel_i, &h) in hashes.iter().enumerate() {
+        let sym_i = (symoffset + rel_i) as u32;
+        let bkt = (h as usize) % nbuckets;
+        if buckets[bkt] == 0 {
+            buckets[bkt] = sym_i;
+        }
+        let is_last = (rel_i + 1 == n_hashed) || (((hashes[rel_i + 1] as usize) % nbuckets) != bkt);
+        chains.push((h & !1u32) | if is_last { 1 } else { 0 });
+    }
+    let mut out = Vec::with_capacity(16 + bloom_sz * 8 + nbuckets * 4 + n_hashed * 4);
+    out.extend_from_slice(&hdr16);
+    for w in bloom { out.extend_from_slice(&w.to_le_bytes()); }
+    for b in buckets { out.extend_from_slice(&b.to_le_bytes()); }
+    for c in chains { out.extend_from_slice(&c.to_le_bytes()); }
+    Some(out)
+}
+
+/// Find and verify all SHA-256 CodeDirectory page-hash arrays in a Mach-O `LC_CODE_SIGNATURE` superblob.
+/// Returns `Vec<(slot_array_file_off, code_limit, page_sz, n_code_slots)>` verified 100% bit-exact against `raw`.
+fn find_macho_codesig_sha256_slots(raw: &[u8], cs_off: usize, cs_sz: usize) -> Vec<(u64, u64, u32, u32)> {
+    let mut out = Vec::new();
+    if cs_off.saturating_add(cs_sz) > raw.len() || cs_sz < 12 {
+        return out;
+    }
+    let sb = &raw[cs_off..cs_off + cs_sz];
+    let magic = u32::from_be_bytes(sb[0..4].try_into().unwrap());
+    let count = u32::from_be_bytes(sb[8..12].try_into().unwrap()) as usize;
+    if magic != 0xFADE_0CC0 || 12 + count.saturating_mul(8) > cs_sz {
+        return out;
+    }
+    for i in 0..count {
+        let boff = u32::from_be_bytes(sb[12 + i * 8 + 4..12 + i * 8 + 8].try_into().unwrap()) as usize;
+        if boff + 44 > cs_sz {
+            continue;
+        }
+        let bmagic = u32::from_be_bytes(sb[boff..boff + 4].try_into().unwrap());
+        if bmagic != 0xFADE_0C02 {
+            continue; // CSMAGIC_CODEDIRECTORY
+        }
+        let hash_off = u32::from_be_bytes(sb[boff + 16..boff + 20].try_into().unwrap()) as usize;
+        let n_code = u32::from_be_bytes(sb[boff + 28..boff + 32].try_into().unwrap()) as usize;
+        let code_lim = u32::from_be_bytes(sb[boff + 32..boff + 36].try_into().unwrap()) as usize;
+        let hash_sz = sb[boff + 36] as usize;
+        let hash_type = sb[boff + 37];
+        let page_log = sb[boff + 39] as u32;
+        if hash_type != 2 || hash_sz != 32 || n_code == 0 || !(10..=20).contains(&page_log) {
+            continue; // SHA-256 (32 B) only
+        }
+        let page_sz = 1usize << page_log;
+        let arr_rel = boff.saturating_add(hash_off);
+        let arr_len = n_code.saturating_mul(32);
+        let arr_off = cs_off.saturating_add(arr_rel);
+        if arr_rel.saturating_add(arr_len) > cs_sz || code_lim > cs_off || code_lim > raw.len() {
+            continue;
+        }
+        // Verify 100% of page hashes in parallel before zeroing!
+        let all_match = (0..n_code).into_par_iter().all(|slot| {
+            let ps = slot * page_sz;
+            let pe = (ps + page_sz).min(code_lim);
+            if ps >= code_lim {
+                return false;
+            }
+            let got = sha256_bytes(&raw[ps..pe]);
+            got.as_slice() == &raw[arr_off + slot * 32..arr_off + (slot + 1) * 32]
+        });
+        if all_match {
+            out.push((arr_off as u64, code_lim as u64, page_sz as u32, n_code as u32));
+        }
+    }
+    out
+}
+
+/// Apply `LKM1` (zero-byte derived `.eh_frame_hdr`, `.gnu.hash`, and Mach-O `LC_CODE_SIGNATURE`
+/// SHA-256 CodeDirectory synthesis + columnar delta-planed linker tables) in place!
 fn apply_lkm_in_place(
     body: &mut [u8],
+    raw_orig: Option<&[u8]>,
     eh_opt: Option<BinSec>,
     eh_hdr_opt: Option<BinSec>,
+    gnu_hash_opt: Option<(BinSec, BinSec, BinSec)>,
+    macho_codesig_opt: Option<(usize, usize)>,
     tables: &[(u8, usize, usize)],
 ) -> Option<Vec<u8>> {
     let mut rec_bytes = Vec::new();
@@ -1473,6 +1680,48 @@ fn apply_lkm_in_place(
                     rec_bytes.extend_from_slice(&prefix);
                     n_recs += 1;
                 }
+            }
+        }
+    }
+
+    // Zero-byte `.gnu.hash` synthesis (check BEFORE `.dynsym` gets columnar-transformed!)
+    if let Some((gh, ds, st)) = gnu_hash_opt {
+        let (go, gs) = (gh.off as usize, gh.size as usize);
+        let (doff, dsz) = (ds.off as usize, ds.size as usize);
+        let (soff, ssz) = (st.off as usize, st.size as usize);
+        if go.saturating_add(gs) <= body.len()
+            && doff.saturating_add(dsz) <= body.len()
+            && soff.saturating_add(ssz) <= body.len()
+            && gs >= 16
+        {
+            let hdr16: [u8; 16] = body[go..go + 16].try_into().unwrap();
+            if let Some(rebuilt) = synthesize_gnu_hash(&body[doff..doff + dsz], &body[soff..soff + ssz], hdr16) {
+                if rebuilt.len() == gs && rebuilt.as_slice() == &body[go..go + gs] {
+                    body[go..go + gs].fill(0);
+                    rec_bytes.push(LKM_KIND_GNU_HASH);
+                    for v in [gh.off, gh.size, ds.off, ds.size, st.off, st.size] {
+                        rec_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    rec_bytes.extend_from_slice(&hdr16);
+                    n_recs += 1;
+                }
+            }
+        }
+    }
+
+    // Zero-byte Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 page hash recomputation!
+    if let (Some(orig), Some((cs_off, cs_sz))) = (raw_orig, macho_codesig_opt) {
+        for (arr_off, code_lim, page_sz, n_code) in find_macho_codesig_sha256_slots(orig, cs_off, cs_sz) {
+            let ao = arr_off as usize;
+            let alen = (n_code as usize) * 32;
+            if ao.saturating_add(alen) <= body.len() {
+                body[ao..ao + alen].fill(0);
+                rec_bytes.push(LKM_KIND_MACHO_CODESIG);
+                rec_bytes.extend_from_slice(&arr_off.to_le_bytes());
+                rec_bytes.extend_from_slice(&code_lim.to_le_bytes());
+                rec_bytes.extend_from_slice(&page_sz.to_le_bytes());
+                rec_bytes.extend_from_slice(&n_code.to_le_bytes());
+                n_recs += 1;
             }
         }
     }
@@ -1515,29 +1764,89 @@ fn peel_lkm_trailer(sideband: &[u8]) -> (&[u8], Option<&[u8]>) {
     (&sideband[..tr_start], Some(tr))
 }
 
-fn apply_lkm_restore(body: &mut [u8], tr: &[u8]) -> Result<()> {
+/// Restore LKM1 records:
+/// - Phase A (`post_core == false`): restore columnar tables + `.eh_frame_hdr` + `.gnu.hash`
+///   (ordered so columnar `.dynsym` is restored BEFORE `.gnu.hash` synthesizes from it!)
+/// - Phase B (`post_core == true`): recompute Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256
+///   page hashes AFTER core `ECA2`/`ECX3` has fully restored `[0..code_limit)`!
+fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> {
     let n_recs = u32::from_le_bytes(tr[4..8].try_into().unwrap()) as usize;
     let mut pos = 8usize;
     let end = tr.len() - 8;
+    // Collect records so we can run columnar tables before derived sections (`gnu.hash` depends on `.dynsym`!)
+    type EhHdrRec = (u64, usize, usize, u64, usize, usize, [u8; 4]);
+    type GnuHashRec = (usize, usize, usize, usize, usize, usize, [u8; 16]);
+    let mut table_recs: Vec<(u8, usize, usize)> = Vec::new();
+    let mut eh_hdr_recs: Vec<EhHdrRec> = Vec::new();
+    let mut gnu_hash_recs: Vec<GnuHashRec> = Vec::new();
+    let mut codesig_recs: Vec<(usize, usize, usize, usize)> = Vec::new();
+
     for _ in 0..n_recs {
         if pos >= end {
             bail!("truncated LKM1 record");
         }
         let kind = tr[pos];
         pos += 1;
-        if kind == LKM_KIND_EH_HDR {
-            if pos + 52 > end {
-                bail!("truncated LKM1 EH_HDR record");
+        let u64_at = |o: usize| u64::from_le_bytes(tr[o..o + 8].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(tr[o..o + 4].try_into().unwrap());
+        match kind {
+            LKM_KIND_EH_HDR => {
+                if pos + 52 > end { bail!("truncated LKM1 EH_HDR record"); }
+                let prefix: [u8; 4] = tr[pos + 48..pos + 52].try_into().unwrap();
+                eh_hdr_recs.push((
+                    u64_at(pos),
+                    u64_at(pos + 8) as usize,
+                    u64_at(pos + 16) as usize,
+                    u64_at(pos + 24),
+                    u64_at(pos + 32) as usize,
+                    u64_at(pos + 40) as usize,
+                    prefix,
+                ));
+                pos += 52;
             }
-            let u64_at = |o: usize| u64::from_le_bytes(tr[o..o + 8].try_into().unwrap());
-            let eh_addr = u64_at(pos);
-            let eh_off = u64_at(pos + 8) as usize;
-            let eh_sz = u64_at(pos + 16) as usize;
-            let hdr_addr = u64_at(pos + 24);
-            let hdr_off = u64_at(pos + 32) as usize;
-            let hdr_sz = u64_at(pos + 40) as usize;
-            let prefix: [u8; 4] = tr[pos + 48..pos + 52].try_into().unwrap();
-            pos += 52;
+            LKM_KIND_GNU_HASH => {
+                if pos + 64 > end { bail!("truncated LKM1 GNU_HASH record"); }
+                let hdr16: [u8; 16] = tr[pos + 48..pos + 64].try_into().unwrap();
+                gnu_hash_recs.push((
+                    u64_at(pos) as usize,
+                    u64_at(pos + 8) as usize,
+                    u64_at(pos + 16) as usize,
+                    u64_at(pos + 24) as usize,
+                    u64_at(pos + 32) as usize,
+                    u64_at(pos + 40) as usize,
+                    hdr16,
+                ));
+                pos += 64;
+            }
+            LKM_KIND_MACHO_CODESIG => {
+                if pos + 24 > end { bail!("truncated LKM1 CODESIG record"); }
+                codesig_recs.push((
+                    u64_at(pos) as usize,
+                    u64_at(pos + 8) as usize,
+                    u32_at(pos + 16) as usize,
+                    u32_at(pos + 20) as usize,
+                ));
+                pos += 24;
+            }
+            _ => {
+                if pos + 16 > end { bail!("truncated LKM1 table record"); }
+                table_recs.push((kind, u64_at(pos) as usize, u64_at(pos + 8) as usize));
+                pos += 16;
+            }
+        }
+    }
+    if pos != end {
+        bail!("LKM1 trailing bytes ({pos} != {end})");
+    }
+
+    if !post_core {
+        for (kind, off, sz) in table_recs {
+            if off.saturating_add(sz) > body.len() {
+                bail!("LKM1 table bounds exceed body");
+            }
+            transform_lkm_table_in_place(&mut body[off..off + sz], kind, false)?;
+        }
+        for (eh_addr, eh_off, eh_sz, hdr_addr, hdr_off, hdr_sz, prefix) in eh_hdr_recs {
             if eh_off.saturating_add(eh_sz) > body.len() || hdr_off.saturating_add(hdr_sz) > body.len() {
                 bail!("LKM1 EH_HDR bounds exceed body");
             }
@@ -1547,21 +1856,39 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8]) -> Result<()> {
                 bail!("LKM1 synthesized .eh_frame_hdr len {} != {hdr_sz}", rebuilt.len());
             }
             body[hdr_off..hdr_off + hdr_sz].copy_from_slice(&rebuilt);
-        } else {
-            if pos + 16 > end {
-                bail!("truncated LKM1 table record");
-            }
-            let off = u64::from_le_bytes(tr[pos..pos + 8].try_into().unwrap()) as usize;
-            let sz = u64::from_le_bytes(tr[pos + 8..pos + 16].try_into().unwrap()) as usize;
-            pos += 16;
-            if off.saturating_add(sz) > body.len() {
-                bail!("LKM1 table bounds exceed body");
-            }
-            transform_lkm_table_in_place(&mut body[off..off + sz], kind, false)?;
         }
-    }
-    if pos != end {
-        bail!("LKM1 trailing bytes ({pos} != {end})");
+        for (go, gs, doff, dsz, soff, ssz, hdr16) in gnu_hash_recs {
+            if go.saturating_add(gs) > body.len()
+                || doff.saturating_add(dsz) > body.len()
+                || soff.saturating_add(ssz) > body.len()
+            {
+                bail!("LKM1 GNU_HASH bounds exceed body");
+            }
+            let rebuilt = synthesize_gnu_hash(&body[doff..doff + dsz], &body[soff..soff + ssz], hdr16)
+                .ok_or_else(|| anyhow::anyhow!("LKM1 failed to synthesize .gnu.hash"))?;
+            if rebuilt.len() != gs {
+                bail!("LKM1 synthesized .gnu.hash len {} != {gs}", rebuilt.len());
+            }
+            body[go..go + gs].copy_from_slice(&rebuilt);
+        }
+    } else {
+        for (arr_off, code_lim, page_sz, n_code) in codesig_recs {
+            let arr_len = n_code.saturating_mul(32);
+            if arr_off.saturating_add(arr_len) > body.len() || code_lim > arr_off || page_sz == 0 {
+                bail!("LKM1 CODESIG bounds exceed body");
+            }
+            let hashes: Vec<[u8; 32]> = (0..n_code)
+                .into_par_iter()
+                .map(|slot| {
+                    let ps = slot * page_sz;
+                    let pe = (ps + page_sz).min(code_lim);
+                    sha256_bytes(&body[ps..pe])
+                })
+                .collect();
+            for (slot, h) in hashes.iter().enumerate() {
+                body[arr_off + slot * 32..arr_off + (slot + 1) * 32].copy_from_slice(h);
+            }
+        }
     }
     Ok(())
 }
@@ -1594,6 +1921,13 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
         None
     };
 
+    // For Mach-O `LC_CODE_SIGNATURE`, verify page hashes against original uncanonicalized bytes BEFORE `canonicalize_arm64_in_place`!
+    let codesig_slots = if let Some((cs_off, cs_sz)) = pb.macho_codesig {
+        find_macho_codesig_sha256_slots(&data, cs_off, cs_sz)
+    } else {
+        Vec::new()
+    };
+
     let mut ce = match pb.kind {
         BinKind::ElfX64 | BinKind::PeX64 => {
             canonicalize_x64_in_place(data, pb.va_lo, pb.va_hi, pb.abs32_lo, pb.abs32_hi, pb.tx, pb.ro)?
@@ -1604,7 +1938,57 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
     };
     let mut extra = pb.extra_cdc;
     // Apply LKM1 BEFORE mutating `.eh_frame` so `synthesize_eh_frame_hdr` reads the original `.eh_frame`!
-    let lkm_tr_opt = apply_lkm_in_place(&mut ce.body, pb.eh, pb.eh_hdr, &pb.lkm_tables);
+    let lkm_tr_opt = {
+        let mut tr_opt = apply_lkm_in_place(
+            &mut ce.body,
+            None,
+            pb.eh,
+            pb.eh_hdr,
+            pb.gnu_hash,
+            None,
+            &pb.lkm_tables,
+        );
+        if !codesig_slots.is_empty() {
+            // Append pre-verified Mach-O CodeDirectory SHA-256 hash slots to LKM1 and zero them in `ce.body`!
+            let mut extra_recs = Vec::new();
+            let mut added = 0u32;
+            for (arr_off, code_lim, page_sz, n_code) in codesig_slots {
+                let ao = arr_off as usize;
+                let alen = (n_code as usize) * 32;
+                if ao.saturating_add(alen) <= ce.body.len() {
+                    ce.body[ao..ao + alen].fill(0);
+                    extra_recs.push(LKM_KIND_MACHO_CODESIG);
+                    extra_recs.extend_from_slice(&arr_off.to_le_bytes());
+                    extra_recs.extend_from_slice(&code_lim.to_le_bytes());
+                    extra_recs.extend_from_slice(&page_sz.to_le_bytes());
+                    extra_recs.extend_from_slice(&n_code.to_le_bytes());
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                if let Some(mut tr) = tr_opt.take() {
+                    let prev_n = u32::from_le_bytes(tr[4..8].try_into().unwrap());
+                    tr[4..8].copy_from_slice(&(prev_n + added).to_le_bytes());
+                    tr.truncate(tr.len() - 8);
+                    tr.extend_from_slice(&extra_recs);
+                    let tot = (tr.len() + 8) as u32;
+                    tr.extend_from_slice(&tot.to_le_bytes());
+                    tr.extend_from_slice(MAGIC_LKM_TRAILER);
+                    tr_opt = Some(tr);
+                } else {
+                    let tot = (8 + extra_recs.len() + 8) as u32;
+                    let mut tr = Vec::with_capacity(tot as usize);
+                    tr.extend_from_slice(MAGIC_LKM_TRAILER);
+                    tr.extend_from_slice(&added.to_le_bytes());
+                    tr.extend_from_slice(&extra_recs);
+                    tr.extend_from_slice(&tot.to_le_bytes());
+                    tr.extend_from_slice(MAGIC_LKM_TRAILER);
+                    tr_opt = Some(tr);
+                }
+            }
+        }
+        tr_opt
+    };
     if let Some(eh) = pb.eh {
         if let Some(tr) = canonicalize_eh_frame_in_place(&mut ce.body, eh) {
             ce.sideband.extend_from_slice(&tr);
@@ -1943,24 +2327,30 @@ pub fn reconstruct_elf(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     let after_oifs = reconstruct_oifs_trailer(body, after_lkm)?;
     // 2. Peel & restore optional `"EHF1"` `.eh_frame` trailer if present!
     let core_sb = reconstruct_eh_frame_trailer(body, after_oifs)?;
-    // 3. Restore `"LKM1"` (zero-byte `.eh_frame_hdr` synthesis from restored `.eh_frame` + columnar linker tables)!
+    // 3. Restore `"LKM1"` phase A (columnar linker tables + `.eh_frame_hdr` + `.gnu.hash`)!
     if let Some(lkm) = lkm_tr {
-        apply_lkm_restore(body, lkm)?;
+        apply_lkm_restore(body, lkm, false)?;
     }
     if core_sb.len() < 64 {
         bail!("truncated core binary canonicalization sideband");
     }
     if &core_sb[0..4] == MAGIC_ARM64_V2_SB {
-        reconstruct_arm64_v2(body, core_sb)
+        reconstruct_arm64_v2(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_ARM64_SB {
-        reconstruct_arm64(body, core_sb)
+        reconstruct_arm64(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_X64_V3_SB {
-        reconstruct_x64_v3(body, core_sb)
+        reconstruct_x64_v3(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_X64_V2_SB {
-        reconstruct_x64_v2(body, core_sb)
+        reconstruct_x64_v2(body, core_sb)?;
     } else {
-        reconstruct_x64(body, core_sb)
+        reconstruct_x64(body, core_sb)?;
     }
+    // 4. Restore `"LKM1"` phase B (Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 page hashes
+    //    computed in parallel over the fully-restored `[0..code_limit)` binary!).
+    if let Some(lkm) = lkm_tr {
+        apply_lkm_restore(body, lkm, true)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
