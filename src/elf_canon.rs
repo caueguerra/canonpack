@@ -134,7 +134,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
                     rodata = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 1 && nm == ".eh_frame" && sh_size >= 64 * 1024 {
                     eh_frame = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
-                } else if sh_type == 3 && nm == ".dynstr" && sh_size >= 512 * 1024 {
+                } else if sh_type == 3 && (nm == ".dynstr" || nm == ".strtab") && sh_size >= 512 * 1024 {
                     extra_cdc.push((sh_off as usize, sh_size as usize));
                 }
             }
@@ -211,6 +211,13 @@ fn parse_macho_arm64(data: &[u8]) -> Option<ParsedBin> {
                     }
                 }
                 soff += 80;
+            }
+        } else if cmd == 0x02 && cmdsize >= 24 {
+            // LC_SYMTAB: route large __LINKEDIT string table (>= 512 KiB) into Per-Stripe CDC
+            let stroff = u32::from_le_bytes(data[off + 16..off + 20].try_into().ok()?) as usize;
+            let strsize = u32::from_le_bytes(data[off + 20..off + 24].try_into().ok()?) as usize;
+            if strsize >= 512 * 1024 && stroff.saturating_add(strsize) <= data.len() {
+                extra_cdc.push((stroff, strsize));
             }
         }
         off += cmdsize;
