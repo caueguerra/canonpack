@@ -26,6 +26,7 @@ import shutil
 import socketserver
 import stat
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -178,6 +179,49 @@ def snapshot(root: Path):
     return res
 
 
+def _read_uvar(buf: bytes, p: int):
+    v = 0
+    sh = 0
+    while True:
+        b = buf[p]
+        p += 1
+        v |= (b & 0x7F) << sh
+        if not (b & 0x80):
+            return v, p
+        sh += 7
+
+
+def dump_canonical_stream(cpk_path: Path, out_stream: Path):
+    """Extract the exact uncompressed canonicalized payload stream (canonical bodies + sidebands +
+    other files) from a non-CDC `--elf-canon` `.cpk` archive so we can benchmark true single-stream
+    `zstd -22 --ultra --long=27` on the identical canonicalized bytes!"""
+    data = cpk_path.read_bytes()
+    _ver, _fl, _cdc, _nb, _nd, _man_raw, man_comp, _dtr, _dtc, btab_off = struct.unpack_from("<IIIIIQQQQQ", data, 4)
+    man = subprocess.run(["zstd", "-dc"], input=data[64:64 + man_comp], check=True, capture_output=True).stdout
+    p = 36
+    sub = man[p]
+    p += 1
+    nb, p = _read_uvar(man, p)
+    if not (sub & 1):
+        for _ in range(nb):
+            _, p = _read_uvar(man, p)
+    if sub & 2:
+        bp = man[p:p + nb * 4]
+        p += nb * 4
+        comp_szs = [bp[i] | (bp[nb + i] << 8) | (bp[2 * nb + i] << 16) | (bp[3 * nb + i] << 24) for i in range(nb)]
+    else:
+        comp_szs = []
+        for _ in range(nb):
+            v, p = _read_uvar(man, p)
+            comp_szs.append(v)
+    off = btab_off
+    with out_stream.open("wb") as fp:
+        for csz in comp_szs:
+            raw = subprocess.run(["zstd", "-dc"], input=data[off:off + csz], check=True, capture_output=True).stdout
+            fp.write(raw)
+            off += csz
+
+
 def find_bsdtar() -> str:
     for cand in ("/opt/homebrew/opt/libarchive/bin/bsdtar", "bsdtar", "tar"):
         if shutil.which(cand):
@@ -239,13 +283,60 @@ def main():
         port = httpd.server_address[1]
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-        # Pre-build target canonpack archives (one static file per target release!)
+        # Pre-build target canonpack archives (one static file per target release!) + controlled full-archive baselines!
         target_arcs = {}
+        full_baselines = {}
         desync_stores = {}
+        xz_bin = shutil.which("xz")
         for target_key in sorted({tr[2] for tr in TRANSITIONS}):
             arc = serve / f"{target_key}_dict16.cpk"
             er = run_m([binp, "--cdc=16", "--dict-chunks", "-b1024", "-l19", "-t6", "--sign", sk, "c", t / target_key, arc], t)
             target_arcs[target_key] = (arc, er["s"])
+
+            # Controlled full-archive baselines on the target tar & exact canonicalized stream:
+            raw_tar = t / f"{target_key}.tar"
+            fb = {"canonpack_chunked_bytes": arc.stat().st_size, "canonpack_pack_s": er["s"]}
+
+            # (a) Raw tar + solid `zstd -22 --ultra --long=27`
+            z22_raw = t / f"{target_key}_raw.tar.zst22"
+            run_m(["zstd", "-22", "--ultra", "--long=27", "-T0", "-q", "-f", raw_tar, "-o", z22_raw], t)
+            fb["raw_tar_zstd22_long27_bytes"] = z22_raw.stat().st_size
+            z22_raw.unlink()
+
+            # (b) Exact canonicalized stream + true single-stream `zstd -22 --ultra --long=27`
+            cpk_l1 = t / f"{target_key}_canon_l1.cpk"
+            run_m([binp, "--elf-canon", "-b8", "-l1", "-t6", "c", t / target_key, cpk_l1], t)
+            canon_stream = t / f"{target_key}.canon.bin"
+            dump_canonical_stream(cpk_l1, canon_stream)
+            cpk_l1.unlink()
+            z22_canon = t / f"{target_key}_canon.zst22"
+            run_m(["zstd", "-22", "--ultra", "--long=27", "-T0", "-q", "-f", canon_stream, "-o", z22_canon], t)
+            fb["canon_stream_raw_bytes"] = canon_stream.stat().st_size
+            fb["canon_solid_zstd22_long27_bytes"] = z22_canon.stat().st_size
+            fb["chunking_overhead_vs_canon_solid_pct"] = round(
+                100.0 * (arc.stat().st_size / z22_canon.stat().st_size - 1.0), 2
+            )
+            canon_stream.unlink()
+            z22_canon.unlink()
+
+            # (c) Raw tar + `xz --x86` (BCJ) presets 6 and 9 (closest stateless x86 filter prior art!)
+            if xz_bin:
+                for preset in (6, 9):
+                    xz_p = t / f"{target_key}.tar.xz{preset}"
+                    with xz_p.open("wb") as fp:
+                        subprocess.run([xz_bin, "--x86", f"--lzma2=preset={preset}", "-T0", "-c", str(raw_tar)], check=True, stdout=fp)
+                    fb[f"raw_tar_xz_bcj_p{preset}_bytes"] = xz_p.stat().st_size
+                    xz_p.unlink()
+
+            full_baselines[target_key] = fb
+            print(
+                f"  [full baseline {target_key}] Arch={pkg_meta[target_key]['pkg_zst_bytes']/1e6:.2f} MB | "
+                f"raw zstd-22={fb['raw_tar_zstd22_long27_bytes']/1e6:.2f} MB | "
+                + (f"xz --x86 -9={fb['raw_tar_xz_bcj_p9_bytes']/1e6:.2f} MB | " if xz_bin else "")
+                + f"canon solid zstd-22={fb['canon_solid_zstd22_long27_bytes']/1e6:.2f} MB | "
+                f"canonpack chunked={arc.stat().st_size/1e6:.2f} MB ({fb['chunking_overhead_vs_canon_solid_pct']:+.2f}% vs canon solid)",
+                flush=True,
+            )
 
             if desync_bin:
                 # Build standard desync chunk store (16 KiB avg chunks = 4:16:64, zstd) of target tar!
@@ -259,6 +350,7 @@ def main():
         report = {
             "host": {"platform": sys.platform, "machine": os.uname().machine, "rtt_ms": args.rtt_ms},
             "packages": pkg_meta,
+            "full_archive_baselines": full_baselines,
             "transitions": {},
         }
 

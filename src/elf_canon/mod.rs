@@ -533,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzz_x64_and_arm64_canonicalization_bit_exact_roundtrip() {
+    fn randomized_x64_and_arm64_canonicalization_bit_exact_roundtrip() {
         let mut rng = XorShift64(0xCAFE_BABE_1234_5678);
         // 1. Fuzz 32 randomized x86-64 `.text` + `.rodata` slices (including literal sentinels,
         //    near & far JMP/Jcc, CALL, RIP-rel, VEX/REX prefixes, and pure random bytes!)
@@ -636,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzz_hot_streams_base64_and_monotonic_tables_bit_exact() {
+    fn randomized_hot_streams_base64_and_monotonic_tables_bit_exact() {
         let mut rng = XorShift64(0xDEAD_BEEF_9988_7766);
 
         // 1. Hot u32/u64 target-dict codecs across skewed, uniform, tiny, and high-cardinality distributions
@@ -733,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzz_malformed_sidebands_never_panic() {
+    fn randomized_malformed_sidebands_never_panic() {
         let mut rng = XorShift64(0x1122_3344_5566_7788);
         let magics: [&[u8; 4]; 12] = [
             b"ECX2", b"ECX3", b"ECX4", b"ECX5", b"ECA1", b"ECA2", b"ECA3",
