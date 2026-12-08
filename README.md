@@ -1,23 +1,26 @@
 # canonpack
 
-A Rust archiver and HTTP Range sync engine (`BLAKE3` + `zstd` + `Ed25519` + CoW reflinks) that lets **one static file on S3, a CDN, or GitHub Releases** serve both full first installs and version-independent incremental binary updates—without server-side patch matrices or cached tarballs.
+`canonpack` is a Rust archiver and HTTP Range sync engine that lets **one static file on S3, a CDN, or GitHub Releases** serve both full first installs and version-independent incremental binary updates—with no server-side patch matrix and no cached tarballs on the client.
 
-## Why this exists
+Content-defined chunking tools (`zchunk`, `casync`/`desync`, OCI `zstd:chunked`) work well on modular files, but break down on compiled executables: shifting a single function changes thousands of relative calls, `RIP`-relative references, and unwind pointers, collapsing raw chunk reuse to ~6%. `canonpack` reversibly canonicalizes executables before chunking—covering ELF64 (x86-64/ARM64), Mach-O (ARM64), and Windows PE32+ (x86-64/ARM64), plus lossless BF16/FP16 `.safetensors`—rebuilds derived linker tables at decode time, and verifies every install with Ed25519 + `BLAKE3` (100% SHA-256 bit-exact).
 
-Content-defined chunking tools (`casync`, `desync`, OCI `zstd:chunked`) work well on modular files, but break down on compiled executables: editing a few lines shifts thousands of relative calls, `RIP`-relative references, and `.eh_frame` unwind pointers, collapsing raw FastCDC chunk reuse to ~6%. On Arch Linux's `llvm-libs 23.1.4 → 23.1.5` (173 MB raw), `desync` transfers **57.21 MB across 6,780 HTTP requests**—more than redownloading the full `43.46 MB` `.pkg.tar.zst`.
+| Update (40 ms WAN RTT, 100% SHA-256 exact) | Official `.pkg.tar.zst` | `zchunk` 1.5.5 (`zckdl` HTTP) | `canonpack` full `.cpk` | `canonpack` HTTP `sync` (1 file) | `canonpack diff -l19` (0 cache) |
+|---|---:|---:|---:|---:|---:|
+| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | 51.38 MB (3 reqs) | **37.30 MB** (-14.2%) | **5.84 MB** (-86.6%, 6 reqs) | **1.33 MB** (-96.9%) |
+| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | 51.52 MB (3 reqs) | **37.30 MB** (-14.2%) | **6.88 MB** (-84.2%, 7 reqs) | **1.43 MB** (-96.7%) |
+| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | 16.63 MB (3 reqs) | **14.32 MB** (-16.2%) | **1.52 MB** (-91.1%, 2 reqs) | **0.21 MB** (-98.8%) |
 
-`canonpack` reversibly canonicalizes executables before content-defined chunking—covering ELF64 (x86-64/ARM64), Mach-O (ARM64), and Windows PE32+ (x86-64/ARM64), plus lossless BF16/FP16 `.safetensors` checkpoints—rebuilds derived linker tables at decode time, and frames chunks using a single-pass Zstd sequence splitter with shared section entropy tables. Every transform is stateless and 100% bit-exact reversible (verified via `BLAKE3` and `SHA-256`).
-
-- **Technical write-up & ablations (including rejected approaches):** [`docs/PAPER.md`](docs/PAPER.md)
-- **Container & sideband specification (`CPX5`):** [`docs/FORMAT.md`](docs/FORMAT.md)
-- **One-command benchmark reproducer:** `python3 benchmarks/repro.py --bin ./target/release/canonpack --rtt-ms 40`
-
-<p align="center">
-  <img src="docs/assets/benchmarks.svg" alt="Update wire sizes across Linux ELF, Rust LTO, OCI Docker, and BF16 checkpoints" width="100%"/>
-</p>
+- **Controlled baseline:** Canonicalizing `llvm-libs` / `nodejs` into a single solid `zstd -22 --ultra --long=27` stream yields `36.85` / `14.09 MB`—beating `tar | xz --x86 -9` (BCJ + LZMA2: `39.23` / `15.23 MB`) by 6.1–7.5% before chunking; chunking for HTTP Range sync adds only `+1.23%` / `+1.67%` overhead.
+- **Technical report & ablations (including rejected approaches):** [`docs/PAPER.md`](docs/PAPER.md)
+- **Wire format specification:** [`docs/FORMAT.md`](docs/FORMAT.md)
+- **Reproduce locally:** `python3 benchmarks/repro.py --bin ./target/release/canonpack --rtt-ms 40`
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="canonpack syncing Arch Linux llvm-libs 23.1.4 to 23.1.5 in 5.84 MB over 6 HTTP Range requests" width="100%"/>
+</p>
+
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="Update wire sizes across Linux ELF, Rust LTO, OCI Docker, and BF16 checkpoints" width="100%"/>
 </p>
 
 <p align="center">
@@ -30,7 +33,7 @@ Content-defined chunking tools (`casync`, `desync`, OCI `zstd:chunked`) work wel
 
 ### 1. Stripped Arch Linux packages vs. `zchunk`, `desync`, and `zstd --patch-from`
 
-Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Raw `v0.7.0` results are checked into [`benchmarks/data/repro_v0_7_0_rtt40.json`](benchmarks/data/repro_v0_7_0_rtt40.json) (native Linux x86-64 CI run in [`benchmarks/data/linux_x86_64_rtt40.json`](benchmarks/data/linux_x86_64_rtt40.json)).
+Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Raw `v0.7.0` results are checked into [`benchmarks/data/repro_v0_7_0_rtt40.json`](benchmarks/data/repro_v0_7_0_rtt40.json) (macOS arm64) and [`benchmarks/data/linux_x86_64_rtt40.json`](benchmarks/data/linux_x86_64_rtt40.json) (native Linux x86-64 CI, matching to the exact byte).
 
 | Package transition | Official `.pkg.tar.zst` | `canonpack` full `.cpk` | `zchunk` 1.5.5 (`zckdl` HTTP) | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | `canonpack` multi-range HTTP `sync` | `canonpack diff`/`apply` (`-l9` / `-l19`) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -39,15 +42,15 @@ Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms
 | `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.32 MB** (-16.2%) | 16.63 MB (3 reqs, full 23.34 MB) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.52 MB** (-91.1%, 2 reqs, 0.69 s) | **0.27 MB** (-98.4%) / **0.21 MB** (-98.8%) |
 | `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 86.84 MB | — | — (raw CDC: 96.4 MB) | 58.23 MB | 74.76 MB (-10.8%; see notes below) | **22.58 MB** (-73.1%) / **16.15 MB** (-80.7%) |
 
-- **Controlled full-archive ablation (reproduced in `benchmarks/repro.py`):** Canonicalizing `llvm-libs 23.1.5` and `nodejs 26.8.2` into a single uncompressed stream and running `zstd -22 --ultra --long=27` directly yields **`36.85 MB` / `14.09 MB`**—beating raw `tar | zstd -22 --long=27` (`42.87` / `17.06 MB`) by **14.0–17.4%** and `tar | xz --x86 -9` (`39.23` / `15.23 MB`, BCJ + LZMA2) by **6.1–7.5%** before chunking even enters. Adding chunking + split-entropy framing for HTTP Range sync adds just **`+1.23%` to `+1.67%`** overhead (`37.30` / `14.32 MB`), while cutting incremental updates by **86.6–91.1%** (**8.8× less wire than `zchunk`** on `llvm-libs` and **10.9× less than `zchunk`** on `nodejs`, even though `zchunk` batches into just 3 HTTP requests!).
+- **Controlled full-archive ablation:** Canonicalizing `llvm-libs 23.1.5` and `nodejs 26.8.2` into a single uncompressed stream and running `zstd -22 --ultra --long=27` directly yields **`36.85 MB` / `14.09 MB`**—beating raw `tar | zstd -22 --long=27` (`42.87` / `17.06 MB`) by **14.0–17.4%** and `tar | xz --x86 -9` (`39.23` / `15.23 MB`, BCJ + LZMA2) by **6.1–7.5%** before chunking even enters. Adding chunking + split-entropy framing for HTTP Range sync adds **`+1.23%` to `+1.67%`** overhead (`37.30` / `14.32 MB`), while transferring **8.8× less wire than `zchunk`** on `llvm-libs` and **10.9× less than `zchunk`** on `nodejs` (even though `zchunk` already batches into 3 HTTP requests).
 - RFC 9110 `multipart/byteranges` batches `llvm-libs` from `241 → 6` HTTP requests (`nodejs`: `37 → 2`), with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
 - On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (a zero-cache pairwise delta mode, analogous to `zstd --patch-from` or `Zucchini` without requiring a retained base tarball) reduces the update to **`16.15 MB` (-80.7%)**.
 
-### 2. Order-invariant function & unwind chunking (`--fn-order` / `OFS3`) on LTO / Rust CGU builds
+### 2. Order-invariant function & unwind chunking (`--fn-order`) on LTO / Rust CGU builds
 
-ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function layout across releases, breaking linear CDC even after address canonicalization. `--fn-order` extracts function spans from `.eh_frame` FDEs (ELF64) or `.pdata` (PE32+), deduplicates and lexicographically sorts functions, FDEs, and `.gcc_except_table` LSDAs before 2-tier function-aligned chunking, and appends a compact permutation table (`OFS3`). Measured on Arch `rust 1.99.0 → 1.99.1`:
+ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function layout across releases, breaking linear chunking even after address canonicalization. `--fn-order` extracts function spans from `.eh_frame` FDEs (ELF64) or `.pdata` (PE32+), deduplicates and lexicographically sorts functions, FDEs, and `.gcc_except_table` LSDAs before 2-tier function-aligned chunking, and appends a compact permutation table. Measured on Arch `rust 1.99.0 → 1.99.1`:
 
-| Binary (`1.99.0 → 1.99.1`) | Raw | `zstd -19` | Raw FastCDC 16K | Linear `ECX3` sync | `--fn-order` (`OFS3`) full / sync |
+| Binary (`1.99.0 → 1.99.1`) | Raw | `zstd -19` | Raw FastCDC 16K | Linear canonical sync | `--fn-order` full / sync |
 |---|---:|---:|---:|---:|---:|
 | `cargo` (34,913 funcs, 98.6% exact) | 26.7 MB | 7.89 MB | 9.36 MB (+18.7%) | 5.25 MB (-33.5%) | **6.31 MB** (-20.0%, 69 ms) / **2.09 MB** (-73.5%) |
 | `clippy-driver` (14,000 funcs, 99.1% exact) | 12.3 MB | 3.31 MB | 3.77 MB (+13.7%) | 1.99 MB (-40.1%) | **2.73 MB** (-17.5%, 43 ms) / **0.96 MB** (-71.0%) |
