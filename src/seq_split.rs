@@ -246,10 +246,12 @@ fn zstd_ml_code(ml: u32) -> usize {
     }
 }
 
-/// Build a tiny (~200-byte) standard Zstd formatted entropy-only dictionary directly from the
-/// section's exact `(literals, LL, OF, ML)` histograms!
-/// Every symbol has count >= 1 so `HUF_repeat_valid` and `FSE_repeat_valid` hold for EVERY chunk
-/// (enabling 0-byte treeless Huffman + 0-byte repeat-mode FSE across all chunks!).
+/// Build a tiny (~150-byte) standard Zstd formatted entropy-only dictionary directly from a
+/// cluster's exact `(literals, LL, OF, ML)` histograms!
+/// Uses **exact zero counts** for symbols absent from the cluster so zero Huffman Kraft weight or
+/// FSE table cells are wasted on unused bytes (e.g. 186 non-ASCII bytes in an ASCII cluster!).
+/// `ZSTD_loadCEntropy` sets `HUF_repeat_check` / `FSE_repeat_check`, which `HUF_validateCTable`
+/// and `ZSTD_fseBitCost` validate as 100% valid for every chunk belonging to the cluster!
 fn build_section_entropy_dict(
     lit_cnt: &[u32; 256],
     of_cnt: &[u32; 32],
@@ -257,18 +259,57 @@ fn build_section_entropy_dict(
     ll_cnt: &[u32; 36],
     dict_id: u32,
 ) -> Option<Vec<u8>> {
-    const MAX_OFF: u32 = 31;
-    const MAX_ML: u32 = 52;
-    const MAX_LL: u32 = 35;
+    // Ensure at least 2 distinct symbols in each histogram (and max_sym > 0) so HUF/FSE tables are valid!
+    let mut lc = *lit_cnt;
+    let mut oc = *of_cnt;
+    let mut mc = *ml_cnt;
+    let mut llc = *ll_cnt;
 
-    // 1. Build Huffman CTable for literals (maxNbBits = 11)
+    let mut max_lit = 255usize;
+    while max_lit > 0 && lc[max_lit] == 0 {
+        max_lit -= 1;
+    }
+    if lc.iter().filter(|&&c| c > 0).count() < 2 {
+        lc[0] = lc[0].max(2);
+        lc[1] = lc[1].max(1);
+        max_lit = max_lit.max(1);
+    }
+    let mut max_of = 31usize;
+    while max_of > 0 && oc[max_of] == 0 {
+        max_of -= 1;
+    }
+    if oc.iter().filter(|&&c| c > 0).count() < 2 {
+        oc[0] = oc[0].max(2);
+        oc[1] = oc[1].max(1);
+        max_of = max_of.max(1);
+    }
+    let mut max_ml = 52usize;
+    while max_ml > 0 && mc[max_ml] == 0 {
+        max_ml -= 1;
+    }
+    if mc.iter().filter(|&&c| c > 0).count() < 2 {
+        mc[0] = mc[0].max(2);
+        mc[1] = mc[1].max(1);
+        max_ml = max_ml.max(1);
+    }
+    let mut max_ll = 35usize;
+    while max_ll > 0 && llc[max_ll] == 0 {
+        max_ll -= 1;
+    }
+    if llc.iter().filter(|&&c| c > 0).count() < 2 {
+        llc[0] = llc[0].max(2);
+        llc[1] = llc[1].max(1);
+        max_ll = max_ll.max(1);
+    }
+
+    // 1. Build Huffman CTable for literals (maxNbBits = 11, exact cluster alphabet `0..=max_lit`!)
     let mut ctable = [0usize; 257];
     let mut wksp = [0u64; 4096]; // 32 KiB (> HUF_WORKSPACE_SIZE)
     let huff_log = unsafe {
         HUF_buildCTable_wksp(
             ctable.as_mut_ptr(),
-            lit_cnt.as_ptr(),
-            255,
+            lc.as_ptr(),
+            max_lit as c_uint,
             11,
             wksp.as_mut_ptr() as *mut c_void,
             wksp.len() * 8,
@@ -276,9 +317,7 @@ fn build_section_entropy_dict(
     };
     let huff_log = if unsafe { ZSTD_isError(huff_log) } != 0 {
         return None;
-    } else if huff_log == 8 {
-        // Exactly flat 8-bit literal distribution: perturb 2 counts (same as `ZDICT_flatLit`) so
-        // `HUF_writeCTable_wksp` produces a valid 9-bit table!
+    } else if huff_log == 8 && max_lit == 255 && lc.iter().all(|&c| c > 0) {
         let mut flat = [2u32; 256];
         flat[0] = 4;
         flat[255] = 1;
@@ -300,16 +339,16 @@ fn build_section_entropy_dict(
         huff_log
     };
 
-    // 2. Normalize OF, ML, LL FSE counts (all symbols >= 1 -> `FSE_repeat_valid`!)
-    let of_tot: usize = of_cnt.iter().map(|&c| c as usize).sum();
-    let ml_tot: usize = ml_cnt.iter().map(|&c| c as usize).sum();
-    let ll_tot: usize = ll_cnt.iter().map(|&c| c as usize).sum();
+    // 2. Normalize OF, ML, LL FSE counts over exact cluster symbol range (zero cells wasted on unused codes!)
+    let of_tot: usize = oc[..=max_of].iter().map(|&c| c as usize).sum();
+    let ml_tot: usize = mc[..=max_ml].iter().map(|&c| c as usize).sum();
+    let ll_tot: usize = llc[..=max_ll].iter().map(|&c| c as usize).sum();
     let mut of_nc = [0i16; 32];
     let mut ml_nc = [0i16; 53];
     let mut ll_nc = [0i16; 36];
-    let of_log = unsafe { FSE_normalizeCount(of_nc.as_mut_ptr(), 8, of_cnt.as_ptr(), of_tot, MAX_OFF, 1) };
-    let ml_log = unsafe { FSE_normalizeCount(ml_nc.as_mut_ptr(), 9, ml_cnt.as_ptr(), ml_tot, MAX_ML, 1) };
-    let ll_log = unsafe { FSE_normalizeCount(ll_nc.as_mut_ptr(), 9, ll_cnt.as_ptr(), ll_tot, MAX_LL, 1) };
+    let of_log = unsafe { FSE_normalizeCount(of_nc.as_mut_ptr(), 8, oc.as_ptr(), of_tot, max_of as c_uint, 1) };
+    let ml_log = unsafe { FSE_normalizeCount(ml_nc.as_mut_ptr(), 9, mc.as_ptr(), ml_tot, max_ml as c_uint, 1) };
+    let ll_log = unsafe { FSE_normalizeCount(ll_nc.as_mut_ptr(), 9, llc.as_ptr(), ll_tot, max_ll as c_uint, 1) };
     if unsafe { ZSTD_isError(of_log) != 0 || ZSTD_isError(ml_log) != 0 || ZSTD_isError(ll_log) != 0 } {
         return None;
     }
@@ -326,7 +365,7 @@ fn build_section_entropy_dict(
             buf[pos..].as_mut_ptr() as *mut c_void,
             buf.len() - pos,
             ctable.as_ptr(),
-            255,
+            max_lit as c_uint,
             huff_log as c_uint,
             wksp.as_mut_ptr() as *mut c_void,
             wksp.len() * 8,
@@ -337,15 +376,15 @@ fn build_section_entropy_dict(
     }
     pos += hh;
 
-    let oh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, of_nc.as_ptr(), MAX_OFF, of_log as c_uint) };
+    let oh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, of_nc.as_ptr(), max_of as c_uint, of_log as c_uint) };
     if unsafe { ZSTD_isError(oh) } != 0 { return None; }
     pos += oh;
 
-    let mh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, ml_nc.as_ptr(), MAX_ML, ml_log as c_uint) };
+    let mh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, ml_nc.as_ptr(), max_ml as c_uint, ml_log as c_uint) };
     if unsafe { ZSTD_isError(mh) } != 0 { return None; }
     pos += mh;
 
-    let lh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, ll_nc.as_ptr(), MAX_LL, ll_log as c_uint) };
+    let lh = unsafe { FSE_writeNCount(buf[pos..].as_mut_ptr() as *mut c_void, buf.len() - pos, ll_nc.as_ptr(), max_ll as c_uint, ll_log as c_uint) };
     if unsafe { ZSTD_isError(lh) } != 0 { return None; }
     pos += lh;
 
@@ -704,12 +743,13 @@ fn cluster_section_entropy_dicts(
         }
     }
 
-    // Compact live cluster IDs into `0..m` and build one tiny RFC 8878 entropy dict per cluster!
+    // Compact live cluster IDs into `0..m` and build one tiny RFC 8878 entropy dict per cluster
+    // using EXACT cluster counts (0 for unused symbols -> zero wasted Huffman Kraft weight / FSE cells!).
     let max_cid = assign.iter().copied().max().unwrap_or(0);
-    let mut c_lit = vec![[1u32; 256]; max_cid + 1];
-    let mut c_of = vec![[1u32; 32]; max_cid + 1];
-    let mut c_ml = vec![[1u32; 53]; max_cid + 1];
-    let mut c_ll = vec![[1u32; 36]; max_cid + 1];
+    let mut c_lit = vec![[0u32; 256]; max_cid + 1];
+    let mut c_of = vec![[0u32; 32]; max_cid + 1];
+    let mut c_ml = vec![[0u32; 53]; max_cid + 1];
+    let mut c_ll = vec![[0u32; 36]; max_cid + 1];
     let mut c_cnt = vec![0usize; max_cid + 1];
     for (i, h) in hists.iter().enumerate() {
         let c = assign[i];
