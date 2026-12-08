@@ -164,6 +164,7 @@ pub unsafe extern "C" fn canonpack_pack(
             elf_canon: use_dict,
             dict_chunks: use_dict,
             order_invariant: use_fn,
+            preserve_mtime: false,
             sign_key,
         };
         create_full(Path::new(&src), Path::new(&out), opts)

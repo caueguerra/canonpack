@@ -54,7 +54,8 @@ A `CPX5` file places all metadata, embedded dictionaries, block offsets, and its
 - `bit 8 (0x100)` — `FLAG_SHORT_CHUNK_HASH`: chunk digests in the compact manifest store the leading 128 bits (`16 B`) of `BLAKE3` instead of `32 B` (full-file `EntryBody` digests remain full 256-bit `BLAKE3`).
 - `bit 9 (0x200)` — `FLAG_SPLIT_ENTROPY`: single-pass zero-blind-gap (`<= 64 MiB` window) section chunks tagged with a per-cluster `~150 B` exact-alphabet Huffman+FSE entropy dictionary (`dict_id > 0`) are stored as compact 1-byte-tagged raw Zstd blocks (`0x00` raw, `0x01` RLE, `0x02` compressed) decoded zero-copy with `ZSTD_decompressBegin_usingDDict` + `ZSTD_insertBlock` + `ZSTD_decompressBlock` (standard Zstd frames starting with `28 B5 2F FD` remain accepted as fallback).
 - `bit 10 (0x400)` — `FLAG_COMPACT_META_V2`: extends `FLAG_COMPACT_META` by omitting derived `raw_sizes` and sequential `block_offs`, byte-planing `comp_sizes` and chunk `lens`, and encoding `block_prefixes` via 4-mode predictive recurrence runs (`0` = none, `1` = static stripe, `2` = growing window, `3` = sliding window).
-- **Forward-compatibility rule:** Bits `11..31` are reserved. Decoders MUST reject any unrecognized bit in `flags` (and any unknown `xform` ID in manifests) with a clear upgrade error instead of silently misinterpreting layout or payload bytes.
+- `bit 11 (0x800)` — `FLAG_MTIME`: opt-in modification timestamp (`mtime`) preservation (`--preserve-mtime`). Appends a delta-zigzag-varint stream of `(root_mtime, entry_mtimes[n_entries])` in signed Unix seconds to the manifest tail so `mtime`-sensitive caches (e.g., Go build caches, Make/Ninja trees) round-trip timestamps while default archives remain 100% deterministic.
+- **Forward-compatibility rule:** Bits `12..31` are reserved. Decoders MUST reject any unrecognized bit in `flags` (and any unknown `xform` ID in manifests) with a clear upgrade error instead of silently misinterpreting layout or payload bytes.
 
 ---
 
@@ -100,6 +101,11 @@ entries     : ManifestEntry[n_entries]
                                # entry_idx == 0xFFFFFFFF => no stripe prefix; otherwise
                                # slice [pref_off .. pref_off+pref_len) of entry `entry_idx`'s
                                # canonical body is attached via ZSTD_DCtx_refPrefix!
+[if FLAG_MTIME]:
+  root_mtime  : zigzag_varint  # Signed Unix epoch seconds for root output dir
+  mtime_deltas: zigzag_varint[n_entries]
+                               # Delta from previous timestamp (starting at root_mtime);
+                               # reconstructed in order and applied bottom-up on extract/sync/apply
 ```
 
 ### 3.1 `ChunkMeta` (45 bytes)

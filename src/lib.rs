@@ -43,8 +43,8 @@ use anyhow::Result;
 use std::path::Path;
 
 pub use archive::{
-    apply_diff, create_diff, create_full, extract_full, sync_from_source, verify_archive,
-    CreateOpts, ExtractOpts, ProgressCallback, ProgressEvent, SyncStats,
+    apply_diff, create_diff, create_diff_with_opts, create_full, extract_full, sync_from_source,
+    verify_archive, CreateOpts, ExtractOpts, ProgressCallback, ProgressEvent, SyncStats,
 };
 pub use crypto_fs::generate_keypair;
 pub use elf_canon::{

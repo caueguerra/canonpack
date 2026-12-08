@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::archive::{create_full, CreateOpts};
-use crate::crypto_fs::{create_symlink, set_path_mode};
+use crate::crypto_fs::{create_symlink, set_path_mode, set_path_mtime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportFormat {
@@ -84,7 +84,7 @@ fn unpack_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<usize> {
     let mut ar = tar::Archive::new(reader);
     ar.set_preserve_permissions(false);
     let mut count = 0usize;
-    let mut deferred_dirs: Vec<(PathBuf, u32)> = Vec::new();
+    let mut deferred_dirs: Vec<(PathBuf, u32, Option<i64>)> = Vec::new();
 
     for entry in ar.entries().context("read tar entries")? {
         let mut entry = entry.context("read tar entry")?;
@@ -95,10 +95,11 @@ fn unpack_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<usize> {
         let dst = dst_dir.join(&rel);
         let etype = entry.header().entry_type();
         let mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
+        let mtime = entry.header().mtime().ok().map(|t| t as i64);
 
         if etype.is_dir() {
             fs::create_dir_all(&dst)?;
-            deferred_dirs.push((dst, mode));
+            deferred_dirs.push((dst, mode, mtime));
             count += 1;
         } else if etype.is_symlink() {
             let target = entry
@@ -110,6 +111,9 @@ fn unpack_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<usize> {
             }
             let _ = fs::remove_file(&dst);
             create_symlink(&target.to_string_lossy(), &dst)?;
+            if let Some(mt) = mtime {
+                let _ = set_path_mtime(&dst, mt);
+            }
             count += 1;
         } else if etype.is_file() {
             if let Some(p) = dst.parent() {
@@ -119,6 +123,9 @@ fn unpack_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<usize> {
             io::copy(&mut entry, &mut out)?;
             drop(out);
             let _ = set_path_mode(&dst, mode);
+            if let Some(mt) = mtime {
+                let _ = set_path_mtime(&dst, mt);
+            }
             count += 1;
         } else if etype.is_hard_link() {
             let target_raw = entry
@@ -133,13 +140,19 @@ fn unpack_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<usize> {
                     }
                     fs::copy(&src_p, &dst)?;
                     let _ = set_path_mode(&dst, mode);
+                    if let Some(mt) = mtime {
+                        let _ = set_path_mtime(&dst, mt);
+                    }
                     count += 1;
                 }
             }
         }
     }
-    for (d, m) in deferred_dirs.into_iter().rev() {
+    for (d, m, mt_opt) in deferred_dirs.into_iter().rev() {
         let _ = set_path_mode(&d, m);
+        if let Some(mt) = mt_opt {
+            let _ = set_path_mtime(&d, mt);
+        }
     }
     Ok(count)
 }

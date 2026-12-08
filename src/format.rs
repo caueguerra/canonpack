@@ -50,6 +50,10 @@ pub const FLAG_SPLIT_ENTROPY: u32 = 1 << 9;
 /// `comp_sizes` & chunk `lens`, and compressing `block_prefixes` via 4-mode predictive recurrence
 /// runs (static / growing / sliding window -> 99.6% of prefix metadata collapses to ~0 bytes!).
 pub const FLAG_COMPACT_META_V2: u32 = 1 << 10;
+/// Opt-in modification timestamp preservation (`--preserve-mtime`): appends delta-zigzag-varint
+/// Unix-second `mtime` values for `(root_mtime, entry_mtimes[0..entries.len()])` at the tail of
+/// the manifest so extract/sync/apply restore exact file and directory modification timestamps.
+pub const FLAG_MTIME: u32 = 1 << 11;
 
 /// Bitmask of all `CPX5` header flags understood by this version of `canonpack`.
 /// Any unknown bit set in `Header.flags` indicates an archive created by a newer release
@@ -64,7 +68,8 @@ pub const KNOWN_FLAGS: u32 = FLAG_DELTA
     | FLAG_COMPACT_META
     | FLAG_SHORT_CHUNK_HASH
     | FLAG_SPLIT_ENTROPY
-    | FLAG_COMPACT_META_V2;
+    | FLAG_COMPACT_META_V2
+    | FLAG_MTIME;
 
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
@@ -219,6 +224,10 @@ impl Header {
     pub fn is_compact_meta_v2(&self) -> bool {
         (self.flags & FLAG_COMPACT_META_V2) != 0
     }
+
+    pub fn has_mtime(&self) -> bool {
+        (self.flags & FLAG_MTIME) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -291,6 +300,9 @@ pub struct Manifest {
     pub block_dicts: Vec<u8>,
     /// Per-block predecessor-stripe prefix reference (empty unless `FLAG_STRIPE_PREFIX`).
     pub block_prefixes: Vec<BlockPrefixRef>,
+    /// Optional root + per-entry Unix `mtime` in seconds (`FLAG_MTIME`):
+    /// `Some((root_mtime, entry_mtimes))` with `entry_mtimes.len() == entries.len()`.
+    pub mtimes: Option<(i64, Vec<i64>)>,
     pub chunks: Vec<ChunkMeta>,
     pub entries: Vec<ManifestEntry>,
 }
@@ -449,6 +461,30 @@ fn read_delta_u32_vec(r: &mut Reader<'_>, max_id: usize) -> Result<Vec<u32>> {
     Ok(out)
 }
 
+fn push_mtimes_tail(out: &mut Vec<u8>, mtimes: &Option<(i64, Vec<i64>)>) {
+    if let Some((root_mt, entry_mts)) = mtimes {
+        push_uvar(out, zigzag_i64(*root_mt));
+        let mut prev = *root_mt;
+        for &mt in entry_mts {
+            push_uvar(out, zigzag_i64(mt.wrapping_sub(prev)));
+            prev = mt;
+        }
+    }
+}
+
+fn read_mtimes_tail(r: &mut Reader<'_>, n_entries: usize) -> Result<(i64, Vec<i64>)> {
+    let root_mt = unzigzag_i64(r.uvar()?);
+    let n = r.check_count(n_entries as u64, 1, "manifest mtimes")?;
+    let mut entry_mts = Vec::with_capacity(n);
+    let mut prev = root_mt;
+    for _ in 0..n {
+        let cur = prev.wrapping_add(unzigzag_i64(r.uvar()?));
+        entry_mts.push(cur);
+        prev = cur;
+    }
+    Ok((root_mt, entry_mts))
+}
+
 impl Manifest {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
@@ -545,6 +581,7 @@ impl Manifest {
                 out.extend_from_slice(&bp.pref_len.to_le_bytes());
             }
         }
+        push_mtimes_tail(&mut out, &self.mtimes);
         out
     }
 
@@ -927,9 +964,11 @@ impl Manifest {
                 }
             }
         }
+        push_mtimes_tail(&mut out, &self.mtimes);
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_compact_v2(
         data: &[u8],
         n_blocks: u32,
@@ -938,6 +977,7 @@ impl Manifest {
         has_dicts: bool,
         has_stripe_prefix: bool,
         short_chunk_hash: bool,
+        has_mtime: bool,
     ) -> Result<(Self, Vec<(u64, u64)>)> {
         let mut r = Reader::new(data);
         let root_mode = r.u32()?;
@@ -1148,9 +1188,14 @@ impl Manifest {
                 bail!("compact v2 block_prefixes count {} != n_blocks {nb}", block_prefixes.len());
             }
         }
+        let mtimes = if has_mtime {
+            Some(read_mtimes_tail(&mut r, entries.len())?)
+        } else {
+            None
+        };
 
         Ok((
-            Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, chunks, entries },
+            Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, mtimes, chunks, entries },
             block_sizes,
         ))
     }
@@ -1345,7 +1390,7 @@ impl Manifest {
         }
 
         Ok((
-            Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, chunks, entries },
+            Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, mtimes: None, chunks, entries },
             block_sizes,
         ))
     }
@@ -1357,6 +1402,18 @@ impl Manifest {
         is_delta: bool,
         has_dicts: bool,
         has_stripe_prefix: bool,
+    ) -> Result<Self> {
+        Self::decode_with_mtime(data, n_blocks, n_deltas, is_delta, has_dicts, has_stripe_prefix, false)
+    }
+
+    pub fn decode_with_mtime(
+        data: &[u8],
+        n_blocks: u32,
+        n_deltas: u32,
+        is_delta: bool,
+        has_dicts: bool,
+        has_stripe_prefix: bool,
+        has_mtime: bool,
     ) -> Result<Self> {
         let mut r = Reader::new(data);
         let root_mode = r.u32()?;
@@ -1491,7 +1548,12 @@ impl Manifest {
                 block_prefixes.push(BlockPrefixRef { entry_idx, pref_off, pref_len });
             }
         }
-        Ok(Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, chunks, entries })
+        let mtimes = if has_mtime {
+            Some(read_mtimes_tail(&mut r, entries.len())?)
+        } else {
+            None
+        };
+        Ok(Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, mtimes, chunks, entries })
     }
 }
 

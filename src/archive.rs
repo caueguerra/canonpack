@@ -8,9 +8,9 @@
 
 use crate::cdc::{chunk_ranges, CdcConfig};
 use crate::crypto_fs::{
-    create_symlink, file_mode, file_read_exact_at, file_write_all_at, load_signing_key,
-    load_verifying_key, set_file_mode, set_path_mode, sign_block, signing_digest, try_reflink_file,
-    verify_block, SIG_BLOCK_LEN,
+    create_symlink, file_mode, file_mtime_secs, file_read_exact_at, file_write_all_at, load_signing_key,
+    load_verifying_key, set_file_mode, set_path_mode, set_path_mtime, sign_block, signing_digest,
+    try_reflink_file, verify_block, SIG_BLOCK_LEN,
 };
 use crate::elf_canon::{
     chunk_oifs_two_tier, is_canonicalizable_magic, reconstruct_elf, try_canonicalize_elf_owned,
@@ -81,6 +81,7 @@ struct ScannedEntry {
     rel: String,
     full: PathBuf,
     mode: u32,
+    mtime: i64,
     kind: u8,
     link_target: Option<String>,
     size: u64,
@@ -114,16 +115,17 @@ fn classify_file(rel: &str, head: &[u8]) -> u8 {
     3
 }
 
-fn collect_tree(root: &Path) -> Result<(u32, Vec<ScannedEntry>)> {
+fn collect_tree(root: &Path) -> Result<(u32, i64, Vec<ScannedEntry>)> {
     let root_meta = fs::symlink_metadata(root).with_context(|| format!("lstat {}", root.display()))?;
     if !root_meta.is_dir() {
         bail!("source path must be a directory: {}", root.display());
     }
     let root_mode = file_mode(&root_meta);
+    let root_mtime = file_mtime_secs(&root_meta);
     let mut entries = Vec::new();
     collect_rec(root, "", &mut entries)?;
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok((root_mode, entries))
+    Ok((root_mode, root_mtime, entries))
 }
 
 fn collect_rec(root: &Path, rel: &str, out: &mut Vec<ScannedEntry>) -> Result<()> {
@@ -140,12 +142,14 @@ fn collect_rec(root: &Path, rel: &str, out: &mut Vec<ScannedEntry>) -> Result<()
         let cfull = root.join(&crel);
         let meta = fs::symlink_metadata(&cfull)?;
         let mode = file_mode(&meta);
+        let mtime = file_mtime_secs(&meta);
         let ft = meta.file_type();
         if ft.is_dir() {
             out.push(ScannedEntry {
                 rel: crel.clone(),
                 full: cfull,
                 mode,
+                mtime,
                 kind: ENT_DIR,
                 link_target: None,
                 size: 0,
@@ -158,6 +162,7 @@ fn collect_rec(root: &Path, rel: &str, out: &mut Vec<ScannedEntry>) -> Result<()
                 rel: crel,
                 full: cfull,
                 mode,
+                mtime,
                 kind: ENT_FILE,
                 link_target: None,
                 size: meta.len(),
@@ -171,6 +176,7 @@ fn collect_rec(root: &Path, rel: &str, out: &mut Vec<ScannedEntry>) -> Result<()
                 rel: crel,
                 full: cfull,
                 mode,
+                mtime,
                 kind: ENT_SYMLINK,
                 link_target: Some(tgt_s),
                 size: 0,
@@ -446,8 +452,9 @@ pub struct CreateOpts {
     pub block_bytes: usize,
     pub cdc_avg_kb: usize,     // 0 = file/multi-chunk mode, >0 = FastCDC sync mode (e.g. 16 or 32)
     pub elf_canon: bool,       // Address-invariant ELF64/Mach-O/PE32+ canonicalization before chunking
-    pub dict_chunks: bool,     // Hybrid zone layout: per-stripe 6 MiB predecessor CDict + solid 8 MiB metadata
-    pub order_invariant: bool, // Order-invariant BWT-style function-level `.text` sorting (`OFS1`, survives LTO/PGO/CGU reorder!)
+    pub dict_chunks: bool,     // Hybrid zone layout: single-pass split-entropy chunks + solid metadata
+    pub order_invariant: bool, // Order-invariant lexicographic function/unwind sorting (survives LTO/PGO/CGU reorder!)
+    pub preserve_mtime: bool,  // Opt-in modification timestamp preservation (`FLAG_MTIME`, default false for reproducible archives)
     pub sign_key: Option<PathBuf>,
 }
 
@@ -460,6 +467,7 @@ impl Default for CreateOpts {
             elf_canon: false,
             dict_chunks: false,
             order_invariant: false,
+            preserve_mtime: false,
             sign_key: None,
         }
     }
@@ -519,7 +527,7 @@ impl ExtractOpts {
 
 /// Create a full `CPX5` archive (either FastCDC sync-ready or whole-file multi-chunk).
 pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<()> {
-    let (root_mode, mut entries) = collect_tree(src_dir)?;
+    let (root_mode, root_mtime, mut entries) = collect_tree(src_dir)?;
     let use_cdc = opts.cdc_avg_kb > 0;
     let cdc_cfg = CdcConfig::from_avg_kb(opts.cdc_avg_kb.max(4));
 
@@ -1259,6 +1267,12 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         })
         .collect();
 
+    let mtimes = if opts.preserve_mtime {
+        Some((root_mtime, entries.iter().map(|e| e.mtime).collect()))
+    } else {
+        None
+    };
+
     let man_entries: Vec<ManifestEntry> = entries
         .into_iter()
         .enumerate()
@@ -1308,6 +1322,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         dicts,
         block_dicts,
         block_prefixes,
+        mtimes,
         chunks: chunks_meta,
         entries: man_entries,
     };
@@ -1328,6 +1343,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             | FLAG_COMPACT_META_V2
             | (if short_chunk_hash { FLAG_SHORT_CHUNK_HASH } else { 0 })
             | (if any_split_entropy { FLAG_SPLIT_ENTROPY } else { 0 })
+            | (if opts.preserve_mtime { FLAG_MTIME } else { 0 })
             | (if use_cdc { FLAG_CDC } else { 0 })
             | (if signed { FLAG_SIGNED } else { 0 })
             | (if any_canon_elf { FLAG_ELF_CANON } else { 0 })
@@ -1441,6 +1457,7 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
                 hdr.has_dicts(),
                 hdr.has_stripe_prefix(),
                 hdr.has_short_chunk_hash(),
+                hdr.has_mtime(),
             )?
         } else {
             Manifest::decode_compact(
@@ -1460,13 +1477,14 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
         }
         (man, blks)
     } else {
-        let man = Manifest::decode(
+        let man = Manifest::decode_with_mtime(
             &man_raw,
             hdr.n_blocks,
             hdr.n_deltas,
             hdr.is_delta(),
             hdr.has_dicts(),
             hdr.has_stripe_prefix(),
+            hdr.has_mtime(),
         )?;
         let mut blks = Vec::with_capacity(hdr.n_blocks as usize);
         let btab = &meta_bytes[d_end..];
@@ -1753,6 +1771,33 @@ fn finalize_multi_and_dirs(
             }
             write_single_file(&file_paths[i], e.mode, &body)?;
         }
+    }
+    // Restore modification timestamps when `FLAG_MTIME` is present in the manifest!
+    // Apply file/symlink mtimes first, then directories bottom-up so creating/updating children
+    // never clobbers parent directory timestamps!
+    if let Some((root_mt, ref entry_mts)) = manifest.mtimes {
+        for (i, e) in manifest.entries.iter().enumerate() {
+            if file_paths[i].as_os_str().is_empty() || matches!(e.body, EntryBody::Dir) {
+                continue;
+            }
+            if let Some(&mt) = entry_mts.get(i) {
+                let _ = set_path_mtime(&file_paths[i], mt);
+            }
+        }
+        for (i, e) in manifest.entries.iter().enumerate().rev() {
+            if file_paths[i].as_os_str().is_empty() || !matches!(e.body, EntryBody::Dir) {
+                continue;
+            }
+            if let Some(&mt) = entry_mts.get(i) {
+                let _ = set_path_mtime(&file_paths[i], mt);
+            }
+        }
+        for (d, m) in dirs.iter().rev() {
+            set_path_mode(d, *m)?;
+        }
+        let _ = set_path_mtime(out_dir, root_mt);
+        set_path_mode(out_dir, manifest.root_mode)?;
+        return Ok(());
     }
     for (d, m) in dirs.iter().rev() {
         set_path_mode(d, *m)?;
@@ -2510,7 +2555,7 @@ pub fn sync_from_source(
     let mut base_canon_paths: Vec<PathBuf> = Vec::new();
     if let Some(base) = base_dir {
         if base.is_dir() {
-            let (_, base_entries) = collect_tree(base)?;
+            let (_, _, base_entries) = collect_tree(base)?;
             let use_cdc = arch.hdr.is_cdc();
             let use_canon = arch.hdr.is_elf_canon();
             let cdc_cfg = CdcConfig::from_avg_kb((arch.hdr.cdc_avg_kb as usize).max(4));
@@ -3134,8 +3179,20 @@ pub fn sync_from_source(
 
 /// Explicit zero-cache installed-tree delta archive (`canonpack diff <old_dir> <new_dir> <upd.cpk>`).
 pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, sign_key: Option<&Path>) -> Result<()> {
-    let (old_root_mode, mut old_entries) = collect_tree(old_dir)?;
-    let (new_root_mode, mut new_entries) = collect_tree(new_dir)?;
+    create_diff_with_opts(old_dir, new_dir, out_path, level, sign_key, false)
+}
+
+/// Explicit zero-cache installed-tree delta archive with optional `mtime` preservation (`FLAG_MTIME`).
+pub fn create_diff_with_opts(
+    old_dir: &Path,
+    new_dir: &Path,
+    out_path: &Path,
+    level: i32,
+    sign_key: Option<&Path>,
+    preserve_mtime: bool,
+) -> Result<()> {
+    let (old_root_mode, _old_root_mtime, mut old_entries) = collect_tree(old_dir)?;
+    let (new_root_mode, new_root_mtime, mut new_entries) = collect_tree(new_dir)?;
     parallel_hash_entries(&mut old_entries)?;
     parallel_hash_entries(&mut new_entries)?;
     let base_fp = compute_tree_fingerprint(old_root_mode, &old_entries);
@@ -3579,6 +3636,12 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
         })
         .collect();
 
+    let mtimes = if preserve_mtime {
+        Some((new_root_mtime, new_entries.iter().map(|e| e.mtime).collect()))
+    } else {
+        None
+    };
+
     let man_entries: Vec<ManifestEntry> = new_entries
         .into_iter()
         .map(|e| {
@@ -3620,6 +3683,7 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
         dicts: Vec::new(),
         block_dicts: Vec::new(),
         block_prefixes: Vec::new(),
+        mtimes,
         chunks: chunks_meta,
         entries: man_entries,
     };
@@ -3635,7 +3699,9 @@ pub fn create_diff(old_dir: &Path, new_dir: &Path, out_path: &Path, level: i32, 
 
     let hdr = Header {
         version: VERSION,
-        flags: FLAG_DELTA | (if sign_key.is_some() { FLAG_SIGNED } else { 0 }),
+        flags: FLAG_DELTA
+            | (if sign_key.is_some() { FLAG_SIGNED } else { 0 })
+            | (if preserve_mtime { FLAG_MTIME } else { 0 }),
         cdc_avg_kb: 0,
         n_blocks: block_ranges.len() as u32,
         n_deltas: deltas_meta.len() as u32,
@@ -3690,7 +3756,7 @@ pub fn apply_diff(old_dir: &Path, upd_path: &Path, out_dir: &Path, opts: &Extrac
     });
 
     // Verify entire base tree BEFORE creating out_dir!
-    let (old_root_mode, mut old_entries) = collect_tree(old_dir)?;
+    let (old_root_mode, _, mut old_entries) = collect_tree(old_dir)?;
     parallel_hash_entries(&mut old_entries)?;
     let actual_fp = compute_tree_fingerprint(old_root_mode, &old_entries);
     if actual_fp != arch.manifest.base_fp {

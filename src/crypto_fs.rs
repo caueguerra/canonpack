@@ -6,6 +6,69 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Query modification time as whole Unix seconds (`i64`, seconds since 1970-01-01T00:00:00Z).
+pub fn file_mtime_secs(meta: &fs::Metadata) -> i64 {
+    match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Convert Unix seconds (`i64`) to `SystemTime`.
+fn system_time_from_secs(secs: i64) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::from_secs(secs as u64)
+    } else {
+        UNIX_EPOCH
+            .checked_sub(Duration::from_secs(secs.unsigned_abs()))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+/// Set modification time on a regular file or directory path (Unix uses `utimensat` with
+/// `AT_SYMLINK_NOFOLLOW` so directories and symlinks work cleanly; non-Unix falls back to
+/// `File::set_modified` for regular files).
+pub fn set_path_mtime(path: &Path, mtime_secs: i64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("invalid path for utimensat: {}", path.display()))?;
+        let ts = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            libc::timespec { tv_sec: mtime_secs as libc::time_t, tv_nsec: 0 },
+        ];
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("utimensat {}: {err}", path.display());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_file() {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+                    let _ = f.set_modified(system_time_from_secs(mtime_secs));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Set modification time on an already-open regular `File`.
+pub fn set_file_mtime(f: &File, mtime_secs: i64) -> Result<()> {
+    f.set_modified(system_time_from_secs(mtime_secs))?;
+    Ok(())
+}
 
 /// Cross-platform POSIX permission mode query (returns `0755` for dirs / `0644` for files on Windows).
 pub fn file_mode(meta: &fs::Metadata) -> u32 {

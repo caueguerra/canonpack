@@ -1065,6 +1065,7 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
         elf_canon: true,
         dict_chunks: true,
         order_invariant: false,
+        preserve_mtime: false,
         sign_key: Some(sk.clone()),
     }).unwrap();
     assert!(verify(&arc, Some(&pk)).unwrap().contains("ED25519_VERIFIED"));
@@ -1300,6 +1301,7 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
                 elf_canon: true,
                 dict_chunks: true,
                 order_invariant: true,
+                preserve_mtime: false,
                 sign_key: Some(sk.clone()),
             },
         )
@@ -1438,6 +1440,7 @@ fn library_api_progress_etag_and_pe_coff_roundtrip() {
             elf_canon: true,
             dict_chunks: true,
             order_invariant: false,
+            preserve_mtime: false,
             sign_key: Some(sk.clone()),
         };
 
@@ -1572,12 +1575,12 @@ fn security_and_malformed_input_rejection() {
         }
         assert!(Header::decode(&raw).is_err());
     }
-    // Unknown future flag bit (e.g. 1 << 11) must be rejected with an upgrade message
+    // Unknown future flag bit (e.g. 1 << 12) must be rejected with an upgrade message
     {
         let mut future_hdr = [0u8; 64];
         future_hdr[0..4].copy_from_slice(b"CPX5");
         future_hdr[4..8].copy_from_slice(&5u32.to_le_bytes());
-        future_hdr[8..12].copy_from_slice(&(1u32 << 11).to_le_bytes());
+        future_hdr[8..12].copy_from_slice(&(1u32 << 12).to_le_bytes());
         let err = Header::decode(&future_hdr).unwrap_err().to_string();
         assert!(err.contains("unsupported CPX5 feature flags"), "unexpected err: {err}");
         assert!(err.contains("upgrade"), "expected upgrade hint in err: {err}");
@@ -1597,6 +1600,7 @@ fn security_and_malformed_input_rejection() {
             dicts: Vec::new(),
             block_dicts: Vec::new(),
             block_prefixes: Vec::new(),
+            mtimes: None,
             chunks: vec![canonpack::format::ChunkMeta {
                 blake3: [0; 32],
                 len: 16,
@@ -1644,7 +1648,8 @@ fn security_and_malformed_input_rejection() {
         oom_man[36..48].fill(0xFF); // huge u32 / varint counts right after root_mode + base_fp
         assert!(Manifest::decode(&oom_man, 1, 0, false, false, false).is_err());
         assert!(Manifest::decode_compact(&oom_man, 1, 0, false, false, false, true).is_err());
-        assert!(Manifest::decode_compact_v2(&oom_man, 1, 0, false, false, false, true).is_err());
+        assert!(Manifest::decode_compact_v2(&oom_man, 1, 0, false, false, false, true, false).is_err());
+        assert!(Manifest::decode_compact_v2(&oom_man, 1, 0, false, false, false, true, true).is_err());
 
         let mut oom_cpk = vec![0u8; 128];
         oom_cpk[0..4].copy_from_slice(b"CPX5");
@@ -1846,6 +1851,7 @@ fn split_entropy_compact_meta_and_cross_entry_dedup_prefix_roundtrip() {
         elf_canon: true,
         dict_chunks: true,
         order_invariant: false,
+        preserve_mtime: false,
         sign_key: None,
     };
     pack(&src_v2, &cpk, opts).unwrap();
@@ -1886,6 +1892,158 @@ fn split_entropy_compact_meta_and_cross_entry_dedup_prefix_roundtrip() {
     .unwrap();
     assert!(st.reused_chunks > 0, "expected chunk reuse during --prefix sync");
     assert_eq!(fs::read(out_sync_a.join("app.so")).unwrap(), a_v2);
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn preserve_mtime_opt_in_roundtrip_and_determinism() {
+    use canonpack::crypto_fs::{file_mtime_secs, set_path_mtime};
+    use canonpack::format::{Header, FLAG_MTIME};
+    use canonpack::{pack, sync, unpack, verify, CreateOpts, ExtractOpts};
+
+    let td = std::env::temp_dir().join(format!(
+        "canonpack_mtime_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&td);
+    let src_v1 = td.join("v1");
+    let src_v2 = td.join("v2");
+    fs::create_dir_all(src_v1.join("sub")).unwrap();
+    fs::create_dir_all(src_v2.join("sub")).unwrap();
+
+    // Create files with distinct timestamps (including an old timestamp like 2021-01-01 and a newer 2025 timestamp)
+    let t_old: i64 = 1_609_459_200; // 2021-01-01 00:00:00 UTC
+    let t_mid: i64 = 1_700_000_000; // 2023-11-14 22:13:20 UTC
+    let t_new: i64 = 1_740_000_000; // 2025-02-19 21:20:00 UTC
+    let t_dir: i64 = 1_710_000_000; // 2024-03-09 16:00:00 UTC
+    let t_root: i64 = 1_720_000_000; // 2024-07-03 10:40:00 UTC
+
+    let big_body = vec![0x42u8; 40_000]; // multi-chunk in 16 KiB CDC mode
+    let mut big_body_v2 = big_body.clone();
+    big_body_v2[20_000..20_016].fill(0x99);
+
+    fs::write(src_v1.join("a.txt"), b"hello v1\n").unwrap();
+    fs::write(src_v1.join("sub/big.bin"), &big_body).unwrap();
+    set_path_mtime(&src_v1.join("a.txt"), t_old).unwrap();
+    set_path_mtime(&src_v1.join("sub/big.bin"), t_old).unwrap();
+    set_path_mtime(&src_v1.join("sub"), t_dir).unwrap();
+    set_path_mtime(&src_v1, t_root).unwrap();
+
+    fs::write(src_v2.join("a.txt"), b"hello v1\n").unwrap(); // identical content, different mtime!
+    fs::write(src_v2.join("sub/big.bin"), &big_body_v2).unwrap();
+    fs::write(src_v2.join("sub/new.txt"), b"brand new file\n").unwrap();
+    set_path_mtime(&src_v2.join("a.txt"), t_mid).unwrap();
+    set_path_mtime(&src_v2.join("sub/big.bin"), t_new).unwrap();
+    set_path_mtime(&src_v2.join("sub/new.txt"), t_old).unwrap();
+    set_path_mtime(&src_v2.join("sub"), t_dir).unwrap();
+    set_path_mtime(&src_v2, t_root).unwrap();
+
+    // 1. Default mode (`preserve_mtime = false`) MUST NOT set FLAG_MTIME and MUST stay byte-identical
+    //    even if source file mtimes change!
+    let det_a = td.join("det_a.cpk");
+    let det_b = td.join("det_b.cpk");
+    pack(&src_v1, &det_a, CreateOpts { level: 3, cdc_avg_kb: 16, ..Default::default() }).unwrap();
+    set_path_mtime(&src_v1.join("a.txt"), t_new).unwrap();
+    pack(&src_v1, &det_b, CreateOpts { level: 3, cdc_avg_kb: 16, ..Default::default() }).unwrap();
+    assert_eq!(fs::read(&det_a).unwrap(), fs::read(&det_b).unwrap(), "default archives must remain deterministic across mtime changes");
+    let hdr_det = Header::decode(&fs::read(&det_a).unwrap()[..64]).unwrap();
+    assert_eq!(hdr_det.flags & FLAG_MTIME, 0);
+    set_path_mtime(&src_v1.join("a.txt"), t_old).unwrap();
+
+    // 2. Opt-in `--preserve-mtime` sets FLAG_MTIME and round-trips exact mtimes across full extract,
+    //    sync (including reused/reflinked unchanged files!), and diff/apply.
+    let cpk_v2 = td.join("v2_mtime.cpk");
+    pack(
+        &src_v2,
+        &cpk_v2,
+        CreateOpts {
+            level: 3,
+            cdc_avg_kb: 16,
+            dict_chunks: true,
+            elf_canon: true,
+            preserve_mtime: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hdr_mt = Header::decode(&fs::read(&cpk_v2).unwrap()[..64]).unwrap();
+    assert_ne!(hdr_mt.flags & FLAG_MTIME, 0, "expected FLAG_MTIME");
+    verify(&cpk_v2, None).unwrap();
+
+    let assert_v2_mtimes = |root: &Path, label: &str| {
+        assert_eq!(file_mtime_secs(&fs::symlink_metadata(root.join("a.txt")).unwrap()), t_mid, "{label}: a.txt mtime");
+        assert_eq!(file_mtime_secs(&fs::symlink_metadata(root.join("sub/big.bin")).unwrap()), t_new, "{label}: sub/big.bin mtime");
+        assert_eq!(file_mtime_secs(&fs::symlink_metadata(root.join("sub/new.txt")).unwrap()), t_old, "{label}: sub/new.txt mtime");
+        assert_eq!(file_mtime_secs(&fs::symlink_metadata(root.join("sub")).unwrap()), t_dir, "{label}: sub dir mtime");
+        assert_eq!(file_mtime_secs(&fs::symlink_metadata(root).unwrap()), t_root, "{label}: root dir mtime");
+    };
+
+    // Full extract (`d`)
+    let out_d = td.join("out_d");
+    unpack(&cpk_v2, &out_d, &ExtractOpts { atomic: true, ..Default::default() }).unwrap();
+    assert_eq!(dir_snapshot(&out_d), dir_snapshot(&src_v2));
+    assert_v2_mtimes(&out_d, "unpack");
+
+    // Incremental sync (`sync`) from v1 (where a.txt has identical bytes to v2, only mtime changed!)
+    let out_sync = td.join("out_sync");
+    let st = sync(
+        cpk_v2.to_str().unwrap(),
+        Some(src_v1.as_path()),
+        &out_sync,
+        &ExtractOpts { reflink: true, atomic: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(st.reused_chunks > 0, "expected chunk reuse in sync");
+    assert_eq!(dir_snapshot(&out_sync), dir_snapshot(&src_v2));
+    assert_v2_mtimes(&out_sync, "sync");
+
+    // Explicit delta (`diff --preserve-mtime` + `apply`)
+    let upd = td.join("v1_to_v2_mtime.cpk");
+    canonpack::create_diff_with_opts(&src_v1, &src_v2, &upd, 3, None, true).unwrap();
+    let hdr_upd = Header::decode(&fs::read(&upd).unwrap()[..64]).unwrap();
+    assert_ne!(hdr_upd.flags & FLAG_MTIME, 0, "expected FLAG_MTIME on delta");
+    verify(&upd, None).unwrap();
+
+    let out_apply = td.join("out_apply");
+    canonpack::apply_diff(&src_v1, &upd, &out_apply, &ExtractOpts { atomic: true, ..Default::default() }).unwrap();
+    assert_eq!(dir_snapshot(&out_apply), dir_snapshot(&src_v2));
+    assert_v2_mtimes(&out_apply, "apply");
+
+    // `import --preserve-mtime` from a .tar.gz preserves tar entry timestamps
+    let tgz_path = td.join("src.tar.gz");
+    {
+        let f = fs::File::create(&tgz_path).unwrap();
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut tb = tar::Builder::new(enc);
+        let mut h = tar::Header::new_gnu();
+        h.set_size(5);
+        h.set_mode(0o644);
+        h.set_mtime(t_old as u64);
+        h.set_cksum();
+        tb.append_data(&mut h, "cached.o", &b"hello"[..]).unwrap();
+        tb.finish().unwrap();
+    }
+    let imp_cpk = td.join("imp_mtime.cpk");
+    canonpack::import_archive(
+        &tgz_path,
+        &imp_cpk,
+        CreateOpts { level: 3, preserve_mtime: true, ..Default::default() },
+        false,
+    )
+    .unwrap();
+    let out_imp = td.join("out_imp");
+    unpack(&imp_cpk, &out_imp, &ExtractOpts::default()).unwrap();
+    assert_eq!(fs::read(out_imp.join("cached.o")).unwrap(), b"hello");
+    assert_eq!(
+        file_mtime_secs(&fs::symlink_metadata(out_imp.join("cached.o")).unwrap()),
+        t_old,
+        "imported tar mtime"
+    );
 
     let _ = fs::remove_dir_all(&td);
 }
