@@ -1572,12 +1572,12 @@ fn security_and_malformed_input_rejection() {
         }
         assert!(Header::decode(&raw).is_err());
     }
-    // Unknown future flag bit (e.g. 1 << 10) must be rejected with an upgrade message
+    // Unknown future flag bit (e.g. 1 << 11) must be rejected with an upgrade message
     {
         let mut future_hdr = [0u8; 64];
         future_hdr[0..4].copy_from_slice(b"CPX5");
         future_hdr[4..8].copy_from_slice(&5u32.to_le_bytes());
-        future_hdr[8..12].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        future_hdr[8..12].copy_from_slice(&(1u32 << 11).to_le_bytes());
         let err = Header::decode(&future_hdr).unwrap_err().to_string();
         assert!(err.contains("unsupported CPX5 feature flags"), "unexpected err: {err}");
         assert!(err.contains("upgrade"), "expected upgrade hint in err: {err}");

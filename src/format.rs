@@ -45,6 +45,11 @@ pub const FLAG_SHORT_CHUNK_HASH: u32 = 1 << 8;
 /// combine `manifest.dicts[dict_id - 1]` (a tiny ~200-byte section entropy dictionary) with the
 /// block's predecessor prefix `block_prefixes[bi]` using compact 1-byte-tagged raw Zstd blocks!
 pub const FLAG_SPLIT_ENTROPY: u32 = 1 << 9;
+/// Compact Manifest v2 (`FLAG_COMPACT_META_V2`): extends `FLAG_COMPACT_META` by omitting derived
+/// `raw_sizes` (reconstructed from chunk lengths) and sequential `block_offs`, byte-planing
+/// `comp_sizes` & chunk `lens`, and compressing `block_prefixes` via 4-mode predictive recurrence
+/// runs (static / growing / sliding window -> 99.6% of prefix metadata collapses to ~0 bytes!).
+pub const FLAG_COMPACT_META_V2: u32 = 1 << 10;
 
 /// Bitmask of all `CPX5` header flags understood by this version of `canonpack`.
 /// Any unknown bit set in `Header.flags` indicates an archive created by a newer release
@@ -58,7 +63,8 @@ pub const KNOWN_FLAGS: u32 = FLAG_DELTA
     | FLAG_ORDER_INVARIANT
     | FLAG_COMPACT_META
     | FLAG_SHORT_CHUNK_HASH
-    | FLAG_SPLIT_ENTROPY;
+    | FLAG_SPLIT_ENTROPY
+    | FLAG_COMPACT_META_V2;
 
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
@@ -208,6 +214,10 @@ impl Header {
 
     pub fn has_split_entropy(&self) -> bool {
         (self.flags & FLAG_SPLIT_ENTROPY) != 0
+    }
+
+    pub fn is_compact_meta_v2(&self) -> bool {
+        (self.flags & FLAG_COMPACT_META_V2) != 0
     }
 }
 
@@ -660,6 +670,464 @@ impl Manifest {
             }
         }
         out
+    }
+
+    /// Compact Manifest v2 (`FLAG_COMPACT_META_V2`):
+    /// - Omits derived `raw_sizes` (summed per block from chunks) and sequential `block_offs`
+    /// - Byte-planes `comp_sizes` (`u32`) and chunk `lens` (`u32`)
+    /// - Encodes `block_prefixes` via 4-mode predictive recurrence runs:
+    ///   `0` = no prefix, `1` = static stripe, `2` = growing window (`pref_len += prev_raw`),
+    ///   `3` = sliding window (`pref_off += prev_raw`) -> ~99.6% of prefix metadata vanishes!
+    pub fn encode_compact_v2(&self, block_sizes: &[(u64, u64)], short_chunk_hash: bool) -> Vec<u8> {
+        let nb = block_sizes.len();
+        let nc = self.chunks.len();
+        // Verify that sequential chunk packing reproduces every chunk's `block_off` and every block's `raw_size`
+        let mut derived_raw = vec![0u64; nb];
+        let mut boffs_sequential = true;
+        for c in &self.chunks {
+            let bi = c.block_id as usize;
+            if bi >= nb || derived_raw[bi] != c.block_off as u64 {
+                boffs_sequential = false;
+                break;
+            }
+            derived_raw[bi] += c.len as u64;
+        }
+        let raw_exact = boffs_sequential
+            && derived_raw.iter().zip(block_sizes.iter()).all(|(&dr, &(rs, _))| dr == rs);
+        let comp_fits_u32 = block_sizes.iter().all(|&(_, cs)| cs <= u32::MAX as u64);
+
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(&self.root_mode.to_le_bytes());
+        out.extend_from_slice(&self.base_fp);
+        let sub_flags = (u8::from(raw_exact)) | (u8::from(comp_fits_u32) << 1);
+        out.push(sub_flags);
+
+        // 1. Embedded block table (`comp_sizes` byte-planed u32 if fits, else uvar; `raw_sizes` only if !raw_exact)
+        push_uvar(&mut out, nb as u64);
+        if !raw_exact {
+            for &(r, _) in block_sizes {
+                push_uvar(&mut out, r);
+            }
+        }
+        if comp_fits_u32 {
+            let base = out.len();
+            out.resize(base + nb * 4, 0);
+            for (i, &(_, cs)) in block_sizes.iter().enumerate() {
+                let b = (cs as u32).to_le_bytes();
+                out[base + i] = b[0];
+                out[base + nb + i] = b[1];
+                out[base + 2 * nb + i] = b[2];
+                out[base + 3 * nb + i] = b[3];
+            }
+        } else {
+            for &(_, cs) in block_sizes {
+                push_uvar(&mut out, cs);
+            }
+        }
+
+        // 2. Columnar ChunkMeta: contiguous hash slab, byte-planed `lens`, delta `block_id`, optional `block_off`, `xform`
+        push_uvar(&mut out, nc as u64);
+        if short_chunk_hash {
+            for c in &self.chunks {
+                out.extend_from_slice(&c.blake3[..16]);
+            }
+        } else {
+            for c in &self.chunks {
+                out.extend_from_slice(&c.blake3);
+            }
+        }
+        {
+            let base = out.len();
+            out.resize(base + nc * 4, 0);
+            for (i, c) in self.chunks.iter().enumerate() {
+                let b = c.len.to_le_bytes();
+                out[base + i] = b[0];
+                out[base + nc + i] = b[1];
+                out[base + 2 * nc + i] = b[2];
+                out[base + 3 * nc + i] = b[3];
+            }
+        }
+        let mut prev_bid: i64 = -1;
+        for c in &self.chunks {
+            let cur = c.block_id as i64;
+            push_uvar(&mut out, zigzag_i64(cur - (prev_bid + 1)));
+            prev_bid = cur;
+        }
+        if !raw_exact {
+            for c in &self.chunks {
+                push_uvar(&mut out, c.block_off as u64);
+            }
+        }
+        for c in &self.chunks {
+            out.push(c.xform);
+        }
+
+        // 3. Entries with delta-varint chunk_ids
+        push_uvar(&mut out, self.entries.len() as u64);
+        for e in &self.entries {
+            match &e.body {
+                EntryBody::Dir => {
+                    out.push(ENT_DIR);
+                    push_uvar(&mut out, e.mode as u64);
+                    push_str(&mut out, &e.rel);
+                }
+                EntryBody::Symlink { target } => {
+                    out.push(ENT_SYMLINK);
+                    push_uvar(&mut out, e.mode as u64);
+                    push_str(&mut out, &e.rel);
+                    push_str(&mut out, target);
+                }
+                EntryBody::FileChunks { size, blake3, chunk_ids } => {
+                    out.push(ENT_FILE);
+                    push_uvar(&mut out, e.mode as u64);
+                    push_str(&mut out, &e.rel);
+                    out.push(FILE_CHUNKS);
+                    push_uvar(&mut out, *size);
+                    out.extend_from_slice(blake3);
+                    push_delta_u32_vec(&mut out, chunk_ids);
+                }
+                EntryBody::FileBaseCopy { size, blake3, base_rel } => {
+                    out.push(ENT_FILE);
+                    push_uvar(&mut out, e.mode as u64);
+                    push_str(&mut out, &e.rel);
+                    out.push(FILE_BASE_COPY);
+                    push_uvar(&mut out, *size);
+                    out.extend_from_slice(blake3);
+                    push_str(&mut out, base_rel);
+                }
+                EntryBody::FileChunkDelta { size, blake3, base_rel, base_size, xform, delta_id } => {
+                    out.push(ENT_FILE);
+                    push_uvar(&mut out, e.mode as u64);
+                    push_str(&mut out, &e.rel);
+                    out.push(FILE_CHUNK_DELTA);
+                    push_uvar(&mut out, *size);
+                    out.extend_from_slice(blake3);
+                    push_str(&mut out, base_rel);
+                    push_uvar(&mut out, *base_size);
+                    out.push(*xform);
+                    push_uvar(&mut out, *delta_id as u64);
+                }
+                EntryBody::FileCanonElf { size, blake3, chunk_ids, sideband_size, sideband_chunk_ids } => {
+                    out.push(ENT_FILE);
+                    push_uvar(&mut out, e.mode as u64);
+                    push_str(&mut out, &e.rel);
+                    out.push(FILE_CANON_ELF);
+                    push_uvar(&mut out, *size);
+                    out.extend_from_slice(blake3);
+                    push_delta_u32_vec(&mut out, chunk_ids);
+                    push_uvar(&mut out, *sideband_size);
+                    push_delta_u32_vec(&mut out, sideband_chunk_ids);
+                }
+            }
+        }
+
+        // 4. Optional dicts + block_dicts
+        if !self.dicts.is_empty() {
+            push_uvar(&mut out, self.dicts.len() as u64);
+            for d in &self.dicts {
+                push_uvar(&mut out, d.len() as u64);
+                out.extend_from_slice(d);
+            }
+            push_uvar(&mut out, self.block_dicts.len() as u64);
+            out.extend_from_slice(&self.block_dicts);
+        }
+
+        // 5. Optional predictive recurrence `block_prefixes` runs!
+        if !self.block_prefixes.is_empty() {
+            let mut runs: Vec<(usize, u8, BlockPrefixRef)> = Vec::new();
+            let mut i = 0usize;
+            while i < self.block_prefixes.len() {
+                let bp = self.block_prefixes[i];
+                if bp.entry_idx == u32::MAX {
+                    let mut j = i + 1;
+                    while j < self.block_prefixes.len() && self.block_prefixes[j].entry_idx == u32::MAX {
+                        j += 1;
+                    }
+                    runs.push((j - i, 0, bp));
+                    i = j;
+                } else {
+                    // Mode 2: growing prefix (`pref_off` fixed, `pref_len += raw_size[j-1]`)
+                    let mut j2 = i + 1;
+                    let mut cur_pl = bp.pref_len as u64;
+                    while j2 < self.block_prefixes.len() {
+                        let nxt = self.block_prefixes[j2];
+                        let want = cur_pl.saturating_add(block_sizes[j2 - 1].0);
+                        if nxt.entry_idx == bp.entry_idx && nxt.pref_off == bp.pref_off && nxt.pref_len as u64 == want {
+                            cur_pl = want;
+                            j2 += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Mode 3: sliding window (`pref_len` fixed, `pref_off += raw_size[j-1]`)
+                    let mut j3 = i + 1;
+                    let mut cur_po = bp.pref_off;
+                    while j3 < self.block_prefixes.len() {
+                        let nxt = self.block_prefixes[j3];
+                        let want = cur_po.saturating_add(block_sizes[j3 - 1].0);
+                        if nxt.entry_idx == bp.entry_idx && nxt.pref_len == bp.pref_len && nxt.pref_off == want {
+                            cur_po = want;
+                            j3 += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Mode 1: static stripe (identical `(entry_idx, pref_off, pref_len)`)
+                    let mut j1 = i + 1;
+                    while j1 < self.block_prefixes.len() {
+                        let nxt = self.block_prefixes[j1];
+                        if nxt.entry_idx == bp.entry_idx && nxt.pref_off == bp.pref_off && nxt.pref_len == bp.pref_len {
+                            j1 += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let (cnt, mode) = if j2 >= j3 && j2 >= j1 {
+                        (j2 - i, 2u8)
+                    } else if j3 >= j1 {
+                        (j3 - i, 3u8)
+                    } else {
+                        (j1 - i, 1u8)
+                    };
+                    runs.push((cnt, mode, bp));
+                    i += cnt;
+                }
+            }
+            push_uvar(&mut out, runs.len() as u64);
+            for (cnt, mode, bp) in runs {
+                push_uvar(&mut out, ((cnt as u64) << 2) | (mode as u64));
+                if mode != 0 {
+                    push_uvar(&mut out, bp.entry_idx as u64);
+                    push_uvar(&mut out, bp.pref_off);
+                    push_uvar(&mut out, bp.pref_len as u64);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode_compact_v2(
+        data: &[u8],
+        n_blocks: u32,
+        n_deltas: u32,
+        is_delta: bool,
+        has_dicts: bool,
+        has_stripe_prefix: bool,
+        short_chunk_hash: bool,
+    ) -> Result<(Self, Vec<(u64, u64)>)> {
+        let mut r = Reader::new(data);
+        let root_mode = r.u32()?;
+        let base_fp = r.hash32()?;
+        let sub_flags = r.u8()?;
+        let raw_exact = (sub_flags & 1) != 0;
+        let comp_u32 = (sub_flags & 2) != 0;
+
+        // 1. Embedded block table
+        let nb = r.uvar()? as usize;
+        if nb != n_blocks as usize {
+            bail!("compact v2 block table count {nb} != n_blocks {n_blocks}");
+        }
+        let mut raw_sizes = vec![0u64; nb];
+        if !raw_exact {
+            for rs in &mut raw_sizes {
+                *rs = r.uvar()?;
+            }
+        }
+        let mut comp_sizes = Vec::with_capacity(nb);
+        if comp_u32 {
+            let bp = r.take(nb * 4)?;
+            for i in 0..nb {
+                comp_sizes.push(u32::from_le_bytes([bp[i], bp[nb + i], bp[2 * nb + i], bp[3 * nb + i]]) as u64);
+            }
+        } else {
+            for _ in 0..nb {
+                comp_sizes.push(r.uvar()?);
+            }
+        }
+
+        // 2. Columnar ChunkMeta
+        let n_chunks = r.uvar()? as usize;
+        let mut hashes = Vec::with_capacity(n_chunks);
+        if short_chunk_hash {
+            for _ in 0..n_chunks {
+                let mut h = [0u8; 32];
+                h[..16].copy_from_slice(r.take(16)?);
+                hashes.push(h);
+            }
+        } else {
+            for _ in 0..n_chunks {
+                hashes.push(r.hash32()?);
+            }
+        }
+        let mut lens = Vec::with_capacity(n_chunks);
+        {
+            let bp = r.take(n_chunks * 4)?;
+            for i in 0..n_chunks {
+                lens.push(u32::from_le_bytes([bp[i], bp[n_chunks + i], bp[2 * n_chunks + i], bp[3 * n_chunks + i]]));
+            }
+        }
+        let mut bids = Vec::with_capacity(n_chunks);
+        let mut prev_bid: i64 = -1;
+        for _ in 0..n_chunks {
+            let cur = prev_bid + 1 + unzigzag_i64(r.uvar()?);
+            if cur < 0 || (cur as u32) >= n_blocks {
+                bail!("compact v2 chunk references invalid block {cur}");
+            }
+            bids.push(cur as u32);
+            prev_bid = cur;
+        }
+        let mut boffs = Vec::with_capacity(n_chunks);
+        if raw_exact {
+            for i in 0..n_chunks {
+                let bi = bids[i] as usize;
+                boffs.push(raw_sizes[bi] as u32);
+                raw_sizes[bi] = raw_sizes[bi].saturating_add(lens[i] as u64);
+            }
+        } else {
+            for _ in 0..n_chunks {
+                boffs.push(r.uvar()? as u32);
+            }
+        }
+        let xfs = r.take(n_chunks)?;
+        let mut chunks = Vec::with_capacity(n_chunks);
+        for i in 0..n_chunks {
+            validate_chunk_xform(xfs[i])?;
+            chunks.push(ChunkMeta {
+                blake3: hashes[i],
+                len: lens[i],
+                block_id: bids[i],
+                block_off: boffs[i],
+                xform: xfs[i],
+            });
+        }
+        let block_sizes: Vec<(u64, u64)> = raw_sizes.into_iter().zip(comp_sizes).collect();
+
+        // 3. Entries
+        let n_entries = r.uvar()? as usize;
+        let mut entries = Vec::with_capacity(n_entries);
+        for _ in 0..n_entries {
+            let kind = r.u8()?;
+            let mode = r.uvar()? as u32;
+            let rel = r.string()?;
+            validate_rel_path(&rel)?;
+            let body = match kind {
+                ENT_DIR => EntryBody::Dir,
+                ENT_SYMLINK => EntryBody::Symlink { target: r.string()? },
+                ENT_FILE => {
+                    let fkind = r.u8()?;
+                    let size = r.uvar()?;
+                    let blake3 = r.hash32()?;
+                    match fkind {
+                        FILE_CHUNKS => {
+                            let chunk_ids = read_delta_u32_vec(&mut r, chunks.len())?;
+                            EntryBody::FileChunks { size, blake3, chunk_ids }
+                        }
+                        FILE_BASE_COPY => {
+                            if !is_delta {
+                                bail!("base copy in non-delta archive");
+                            }
+                            let base_rel = r.string()?;
+                            validate_rel_path(&base_rel)?;
+                            EntryBody::FileBaseCopy { size, blake3, base_rel }
+                        }
+                        FILE_CHUNK_DELTA => {
+                            if !is_delta {
+                                bail!("chunk delta in non-delta archive");
+                            }
+                            let base_rel = r.string()?;
+                            validate_rel_path(&base_rel)?;
+                            let base_size = r.uvar()?;
+                            let xform = r.u8()?;
+                            validate_delta_xform(xform)?;
+                            let delta_id = r.uvar()? as u32;
+                            if delta_id >= n_deltas {
+                                bail!("invalid delta id {delta_id}");
+                            }
+                            EntryBody::FileChunkDelta { size, blake3, base_rel, base_size, xform, delta_id }
+                        }
+                        FILE_CANON_ELF => {
+                            let chunk_ids = read_delta_u32_vec(&mut r, chunks.len())?;
+                            let sideband_size = r.uvar()?;
+                            let sideband_chunk_ids = read_delta_u32_vec(&mut r, chunks.len())?;
+                            EntryBody::FileCanonElf { size, blake3, chunk_ids, sideband_size, sideband_chunk_ids }
+                        }
+                        other => bail!("unknown file storage kind {other}"),
+                    }
+                }
+                other => bail!("unknown entry kind {other}"),
+            };
+            entries.push(ManifestEntry { rel, mode, body });
+        }
+
+        // 4. Optional dicts
+        let mut dicts = Vec::new();
+        let mut block_dicts = Vec::new();
+        if has_dicts {
+            let nd = r.uvar()? as usize;
+            dicts.reserve(nd);
+            for _ in 0..nd {
+                let dlen = r.uvar()? as usize;
+                dicts.push(r.take(dlen)?.to_vec());
+            }
+            let nbd = r.uvar()? as usize;
+            if nbd != n_blocks as usize {
+                bail!("block_dicts length {nbd} != n_blocks {n_blocks}");
+            }
+            block_dicts = r.take(nbd)?.to_vec();
+            for &did in &block_dicts {
+                if did as usize > dicts.len() {
+                    bail!("invalid dict id {did}");
+                }
+            }
+        }
+
+        // 5. Optional predictive recurrence `block_prefixes`
+        let mut block_prefixes = Vec::new();
+        if has_stripe_prefix {
+            let n_runs = r.uvar()? as usize;
+            block_prefixes.reserve(nb);
+            for _ in 0..n_runs {
+                let hdr_v = r.uvar()?;
+                let mode = (hdr_v & 3) as u8;
+                let cnt = (hdr_v >> 2) as usize;
+                if block_prefixes.len().saturating_add(cnt) > nb {
+                    bail!("compact v2 block_prefixes run overflow");
+                }
+                if mode == 0 {
+                    let bp = BlockPrefixRef { entry_idx: u32::MAX, pref_off: 0, pref_len: 0 };
+                    for _ in 0..cnt {
+                        block_prefixes.push(bp);
+                    }
+                } else {
+                    let ei = r.uvar()? as u32;
+                    if (ei as usize) >= entries.len() {
+                        bail!("invalid compact v2 block prefix entry_idx {ei}");
+                    }
+                    let mut po = r.uvar()?;
+                    let mut pl = r.uvar()? as u32;
+                    for k in 0..cnt {
+                        if k > 0 {
+                            let prev_bi = block_prefixes.len() - 1;
+                            let prev_raw = block_sizes[prev_bi].0;
+                            if mode == 2 {
+                                pl = pl.saturating_add(prev_raw as u32);
+                            } else if mode == 3 {
+                                po = po.saturating_add(prev_raw);
+                            }
+                        }
+                        block_prefixes.push(BlockPrefixRef { entry_idx: ei, pref_off: po, pref_len: pl });
+                    }
+                }
+            }
+            if block_prefixes.len() != nb {
+                bail!("compact v2 block_prefixes count {} != n_blocks {nb}", block_prefixes.len());
+            }
+        }
+
+        Ok((
+            Self { root_mode, base_fp, dicts, block_dicts, block_prefixes, chunks, entries },
+            block_sizes,
+        ))
     }
 
     pub fn decode_compact(

@@ -1317,7 +1317,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
         .map(|(&(_, _, raw_sz, _, _), comp)| (raw_sz, comp.len() as u64))
         .collect();
     let short_chunk_hash = true;
-    let man_raw = manifest.encode_compact(&block_sizes, short_chunk_hash);
+    let man_raw = manifest.encode_compact_v2(&block_sizes, short_chunk_hash);
     let man_comp = zstd_compress_block(&man_raw, opts.level)?;
     let btab_off = HEADER_SIZE as u64 + man_comp.len() as u64;
 
@@ -1325,6 +1325,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     let hdr = Header {
         version: VERSION,
         flags: FLAG_COMPACT_META
+            | FLAG_COMPACT_META_V2
             | (if short_chunk_hash { FLAG_SHORT_CHUNK_HASH } else { 0 })
             | (if any_split_entropy { FLAG_SPLIT_ENTROPY } else { 0 })
             | (if use_cdc { FLAG_CDC } else { 0 })
@@ -1411,15 +1412,27 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
     }
     let mut data_off = HEADER_SIZE as u64 + total_meta as u64;
     let (manifest, blocks) = if hdr.is_compact_meta() {
-        let (man, bszs) = Manifest::decode_compact(
-            &man_raw,
-            hdr.n_blocks,
-            hdr.n_deltas,
-            hdr.is_delta(),
-            hdr.has_dicts(),
-            hdr.has_stripe_prefix(),
-            hdr.has_short_chunk_hash(),
-        )?;
+        let (man, bszs) = if hdr.is_compact_meta_v2() {
+            Manifest::decode_compact_v2(
+                &man_raw,
+                hdr.n_blocks,
+                hdr.n_deltas,
+                hdr.is_delta(),
+                hdr.has_dicts(),
+                hdr.has_stripe_prefix(),
+                hdr.has_short_chunk_hash(),
+            )?
+        } else {
+            Manifest::decode_compact(
+                &man_raw,
+                hdr.n_blocks,
+                hdr.n_deltas,
+                hdr.is_delta(),
+                hdr.has_dicts(),
+                hdr.has_stripe_prefix(),
+                hdr.has_short_chunk_hash(),
+            )?
+        };
         let mut blks = Vec::with_capacity(bszs.len());
         for (raw_size, comp_size) in bszs {
             blks.push(BlockEntry { raw_size, comp_size, file_off: data_off });
