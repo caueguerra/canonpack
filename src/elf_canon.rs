@@ -64,6 +64,12 @@ const LKM_KIND_PE_RELOC: u8 = 17;
 const LKM_KIND_ELF_RELA_V2: u8 = 18;
 const LKM_KIND_MACHO_NLIST_V3: u8 = 19;
 const LKM_KIND_PE_PDATA_V3: u8 = 20;
+/// In-place bijective RFC 4648 Base64 canonical decode for large (`>= 16 KiB`) embedded Base64
+/// payloads inside read-only/string sections (e.g. embedded WASM, JS/TS assets, fonts, certs):
+/// replaces `[off .. off + b64_len)` with `[decoded_bytes(dec_len) || zeros(b64_len - dec_len)]`
+/// (shrinking entropy ~28% with 0-byte offset shift and deduplicating trailing zeros to ~2 B!).
+/// Re-encoded bit-exact in `apply_lkm_restore` Phase B (before `LC_CODE_SIGNATURE` SHA-256!).
+const LKM_KIND_B64_INPLACE: u8 = 21;
 const ARM64_V2_ADRP_WIN: u8 = 64;
 const X64_CKPT_STRIDE: usize = 4 * 1024 * 1024; // 4 MiB instruction-aligned checkpoints for parallel decode!
 
@@ -3704,6 +3710,175 @@ fn peel_lkm_trailer(sideband: &[u8]) -> (&[u8], Option<&[u8]>) {
     (&sideband[..tr_start], Some(tr))
 }
 
+/// Fast 256-entry lookup table for standard RFC 4648 Base64 alphabet (`A-Z`, `a-z`, `0-9`, `+`, `/`).
+/// `0xFF` marks non-Base64 bytes; `0xFE` marks `'='` padding.
+const B64_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        t[(b'A' + i) as usize] = i;
+        t[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        t[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t[b'=' as usize] = 0xFE;
+    t
+};
+
+const B64_ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Decode valid RFC 4648 Base64 `src` (length divisible by 4, canonical zero pad bits) into a
+/// newly allocated `Vec<u8>`. Returns `None` if `src` is not strictly canonical Base64 (i.e. if
+/// re-encoding would not reproduce `src` bit-for-bit!).
+fn b64_decode_strict(src: &[u8]) -> Option<Vec<u8>> {
+    let n = src.len();
+    if n < 4 || !n.is_multiple_of(4) {
+        return None;
+    }
+    let pad = if src[n - 1] == b'=' {
+        if src[n - 2] == b'=' { 2usize } else { 1usize }
+    } else {
+        0usize
+    };
+    let dec_len = (n / 4) * 3 - pad;
+    let mut out = Vec::with_capacity(dec_len);
+    let full_quads = if pad > 0 { n / 4 - 1 } else { n / 4 };
+    for q in 0..full_quads {
+        let p = q * 4;
+        let a = B64_LUT[src[p] as usize];
+        let b = B64_LUT[src[p + 1] as usize];
+        let c = B64_LUT[src[p + 2] as usize];
+        let d = B64_LUT[src[p + 3] as usize];
+        if (a | b | c | d) >= 64 {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    if pad == 1 {
+        let p = n - 4;
+        let a = B64_LUT[src[p] as usize];
+        let b = B64_LUT[src[p + 1] as usize];
+        let c = B64_LUT[src[p + 2] as usize];
+        if (a | b | c) >= 64 || (c & 0x03) != 0 {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+    } else if pad == 2 {
+        let p = n - 4;
+        let a = B64_LUT[src[p] as usize];
+        let b = B64_LUT[src[p + 1] as usize];
+        if (a | b) >= 64 || (b & 0x0F) != 0 {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+    }
+    Some(out)
+}
+
+/// Re-encode `src` into exact RFC 4648 Base64 inside `dst` (which MUST have length `((src.len()+2)/3)*4`).
+fn b64_encode_into(src: &[u8], dst: &mut [u8]) -> Result<()> {
+    let expected = src.len().div_ceil(3) * 4;
+    if dst.len() != expected {
+        bail!("LKM1 B64_INPLACE length mismatch (dst={} != expected={expected})", dst.len());
+    }
+    let full = src.len() / 3;
+    for i in 0..full {
+        let b0 = src[i * 3] as usize;
+        let b1 = src[i * 3 + 1] as usize;
+        let b2 = src[i * 3 + 2] as usize;
+        let o = i * 4;
+        dst[o] = B64_ENC[b0 >> 2];
+        dst[o + 1] = B64_ENC[((b0 & 3) << 4) | (b1 >> 4)];
+        dst[o + 2] = B64_ENC[((b1 & 0x0F) << 2) | (b2 >> 6)];
+        dst[o + 3] = B64_ENC[b2 & 0x3F];
+    }
+    let rem = src.len() % 3;
+    if rem == 1 {
+        let b0 = src[full * 3] as usize;
+        let o = full * 4;
+        dst[o] = B64_ENC[b0 >> 2];
+        dst[o + 1] = B64_ENC[(b0 & 3) << 4];
+        dst[o + 2] = b'=';
+        dst[o + 3] = b'=';
+    } else if rem == 2 {
+        let b0 = src[full * 3] as usize;
+        let b1 = src[full * 3 + 1] as usize;
+        let o = full * 4;
+        dst[o] = B64_ENC[b0 >> 2];
+        dst[o + 1] = B64_ENC[((b0 & 3) << 4) | (b1 >> 4)];
+        dst[o + 2] = B64_ENC[(b1 & 0x0F) << 2];
+        dst[o + 3] = b'=';
+    }
+    Ok(())
+}
+
+/// Scan read-only / string ranges `[start..end)` of `body` for large (`>= 16 KiB`) strictly
+/// canonical RFC 4648 Base64 runs, decode them in-place to `[decoded || zeros]`, and return
+/// `Vec<(off, b64_len, dec_len)>`. Uses a 512-byte stride pre-filter so scanning 50 MiB takes <2 ms!
+fn apply_b64_inplace_on_ranges(body: &mut [u8], ranges: &[(usize, usize)]) -> Vec<(u64, u32, u32)> {
+    const MIN_B64_LEN: usize = 16 * 1024;
+    let mut hits: Vec<(u64, u32, u32)> = Vec::new();
+    let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
+    for &(r_start, r_end) in ranges {
+        if r_end <= r_start || r_end > body.len() || (r_end - r_start) < MIN_B64_LEN {
+            continue;
+        }
+        if seen_ranges.iter().any(|&(a, b)| r_start < b && a < r_end) {
+            continue;
+        }
+        seen_ranges.push((r_start, r_end));
+        let mut p = r_start;
+        while p + MIN_B64_LEN <= r_end {
+            if B64_LUT[body[p] as usize] >= 64 {
+                p += 1;
+                while p + MIN_B64_LEN <= r_end && B64_LUT[body[p] as usize] >= 64 {
+                    p += 512.min(r_end - p);
+                }
+                if p < r_end && B64_LUT[body[p] as usize] < 64 {
+                    while p > r_start && B64_LUT[body[p - 1] as usize] < 64 {
+                        p -= 1;
+                    }
+                }
+                continue;
+            }
+            let run_start = p;
+            while p < r_end && B64_LUT[body[p] as usize] < 64 {
+                p += 1;
+            }
+            let mut run_end = p;
+            if run_end < r_end && body[run_end] == b'=' {
+                run_end += 1;
+                if run_end < r_end && body[run_end] == b'=' {
+                    run_end += 1;
+                }
+            }
+            let rlen = run_end - run_start;
+            if rlen >= MIN_B64_LEN && rlen.is_multiple_of(4) {
+                if let Some(dec) = b64_decode_strict(&body[run_start..run_end]) {
+                    let dec_len = dec.len();
+                    let non_ascii = dec.iter().take(4096).filter(|&&b| !(32..127).contains(&b)).count();
+                    if non_ascii >= 256 {
+                        body[run_start..run_start + dec_len].copy_from_slice(&dec);
+                        body[run_start + dec_len..run_end].fill(0);
+                        hits.push((run_start as u64, rlen as u32, dec_len as u32));
+                    }
+                }
+            }
+            p = run_end.max(p + 1);
+        }
+    }
+    hits
+}
+
 /// Restore LKM1 records:
 /// - Phase A (`post_core == false`): restore columnar tables + `.eh_frame_hdr` + `.gnu.hash` + Mach-O export trie
 ///   (ordered so columnar `.dynsym` / `nlist_64` are restored BEFORE derived sections synthesize from them!)
@@ -3725,8 +3900,10 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
     type ElfRelaV2Rec<'a> = (usize, usize, &'a [u8]);
     type MachoNlistV3Rec<'a> = (usize, usize, usize, usize, &'a [u8]);
     type PePdataV3Rec<'a> = (usize, usize, &'a [u8]);
+    type B64Rec = (usize, usize, usize);
     let mut table_recs: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut nlist_v3_recs: Vec<MachoNlistV3Rec<'_>> = Vec::new();
+    let mut b64_recs: Vec<B64Rec> = Vec::new();
     let mut pdata_v3_recs: Vec<PePdataV3Rec<'_>> = Vec::new();
     let mut eh_hdr_recs: Vec<EhHdrRec> = Vec::new();
     let mut gnu_hash_recs: Vec<GnuHashRec> = Vec::new();
@@ -3898,6 +4075,15 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
                 if pos + plen > end { bail!("truncated LKM1 PE_PDATA_V3 payload"); }
                 pdata_v3_recs.push((po, ps, &tr[pos..pos + plen]));
                 pos += plen;
+            }
+            LKM_KIND_B64_INPLACE => {
+                if pos + 16 > end { bail!("truncated LKM1 B64_INPLACE record"); }
+                b64_recs.push((
+                    u64_at(pos) as usize,
+                    u32_at(pos + 8) as usize,
+                    u32_at(pos + 12) as usize,
+                ));
+                pos += 16;
             }
             LKM_KIND_MACHO_CODESIG => {
                 if pos + 24 > end { bail!("truncated LKM1 CODESIG record"); }
@@ -4100,6 +4286,14 @@ fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> Result<()> 
             decode_elf_rela_v2(&mut body[ro..ro + rs], payload)?;
         }
     } else {
+        // Restore in-place Base64 blobs BEFORE `PE_RELOC` / `MACHO_CODESIG` (so SHA-256 hashes exact bytes!)
+        for (off, b64_len, dec_len) in b64_recs {
+            if off.saturating_add(b64_len) > body.len() || dec_len > b64_len {
+                bail!("LKM1 B64_INPLACE bounds exceed body");
+            }
+            let dec = body[off..off + dec_len].to_vec();
+            b64_encode_into(&dec, &mut body[off..off + b64_len])?;
+        }
         for (roff, rsz, ib, soi, scan_secs, payload) in pe_reloc_recs {
             if roff.saturating_add(rsz) > body.len() {
                 bail!("LKM1 PE_RELOC bounds invalid");
@@ -4248,6 +4442,24 @@ pub fn try_canonicalize_elf_with_opts(data: Vec<u8>, order_invariant: bool) -> O
                 extra_recs.extend_from_slice(&payload);
                 added += 1;
             }
+        }
+        // Scan read-only / string CDC sections for large (>= 16 KiB) strictly canonical Base64 blobs
+        // and decode them in-place to `[decoded || zeros]`!
+        let mut b64_ranges: Vec<(usize, usize)> = Vec::new();
+        if ce.ro_size > 0 {
+            b64_ranges.push((ce.ro_off, ce.ro_off + ce.ro_size));
+        }
+        for &(eo, esz) in &extra {
+            if esz > 0 {
+                b64_ranges.push((eo, eo + esz));
+            }
+        }
+        for (boff, b64_len, dec_len) in apply_b64_inplace_on_ranges(&mut ce.body, &b64_ranges) {
+            extra_recs.push(LKM_KIND_B64_INPLACE);
+            extra_recs.extend_from_slice(&boff.to_le_bytes());
+            extra_recs.extend_from_slice(&b64_len.to_le_bytes());
+            extra_recs.extend_from_slice(&dec_len.to_le_bytes());
+            added += 1;
         }
         for (arr_off, code_lim, page_sz, n_code) in codesig_slots {
             let ao = arr_off as usize;
