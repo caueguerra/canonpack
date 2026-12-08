@@ -6,7 +6,7 @@ A Rust archiver and HTTP Range sync engine (`BLAKE3` + `zstd` + `Ed25519` + CoW 
 
 Content-defined chunking tools (`casync`, `desync`, OCI `zstd:chunked`) work well on modular files, but break down on compiled executables: editing a few lines shifts thousands of relative calls, `RIP`-relative references, and `.eh_frame` unwind pointers, collapsing raw FastCDC chunk reuse to ~6%. On Arch Linux's `llvm-libs 23.1.4 → 23.1.5` (173 MB raw), `desync` transfers **57.21 MB across 6,780 HTTP requests**—more than redownloading the full `43.46 MB` `.pkg.tar.zst`.
 
-`canonpack` reversibly canonicalizes executables before chunking—covering ELF64 (x86-64/ARM64), Mach-O (ARM64), and Windows PE32+ (x86-64/ARM64), plus lossless BF16/FP16 `.safetensors` checkpoints—and compresses chunks with per-stripe predecessor self-dictionaries. Every transform is stateless and 100% bit-exact reversible (verified via `BLAKE3` and `SHA-256`).
+`canonpack` reversibly canonicalizes executables before content-defined chunking—covering ELF64 (x86-64/ARM64), Mach-O (ARM64), and Windows PE32+ (x86-64/ARM64), plus lossless BF16/FP16 `.safetensors` checkpoints—rebuilds derived linker tables at decode time, and frames chunks using a single-pass Zstd sequence splitter with shared section entropy tables. Every transform is stateless and 100% bit-exact reversible (verified via `BLAKE3` and `SHA-256`).
 
 - **Technical write-up & ablations (including rejected approaches):** [`docs/PAPER.md`](docs/PAPER.md)
 - **Container & sideband specification (`CPX5`):** [`docs/FORMAT.md`](docs/FORMAT.md)
@@ -39,9 +39,9 @@ Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms
 | `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.32 MB** (-16.2%) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.52 MB** (-91.1%, 2 reqs, 0.72 s) | **0.27 MB** (-98.4%) / **0.21 MB** (-98.8%) |
 | `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 86.84 MB | — (raw CDC: 96.4 MB) | 58.23 MB | 74.76 MB (-10.8%; see notes below) | **22.58 MB** (-73.1%) / **16.15 MB** (-80.7%) |
 
-- On `llvm-libs` and `nodejs`, the same single static `.cpk` file now **beats `.pkg.tar.zst` on first-install size by 14.2–16.2%** (`37.30` vs `43.46 MB`; `14.32` vs `17.08 MB`), while cutting incremental HTTP updates by **86.6–91.1%**.
+- On `llvm-libs` and `nodejs`, the same single static `.cpk` file beats Arch's `.pkg.tar.zst` on first-install size by **14.2–16.2%** (`37.30` vs `43.46 MB`; `14.32` vs `17.08 MB`) and also beats solid `tar | zstd -22 --ultra --long=26` (`42.94` / `17.07 MB`) and `tar | xz --x86 -9` (`39.24` / `15.24 MB`, which decodes 5× slower and has zero incremental sync). A controlled ablation against solid `zstd -22` on the *same* canonicalized input (`38.02` / `14.15 MB`) confirms most of the full-size reduction comes from canonicalization and derived-table synthesis, while chunking adds only `-1.9%` to `+1.2%` overhead.
 - RFC 9110 `multipart/byteranges` batches `llvm-libs` from `241 → 6` HTTP requests (`nodejs`: `37 → 2`), with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
-- On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (operating directly on installed trees without cached tarballs) reduces the update to **`16.15 MB` (-80.7%)**.
+- On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (a zero-cache pairwise delta mode, analogous to `zstd --patch-from` or `Zucchini` without requiring a retained base tarball) reduces the update to **`16.15 MB` (-80.7%)**.
 
 ### 2. Order-invariant function & unwind chunking (`--fn-order` / `OFS3`) on LTO / Rust CGU builds
 
@@ -69,15 +69,15 @@ ThinLTO, PGO, BOLT, and Rust parallel-CGU builds shuffle function layout across 
 
 ## How it works
 
-1. **Address-invariant canonicalization, derived-table synthesis & in-place data transforms (`src/elf_canon.rs`):**
-   - **ELF64 x86-64 & PE32+ x86-64 (`ECX5`):** A 256-entry LUT instruction-length scanner walks `.text`, zeroes `CALL`/`RIP`-relative displacements, leaves intra-function `JMP`/`Jcc` (`|rel32| < 32 KiB`) verbatim in `.text`, masks far branches (`>= 32 KiB`) and in-range 32-bit addresses / MSVC jump-table RVAs, masks aligned 64-bit pointers in `.rodata`/`.rdata`/`.data.rel.ro`, encodes all target sidebands (including `far_jcc`) with frequency-ranked hot dictionaries + 4-bank closest-predictor byte planes, and embeds 4 MiB checkpoints for parallel decode.
-   - **ELF64 ARM64, Mach-O ARM64, & PE32+ ARM64 (`ECA3`):** Preserves intra-function near `B` branches (`|imm26| < 32 KiB`) verbatim, masks `BL` and far `B` branches with hot-dict + 4-bank cold target predictors, masks `ADRP` 21-bit page-relative loads with a 64-instruction SIMD-safe register window, paired `ADD`/`LDR`/`STR` 12-bit offsets, and 64-bit constant pointers (including Mach-O `__DATA_CONST.__const`).
-   - **DWARF `.eh_frame` (`EHF3`), Order-Invariant `OFS3`, and Linker/Data Transforms (`LKM1`):** `EHF3` predicts FDE `pc_begin` via 2-bank hot/cold `align16(prev_end)` (with BWT-sorted FDEs/LSDAs and `align16`/`0xCC` gap coding in `--fn-order` / `OFS3`), synthesizes derived linker tables at decode with 0 bytes stored (ELF `.eh_frame_hdr`, `.gnu.hash`, Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 hashes, Mach-O dyld export trie, `LC_FUNCTION_STARTS`, PE Export AON/AOO, PE `.reloc`), columnar-compresses Mach-O `nlist_64`, PE `.pdata` v4 (`0xCC`-anchor bitmap) / `UNWIND_INFO`, and ELF `.rela.dyn`/`.symtab`/`.dynsym`, and applies general-purpose in-place RFC 4648 Base64 decode (`>= 16 KiB` blobs) + monotonic integer table delta-planing (`u32[]`/`u16[]`/paired lookup tables) inside read-only data sections.
-2. **Single-Pass Zero-Blind-Gap Zstd Sequence Splitter + K-Means Split-Entropy Codec (`--dict-chunks`, `src/seq_split.rs`):**
-   - Canonical `.text`, `.rodata`, `.eh_frame`, `.data.rel.ro`, and large string sections (`.dynstr`, `.strtab`, Mach-O `LC_SYMTAB` strtab / `__cstring` / `__ustring`, `.rsrc`) are cut with normalized FastCDC (`src/cdc.rs`) and stored as independent 1-chunk blocks (zero block amplification on Range sync).
-   - Runs `ZSTD_generateSequences` **once** per section with up to a `64 MiB` sliding window (`WindowLog=26`, zero blind gap between adjacent chunks), clusters per-chunk histograms via KL-divergence k-means into up to 24 tiny `~150 B` exact-alphabet Huffman+FSE entropy dictionaries (`FLAG_SPLIT_ENTROPY`), and emits 1-byte-tagged raw Zstd blocks decoded zero-copy directly into memory.
-3. **Compact self-describing `CPX5` container (`src/format.rs`, `src/source.rs`):**
-   - The `64 B` header, predictive columnar manifest (`FLAG_COMPACT_META_V2` + 128-bit chunk IDs `FLAG_SHORT_CHUNK_HASH`, derived `raw_sizes`/`block_offs`, 4-mode predictive recurrence `block_prefixes`), and optional `100 B` Ed25519 signature sit contiguously at byte `0` (while keeping 100% backward compatibility with `v0.1.0`–`v0.6.1` `.cpk` archives and rejecting unknown future flags cleanly).
+1. **Stateless binary canonicalization, derived-table synthesis & in-place data transforms (`src/elf_canon/`):**
+   - **x86-64 (ELF64 & PE32+):** An instruction-length scanner walks `.text`, zeroes `CALL` and `RIP`-relative displacements into compact target sidebands, keeps intra-function near branches (`|rel32| < 32 KiB`) verbatim in `.text`, masks far branches (`>= 32 KiB`), in-range 32-bit addresses / MSVC jump-table RVAs, and aligned 64-bit pointers in `.rodata`/`.rdata`/`.data.rel.ro`, and embeds 4 MiB checkpoints for parallel decode.
+   - **ARM64 (ELF64, Mach-O, PE32+):** Keeps intra-function near `B` branches (`|imm26| < 32 KiB`) verbatim, masks `BL` and far `B` branches, `ADRP` 21-bit page loads (with a 64-instruction SIMD-safe register window), paired `ADD`/`LDR`/`STR` 12-bit offsets, and 64-bit constant pointers (including Mach-O `__DATA_CONST.__const`).
+   - **Unwind tables, order-invariant function sorting, derived linker tables & in-place data transforms:** Canonicalizes DWARF `.eh_frame` FDEs and LSDAs (optionally lexicographically sorting and deduplicating functions, FDEs, and LSDAs under `--fn-order` to survive LTO/CGU reordering); rebuilds derived linker tables at decode with 0 bytes stored (ELF `.eh_frame_hdr`, `.gnu.hash`, Mach-O `LC_CODE_SIGNATURE` CodeDirectory SHA-256 hashes, Mach-O dyld export trie, `LC_FUNCTION_STARTS`, PE Export AON/AOO, PE `.reloc`); columnar-compresses Mach-O `nlist_64`, PE `.pdata`/`UNWIND_INFO`, and ELF `.rela.dyn`/`.symtab`/`.dynsym`; and applies in-place RFC 4648 Base64 decode (`>= 16 KiB` blobs) + monotonic integer lookup-table delta-planing inside read-only sections.
+2. **Single-pass Zstd sequence splitting & clustered shared entropy tables (`--dict-chunks`, `src/seq_split.rs`):**
+   - Canonical `.text`, `.rodata`, `.eh_frame`, `.data.rel.ro`, and large string sections are cut with normalized FastCDC (`src/cdc.rs`) into 1-chunk blocks (avoiding block amplification during Range sync).
+   - Runs `ZSTD_generateSequences` once per section (up to a 64 MiB sliding window, eliminating the intra-stripe blind gap), clusters per-chunk histograms via k-means into tiny (~150 B) exact-alphabet Huffman+FSE entropy dictionaries (similar in spirit to Brotli's histogram clustering), and stores each chunk as a 1-byte-tagged raw Zstd block decoded against its reconstructed preceding section bytes via `ZSTD_insertBlock`. *(Note: chunks within a canonical section depend on preceding section bytes — locally reused or fetched — so partial sync works cleanly while arbitrary single-chunk random access does not.)*
+3. **Self-describing `CPX5` container (`src/format.rs`, `src/source.rs`):**
+   - The `64 B` header, predictive columnar manifest (128-bit chunk IDs + full 256-bit whole-file `BLAKE3` verification, embedded block table, recurrence-coded prefix refs), and optional `100 B` Ed25519 signature sit contiguously at byte `0` (backward-compatible with `v0.1.0`–`v0.6.1` `.cpk` archives; unknown future header flags and transform IDs fail cleanly with an upgrade hint).
    - Remote `sync` verifies the Ed25519 signature before trusting any path or offset, pins the HTTP `ETag`/`Last-Modified`/`Content-Range` total length (`If-Match` fails fast with HTTP `412` on mid-sync file overwrites), caches redirect targets (e.g. GitHub Releases `302` → CDN), retries transient `429`/`5xx`/transport failures with exponential backoff, and swaps into place with `--atomic`.
 4. **Universal multi-platform archives (`--prefix`):**
    - Because the manifest sits at byte `0` and entries map to independent blocks, one `.cpk` can hold multiple OS/architecture subdirectories (`linux-x86_64/`, `darwin-arm64/`, `windows-x86_64/`, shared assets). Passing `--prefix darwin-arm64` reads only the manifest and fetches only the ranges needed for that subtree.
@@ -96,26 +96,26 @@ Download prebuilt static binaries, shared libraries (`libcanonpack.so`, `libcano
 cargo install canonpack
 ```
 
-Every GitHub Release packs all 4 platforms (Linux x86-64/aarch64, macOS ARM64, Windows x86-64) into one Ed25519-signed universal `canonpack.cpk` (`6.08 MB` for `v0.6.0`; `release.pub` is committed in this repository and embedded in the binary). `canonpack self-update` verifies the Ed25519 signature before fetching any data ranges, then uses `--prefix <os>-<arch>` to Range-fetch only the missing chunks for the host OS directly from GitHub Releases (or exits immediately with `0` payload blocks fetched when already up to date):
+Every GitHub Release packs all 4 platforms (Linux x86-64/aarch64, macOS ARM64, Windows x86-64) into one Ed25519-signed universal `canonpack.cpk` (`6.21 MB` for `v0.7.0`; `release.pub` is committed in this repository and embedded in the binary). `canonpack self-update` verifies the Ed25519 signature before fetching any data ranges, then uses `--prefix <os>-<arch>` to Range-fetch only the missing chunks for the host OS directly from GitHub Releases (or exits immediately with `0` payload blocks fetched when already up to date):
 
 ```sh
 # Check for updates / update in-place from the signed universal release:
 canonpack self-update
 
-# Or test selective platform fetch directly from the 6.08 MB universal v0.6.0 archive
-# (downloads only ~1.61 MB for macOS ARM64, skipping the Linux & Windows binaries):
+# Or test selective platform fetch directly from the 6.21 MB universal v0.7.0 archive
+# (downloads only ~1.64 MB for macOS ARM64, skipping the Linux & Windows binaries):
 canonpack --prefix darwin-arm64 --pubkey release.pub sync \
-  https://github.com/caueguerra/canonpack/releases/download/v0.6.0/canonpack.cpk ./out
+  https://github.com/caueguerra/canonpack/releases/download/v0.7.0/canonpack.cpk ./out
 ```
 
-Measured live against the `v0.6.0` universal `canonpack.cpk` (`6.08 MB`, all 4 platforms, 100% SHA-256 bit-exact):
+Measured live against the `v0.7.0` universal `canonpack.cpk` (`6.21 MB`, all 4 platforms, 100% SHA-256 bit-exact):
 
-| Platform (`v0.6.0` universal `.cpk` = 6.08 MB) | Raw binary | Cold `--prefix` sync (0 base) | Same-version re-sync (`--reflink`) |
+| Platform (`v0.7.0` universal `.cpk` = 6.21 MB) | Raw binary | Cold `--prefix` sync (0 base) | Same-version re-sync (`--reflink`) |
 |---|---:|---:|---:|
-| macOS ARM64 (`--prefix darwin-arm64`) | 4.04 MB | **1.61 MB** (3 reqs, 311 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
-| Linux x86-64 (`--prefix linux-x86_64`) | 5.00 MB | **2.13 MB** (10 reqs, 774 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
-| Linux ARM64 (`--prefix linux-aarch64`) | 4.27 MB | **2.02 MB** (7 reqs, 703 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
-| Windows x86-64 (`--prefix windows-x86_64`) | 4.68 MB | **1.87 MB** (9 reqs, 690 / 2,387 blocks) | **0.09 MB** (manifest only, 0 blocks) |
+| macOS ARM64 (`--prefix darwin-arm64`) | 4.11 MB | **1.64 MB** (3 reqs, 317 / 2,425 blocks) | **0.08 MB** (manifest only, 0 blocks) |
+| Linux x86-64 (`--prefix linux-x86_64`) | 5.11 MB | **2.15 MB** (11 reqs, 786 / 2,425 blocks) | **0.08 MB** (manifest only, 0 blocks) |
+| Linux ARM64 (`--prefix linux-aarch64`) | 4.33 MB | **2.05 MB** (7 reqs, 708 / 2,425 blocks) | **0.08 MB** (manifest only, 0 blocks) |
+| Windows x86-64 (`--prefix windows-x86_64`) | 4.81 MB | **1.90 MB** (10 reqs, 702 / 2,425 blocks) | **0.08 MB** (manifest only, 0 blocks) |
 
 *(Across consecutive releases of `canonpack` itself, incremental `--prefix` sync over GitHub CDN fetched **0.71–0.85 MB**—reusing 83–95% of chunks from the prior binary.)*
 
@@ -136,7 +136,7 @@ canonpack --cdc=16 --dict-chunks --strip-top --sign release.key import ./app-v2.
 canonpack -t4 --base ./llvm-23.1.4 --pubkey release.pub --reflink --atomic \
   sync https://cdn.example.com/llvm-23.1.5.cpk ./llvm-live
 
-# 5. Selectively sync one platform subtree from the signed universal v0.6.0 .cpk
+# 5. Selectively sync one platform subtree from the signed universal v0.7.0 .cpk
 canonpack -t4 --base ./installed --prefix darwin-arm64 --pubkey release.pub --reflink --atomic \
   sync https://github.com/caueguerra/canonpack/releases/latest/download/canonpack.cpk ./out
 
