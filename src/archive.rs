@@ -529,7 +529,7 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
     type PlannedChunk = (u64, u32, [u8; 32], u8, u8, BlockPrefixRef, Option<Vec<u8>>);
     type SeqSplitSection = (usize, usize, Vec<(usize, usize)>);
     type SeqSplitJob = (usize, usize, usize, Vec<(usize, usize)>);
-    type SeqSplitOut = (usize, usize, Vec<(usize, usize)>, Option<Vec<u8>>, Vec<Vec<u8>>);
+    type SeqSplitOut = (usize, usize, Vec<(usize, usize)>, Vec<Vec<u8>>, Vec<(Option<u8>, Vec<u8>)>);
 
     struct FilePlan {
         blake3: [u8; 32],
@@ -1075,43 +1075,70 @@ pub fn create_full(src_dir: &Path, out_path: &Path, opts: CreateOpts) -> Result<
             sec_jobs.push((ei, *s, *end, ranges.clone()));
         }
     }
+    let n_sec_jobs = sec_jobs.len().max(1);
+    let avail_dict_slots = 255usize.saturating_sub(dicts.len());
+    // Distribute the 255 available 1-byte `dict_id` slots across sections proportional to chunk count
+    // (each entropy dict is only ~170 bytes; large heterogeneous sections like `.rdata`/`__const` get up to 24!).
+    let total_sec_chunks: usize = sec_jobs.iter().map(|j| j.3.len()).sum::<usize>().max(1);
+    let sec_budgets: Vec<usize> = sec_jobs
+        .iter()
+        .map(|j| {
+            if avail_dict_slots == 0 {
+                0
+            } else if avail_dict_slots <= n_sec_jobs {
+                1
+            } else {
+                let share = (avail_dict_slots * j.3.len()) / total_sec_chunks;
+                share.clamp(1, 24)
+            }
+        })
+        .collect();
     let sec_frames: Vec<SeqSplitOut> = sec_jobs
         .into_par_iter()
-        .map(|(ei, s, end, ranges)| -> Result<_> {
+        .zip(sec_budgets.into_par_iter())
+        .map(|((ei, s, end, ranges), max_k)| -> Result<_> {
             let body = plans[ei]
                 .as_ref()
                 .and_then(|p| p.canon_body.as_deref())
                 .context("missing canon_body for seq_split")?;
-            let (ed_opt, frames) = compress_section_chunks_single_pass(
+            let (eds, frames) = compress_section_chunks_single_pass(
                 &body[s..end],
                 &ranges,
                 opts.level,
                 SEQ_SPLIT_PREFIX_BYTES,
-                true,
+                max_k,
             )?;
-            Ok((ei, s, ranges, ed_opt, frames))
+            Ok((ei, s, ranges, eds, frames))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut any_split_entropy = false;
-    for (ei, s, ranges, ed_opt, frames) in sec_frames {
-        // Assign a tiny (~200 B) section entropy dict ID (`1..=255`) when available
-        let mut ed_id = 0u8;
-        if let Some(ed) = ed_opt {
-            if dicts.len() < 255 {
-                dicts.push(ed);
-                ed_id = dicts.len() as u8;
-            }
-        }
-        for (&(ro, len), frame) in ranges.iter().zip(frames) {
-            let off = (s + ro) as u64;
-            if let Some(&bi) = blk_by_pos.get(&(ei as u32, off, len as u32)) {
-                if !seq_split_done[bi] {
-                    comp_blocks[bi] = frame;
-                    if ed_id > 0 {
-                        block_ranges[bi].3 = ed_id;
-                        any_split_entropy = true;
+    for (ei, s, ranges, eds, frames) in sec_frames {
+        // Only register this section's clustered entropy dicts if all fit in the remaining `1..=255` slots;
+        // otherwise skip assigning them (fall back cleanly to standard frame pass below).
+        if !eds.is_empty() && dicts.len() + eds.len() <= 255 {
+            let base_id = dicts.len() as u8 + 1;
+            dicts.extend(eds);
+            for (&(ro, len), (local_did, frame)) in ranges.iter().zip(frames) {
+                let off = (s + ro) as u64;
+                if let Some(&bi) = blk_by_pos.get(&(ei as u32, off, len as u32)) {
+                    if !seq_split_done[bi] {
+                        comp_blocks[bi] = frame;
+                        if let Some(ld) = local_did {
+                            block_ranges[bi].3 = base_id + ld;
+                            any_split_entropy = true;
+                        }
+                        seq_split_done[bi] = true;
                     }
-                    seq_split_done[bi] = true;
+                }
+            }
+        } else if eds.is_empty() {
+            for (&(ro, len), (_, frame)) in ranges.iter().zip(frames) {
+                let off = (s + ro) as u64;
+                if let Some(&bi) = blk_by_pos.get(&(ei as u32, off, len as u32)) {
+                    if !seq_split_done[bi] {
+                        comp_blocks[bi] = frame;
+                        seq_split_done[bi] = true;
+                    }
                 }
             }
         }

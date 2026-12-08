@@ -449,22 +449,303 @@ pub unsafe fn decompress_split_entropy_block_contiguous(
 }
 
 /// Generate full-section LZ77 sequences in a single streaming pass over `section` at Ultra-22
-/// (`WindowLog <= 26` = 64 MiB), train a tiny (~200-byte) section-wide entropy dictionary from
-/// the exact literal & sequence symbol histograms, and emit compact per-chunk split-entropy raw
-/// Zstd blocks (or standard frames when `use_entropy_dict == false`) in parallel!
+/// (`WindowLog <= 26` = 64 MiB), cluster per-chunk literal + sequence histograms into up to
+/// `max_dicts` tiny (~170-byte) specialized entropy dictionaries (capturing heterogeneous
+/// sub-modalities inside `.rdata`/`.rodata`/`__const`/`__cstring`/`.text` like ASCII, UTF-16LE,
+/// Base64, vtables, ICU tries, and hot/cold code!), and emit compact per-chunk split-entropy raw
+/// Zstd blocks in parallel!
 ///
-/// Returns `(Option<entropy_dict_bytes>, Vec<chunk_block_bytes>)`.
-pub type SplitSectionResult = (Option<Vec<u8>>, Vec<Vec<u8>>);
+/// Returns `(entropy_dicts, Vec<(local_dict_idx_or_none, chunk_block_bytes)>)`.
+pub type SplitSectionResult = (Vec<Vec<u8>>, Vec<(Option<u8>, Vec<u8>)>);
+
+/// Compact per-chunk symbol histogram for fast KL-divergence k-means clustering of entropy dicts.
+struct ChunkHist {
+    lit: [u32; 256],
+    of: [u32; 32],
+    ml: [u32; 53],
+    ll: [u32; 36],
+    lit_tot: u32,
+    seq_tot: u32,
+}
+
+impl ChunkHist {
+    fn new() -> Self {
+        Self {
+            lit: [0u32; 256],
+            of: [0u32; 32],
+            ml: [0u32; 53],
+            ll: [0u32; 36],
+            lit_tot: 0,
+            seq_tot: 0,
+        }
+    }
+}
+
+/// Precomputed `-log2(p)` tables (in fixed-point bits) for a cluster centroid.
+struct ClusterModel {
+    lit_cost: [f32; 256],
+    of_cost: [f32; 32],
+    ml_cost: [f32; 53],
+    ll_cost: [f32; 36],
+}
+
+impl ClusterModel {
+    fn from_counts(lit: &[u32; 256], of: &[u32; 32], ml: &[u32; 53], ll: &[u32; 36]) -> Self {
+        let mut lit_cost = [0.0f32; 256];
+        let mut of_cost = [0.0f32; 32];
+        let mut ml_cost = [0.0f32; 53];
+        let mut ll_cost = [0.0f32; 36];
+        let lt = lit.iter().map(|&c| c as f32).sum::<f32>().max(1.0);
+        let ot = of.iter().map(|&c| c as f32).sum::<f32>().max(1.0);
+        let mt = ml.iter().map(|&c| c as f32).sum::<f32>().max(1.0);
+        let llt = ll.iter().map(|&c| c as f32).sum::<f32>().max(1.0);
+        for i in 0..256 {
+            lit_cost[i] = -((lit[i].max(1) as f32) / lt).log2();
+        }
+        for i in 0..32 {
+            of_cost[i] = -((of[i].max(1) as f32) / ot).log2();
+        }
+        for i in 0..53 {
+            ml_cost[i] = -((ml[i].max(1) as f32) / mt).log2();
+        }
+        for i in 0..36 {
+            ll_cost[i] = -((ll[i].max(1) as f32) / llt).log2();
+        }
+        Self { lit_cost, of_cost, ml_cost, ll_cost }
+    }
+
+    /// Exact cross-entropy bit cost of encoding `h` with this cluster's Huffman + FSE tables!
+    #[inline]
+    fn bit_cost(&self, h: &ChunkHist) -> f32 {
+        let mut bits = 0.0f32;
+        for i in 0..256 {
+            let c = h.lit[i];
+            if c != 0 {
+                bits += (c as f32) * self.lit_cost[i];
+            }
+        }
+        for i in 0..32 {
+            let c = h.of[i];
+            if c != 0 {
+                bits += (c as f32) * self.of_cost[i];
+            }
+        }
+        for i in 0..53 {
+            let c = h.ml[i];
+            if c != 0 {
+                bits += (c as f32) * self.ml_cost[i];
+            }
+        }
+        for i in 0..36 {
+            let c = h.ll[i];
+            if c != 0 {
+                bits += (c as f32) * self.ll_cost[i];
+            }
+        }
+        bits
+    }
+}
+
+/// Deterministic cross-entropy (KL-divergence) k-means clustering over per-chunk histograms.
+/// Returns `(entropy_dicts, per_chunk_dict_idx)` where `entropy_dicts.len() <= max_k` and
+/// every surviving cluster has enough chunks (`>= 8`) to amortize its ~170-byte dict header!
+fn cluster_section_entropy_dicts(
+    hists: &[ChunkHist],
+    max_k: usize,
+    base_dict_id: u32,
+) -> (Vec<Vec<u8>>, Vec<usize>) {
+    let n = hists.len();
+    // Choose K adaptively from section chunk count (each dict is ~170 B -> easily amortized by >= 48 chunks!)
+    let target_k = if max_k <= 1 || n < 96 {
+        1
+    } else {
+        (n / 64).clamp(2, max_k.min(24))
+    };
+
+    // Helper: aggregate counts for a cluster (with Laplace +1 smoothing so all symbols stay valid!)
+    let build_model_from_single = |h: &ChunkHist| -> ClusterModel {
+        let mut lit = [1u32; 256];
+        let mut of = [1u32; 32];
+        let mut ml = [1u32; 53];
+        let mut ll = [1u32; 36];
+        for i in 0..256 { lit[i] = lit[i].saturating_add(h.lit[i]); }
+        for i in 0..32 { of[i] = of[i].saturating_add(h.of[i]); }
+        for i in 0..53 { ml[i] = ml[i].saturating_add(h.ml[i]); }
+        for i in 0..36 { ll[i] = ll[i].saturating_add(h.ll[i]); }
+        ClusterModel::from_counts(&lit, &of, &ml, &ll)
+    };
+
+    let mut assign = vec![0usize; n];
+    if target_k > 1 {
+        // Deterministic farthest-point seeding (using normalized bit-cost excess over each chunk's self-entropy!)
+        let mut self_bits = vec![0.0f32; n];
+        for (i, h) in hists.iter().enumerate() {
+            let mut sb = 0.0f32;
+            if h.lit_tot > 0 {
+                let t = h.lit_tot as f32;
+                for &c in &h.lit {
+                    if c != 0 { sb -= (c as f32) * ((c as f32) / t).log2(); }
+                }
+            }
+            if h.seq_tot > 0 {
+                let t = h.seq_tot as f32;
+                for &c in &h.of { if c != 0 { sb -= (c as f32) * ((c as f32) / t).log2(); } }
+                for &c in &h.ml { if c != 0 { sb -= (c as f32) * ((c as f32) / t).log2(); } }
+                for &c in &h.ll { if c != 0 { sb -= (c as f32) * ((c as f32) / t).log2(); } }
+            }
+            self_bits[i] = sb;
+        }
+
+        // Seed 0: global section mean
+        let mut g_lit = [1u32; 256];
+        let mut g_of = [1u32; 32];
+        let mut g_ml = [1u32; 53];
+        let mut g_ll = [1u32; 36];
+        for h in hists {
+            for i in 0..256 { g_lit[i] = g_lit[i].saturating_add(h.lit[i]); }
+            for i in 0..32 { g_of[i] = g_of[i].saturating_add(h.of[i]); }
+            for i in 0..53 { g_ml[i] = g_ml[i].saturating_add(h.ml[i]); }
+            for i in 0..36 { g_ll[i] = g_ll[i].saturating_add(h.ll[i]); }
+        }
+        let mut models: Vec<ClusterModel> = Vec::with_capacity(target_k);
+        models.push(ClusterModel::from_counts(&g_lit, &g_of, &g_ml, &g_ll));
+        let mut best_excess = vec![f32::INFINITY; n];
+        for i in 0..n {
+            best_excess[i] = (models[0].bit_cost(&hists[i]) - self_bits[i]).max(0.0);
+        }
+
+        while models.len() < target_k {
+            // Pick chunk with maximum KL-excess bits (largest wasted bits under existing dicts!)
+            let mut worst_i = 0usize;
+            let mut worst_v = -1.0f32;
+            for (i, &ex) in best_excess.iter().enumerate() {
+                if ex > worst_v {
+                    worst_v = ex;
+                    worst_i = i;
+                }
+            }
+            // Stop splitting if even the single worst chunk wastes < 800 bits (100 bytes)
+            if worst_v < 800.0 {
+                break;
+            }
+            let m_new = build_model_from_single(&hists[worst_i]);
+            for i in 0..n {
+                let ex = (m_new.bit_cost(&hists[i]) - self_bits[i]).max(0.0);
+                if ex < best_excess[i] {
+                    best_excess[i] = ex;
+                }
+            }
+            models.push(m_new);
+        }
+
+        // Run 6 Lloyd-style cross-entropy k-means iterations
+        let k = models.len();
+        for _iter in 0..6 {
+            let mut changed = false;
+            for i in 0..n {
+                let mut best_c = 0usize;
+                let mut best_b = f32::INFINITY;
+                for (c, m) in models.iter().enumerate() {
+                    let b = m.bit_cost(&hists[i]);
+                    if b < best_b {
+                        best_b = b;
+                        best_c = c;
+                    }
+                }
+                if assign[i] != best_c {
+                    assign[i] = best_c;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            let mut c_lit = vec![[1u32; 256]; k];
+            let mut c_of = vec![[1u32; 32]; k];
+            let mut c_ml = vec![[1u32; 53]; k];
+            let mut c_ll = vec![[1u32; 36]; k];
+            let mut c_cnt = vec![0usize; k];
+            for (i, h) in hists.iter().enumerate() {
+                let c = assign[i];
+                c_cnt[c] += 1;
+                for j in 0..256 { c_lit[c][j] = c_lit[c][j].saturating_add(h.lit[j]); }
+                for j in 0..32 { c_of[c][j] = c_of[c][j].saturating_add(h.of[j]); }
+                for j in 0..53 { c_ml[c][j] = c_ml[c][j].saturating_add(h.ml[j]); }
+                for j in 0..36 { c_ll[c][j] = c_ll[c][j].saturating_add(h.ll[j]); }
+            }
+            for c in 0..k {
+                if c_cnt[c] > 0 {
+                    models[c] = ClusterModel::from_counts(&c_lit[c], &c_of[c], &c_ml[c], &c_ll[c]);
+                }
+            }
+        }
+
+        // Prune tiny clusters (< 8 chunks) by reassigning them to the best surviving cluster
+        let mut counts = vec![0usize; k];
+        for &c in &assign { counts[c] += 1; }
+        let live: Vec<usize> = (0..k).filter(|&c| counts[c] >= 8).collect();
+        if live.len() >= 2 && live.len() < k {
+            for i in 0..n {
+                if counts[assign[i]] < 8 {
+                    let mut best_c = live[0];
+                    let mut best_b = f32::INFINITY;
+                    for &c in &live {
+                        let b = models[c].bit_cost(&hists[i]);
+                        if b < best_b {
+                            best_b = b;
+                            best_c = c;
+                        }
+                    }
+                    assign[i] = best_c;
+                }
+            }
+        } else if live.len() <= 1 {
+            assign.fill(0);
+        }
+    }
+
+    // Compact live cluster IDs into `0..m` and build one tiny RFC 8878 entropy dict per cluster!
+    let max_cid = assign.iter().copied().max().unwrap_or(0);
+    let mut c_lit = vec![[1u32; 256]; max_cid + 1];
+    let mut c_of = vec![[1u32; 32]; max_cid + 1];
+    let mut c_ml = vec![[1u32; 53]; max_cid + 1];
+    let mut c_ll = vec![[1u32; 36]; max_cid + 1];
+    let mut c_cnt = vec![0usize; max_cid + 1];
+    for (i, h) in hists.iter().enumerate() {
+        let c = assign[i];
+        c_cnt[c] += 1;
+        for j in 0..256 { c_lit[c][j] = c_lit[c][j].saturating_add(h.lit[j]); }
+        for j in 0..32 { c_of[c][j] = c_of[c][j].saturating_add(h.of[j]); }
+        for j in 0..53 { c_ml[c][j] = c_ml[c][j].saturating_add(h.ml[j]); }
+        for j in 0..36 { c_ll[c][j] = c_ll[c][j].saturating_add(h.ll[j]); }
+    }
+
+    let mut dicts: Vec<Vec<u8>> = Vec::new();
+    let mut remap: Vec<Option<usize>> = vec![None; max_cid + 1];
+    for c in 0..=max_cid {
+        if c_cnt[c] == 0 { continue; }
+        let did = base_dict_id.wrapping_add(dicts.len() as u32);
+        if let Some(ed) = build_section_entropy_dict(&c_lit[c], &c_of[c], &c_ml[c], &c_ll[c], did) {
+            remap[c] = Some(dicts.len());
+            dicts.push(ed);
+        }
+    }
+    if dicts.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let out_assign: Vec<usize> = assign.into_iter().map(|c| remap[c].unwrap_or(0)).collect();
+    (dicts, out_assign)
+}
 
 pub fn compress_section_chunks_single_pass(
     section: &[u8],
     chunk_spans: &[(usize, usize)],
     level: i32,
     max_prefix: usize,
-    use_entropy_dict: bool,
+    max_entropy_dicts: usize,
 ) -> Result<SplitSectionResult> {
     if chunk_spans.is_empty() {
-        return Ok((None, Vec::new()));
+        return Ok((Vec::new(), Vec::new()));
     }
     let max_chunk = chunk_spans.iter().map(|&(_, l)| l).max().unwrap_or(0);
     let mut wlog = 18u32;
@@ -600,88 +881,101 @@ pub fn compress_section_chunks_single_pass(
         }
     }
 
-    // Step 2: Build tiny (~200-byte) section-wide entropy dictionary from exact literal + sequence
-    //         symbol frequencies across all chunks in `section` (only when `chunk_spans.len() >= 16`
-    //         and every chunk fits in 1 Zstd block <= 128 KiB)!
-    let entropy_dict = if use_entropy_dict && chunk_spans.len() >= 16 && max_chunk <= 128 * 1024 {
-        let mut lit_cnt = [1u32; 256];
-        let mut of_cnt = [1u32; 32];
-        let mut ml_cnt = [1u32; 53];
-        let mut ll_cnt = [1u32; 36];
-        for (&(c_start, c_len), c_seqs) in chunk_spans.iter().zip(per_chunk_seqs.iter()) {
-            let raw = &section[c_start..c_start + c_len];
-            let mut pos = 0usize;
-            let mut rep = [1u32, 4u32, 8u32];
-            for s in c_seqs {
-                let ll = s.lit_length as usize;
-                let ml = s.match_length as usize;
-                for &b in &raw[pos..pos + ll] {
-                    lit_cnt[b as usize] = lit_cnt[b as usize].saturating_add(1);
+    // Step 2: Build up to `max_entropy_dicts` tiny (~170-byte) specialized entropy dictionaries
+    //         via KL-divergence k-means clustering over per-chunk literal + sequence histograms
+    //         (only when `chunk_spans.len() >= 16` and every chunk fits in 1 Zstd block <= 128 KiB)!
+    let (entropy_dicts, chunk_dict_idx) = if max_entropy_dicts > 0 && chunk_spans.len() >= 16 && max_chunk <= 128 * 1024 {
+        let hists: Vec<ChunkHist> = chunk_spans
+            .par_iter()
+            .zip(per_chunk_seqs.par_iter())
+            .map(|(&(c_start, c_len), c_seqs)| {
+                let raw = &section[c_start..c_start + c_len];
+                let mut h = ChunkHist::new();
+                let mut pos = 0usize;
+                let mut rep = [1u32, 4u32, 8u32];
+                for s in c_seqs {
+                    let ll = s.lit_length as usize;
+                    let ml = s.match_length as usize;
+                    for &b in &raw[pos..pos + ll] {
+                        h.lit[b as usize] = h.lit[b as usize].saturating_add(1);
+                    }
+                    h.lit_tot = h.lit_tot.saturating_add(ll as u32);
+                    pos += ll + ml;
+                    let llc = zstd_ll_code(s.lit_length);
+                    let mlc = zstd_ml_code(s.match_length);
+                    h.ll[llc] = h.ll[llc].saturating_add(1);
+                    h.ml[mlc] = h.ml[mlc].saturating_add(1);
+                    let off = s.offset;
+                    let ll0 = s.lit_length == 0;
+                    let off_base = if !ll0 && off == rep[0] {
+                        1u32
+                    } else if off == rep[1] {
+                        rep.swap(1, 0);
+                        if ll0 { 1 } else { 2 }
+                    } else if off == rep[2] {
+                        let t = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = t;
+                        if ll0 { 2 } else { 3 }
+                    } else if ll0 && off == rep[0].saturating_sub(1) && off > 0 {
+                        rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = off;
+                        3
+                    } else {
+                        rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = off;
+                        off + 3
+                    };
+                    let of_code = (31 - off_base.leading_zeros()) as usize;
+                    h.of[of_code.min(31)] = h.of[of_code.min(31)].saturating_add(1);
+                    h.seq_tot = h.seq_tot.saturating_add(1);
                 }
-                pos += ll + ml;
-                ll_cnt[zstd_ll_code(s.lit_length)] = ll_cnt[zstd_ll_code(s.lit_length)].saturating_add(1);
-                ml_cnt[zstd_ml_code(s.match_length)] = ml_cnt[zstd_ml_code(s.match_length)].saturating_add(1);
-                // Simulate Zstd repcode resolution so OF histogram matches what `ZSTD_compressSequences` encodes!
-                let off = s.offset;
-                let ll0 = s.lit_length == 0;
-                let off_base = if !ll0 && off == rep[0] {
-                    1u32
-                } else if off == rep[1] {
-                    rep.swap(1, 0);
-                    if ll0 { 1 } else { 2 }
-                } else if off == rep[2] {
-                    let t = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = t;
-                    if ll0 { 2 } else { 3 }
-                } else if ll0 && off == rep[0].saturating_sub(1) && off > 0 {
-                    rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = off;
-                    3
-                } else {
-                    rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = off;
-                    off + 3
-                };
-                let of_code = (31 - off_base.leading_zeros()) as usize;
-                of_cnt[of_code.min(31)] = of_cnt[of_code.min(31)].saturating_add(1);
-            }
-            for &b in &raw[pos..] {
-                lit_cnt[b as usize] = lit_cnt[b as usize].saturating_add(1);
-            }
-        }
-        // Deterministic DictID from section length + first bytes
-        let dict_id = 0x4350_0000u32 | ((section.len() as u32) & 0xFFFF);
-        build_section_entropy_dict(&lit_cnt, &of_cnt, &ml_cnt, &ll_cnt, dict_id)
+                for &b in &raw[pos..] {
+                    h.lit[b as usize] = h.lit[b as usize].saturating_add(1);
+                }
+                h.lit_tot = h.lit_tot.saturating_add((raw.len() - pos) as u32);
+                h
+            })
+            .collect();
+        let base_did = 0x4350_0000u32 | ((section.len() as u32) & 0xF000);
+        cluster_section_entropy_dicts(&hists, max_entropy_dicts, base_did)
     } else {
-        None
+        (Vec::new(), Vec::new())
     };
 
     // Step 3: Encode every chunk in parallel via `ZSTD_compressSequences`!
-    // When `entropy_dict` is present, load it ONCE per thread (`ZSTD_CCtx_loadDictionary`) and
-    // emit compact 1-byte-tagged raw Zstd blocks (`[tag | raw_block]`) with 0-byte treeless
-    // Huffman + 0-byte repeat-mode FSE tables!
-    let frames: Vec<Vec<u8>> = chunk_spans
-        .par_iter()
-        .zip(per_chunk_seqs.par_iter())
+    // Maintain one lazily-loaded `RawCCtx` per cluster per worker thread (each dict is ~170 B so
+    // loading once per thread per cluster is essentially free!) and emit compact 1-byte-tagged raw
+    // Zstd blocks (`[tag | raw_block]`) with 0-byte treeless Huffman + 0-byte repeat-mode FSE!
+    let k_dicts = entropy_dicts.len();
+    let frames: Vec<(Option<u8>, Vec<u8>)> = (0..chunk_spans.len())
+        .into_par_iter()
         .map_init(
-            || -> Result<RawCCtx> {
-                let cctx = RawCCtx::new()?;
-                unsafe {
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, level), "level")?;
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_MIN_MATCH, 3), "minMatch")?;
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_CONTENT_SIZE_FLAG, 0), "csize")?;
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_DICT_ID_FLAG, 0), "dictid")?;
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_BLOCK_DELIMITERS, 0), "noDelims")?;
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_VALIDATE_SEQUENCES, 0), "noVal")?;
-                    check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_REPCODE_RESOLUTION, 1), "repRes")?;
-                    if let Some(ref ed) = entropy_dict {
-                        check_zstd(
-                            ZSTD_CCtx_loadDictionary(cctx.0, ed.as_ptr() as *const c_void, ed.len()),
-                            "loadEntropyDict",
-                        )?;
-                    }
-                }
-                Ok(cctx)
+            || -> Result<Vec<Option<RawCCtx>>> {
+                Ok((0..k_dicts.max(1)).map(|_| None).collect())
             },
-            |cctx_res, (&(c_start, c_len), c_seqs)| -> Result<Vec<u8>> {
-                let cctx = cctx_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+            |pool_res, ci| -> Result<(Option<u8>, Vec<u8>)> {
+                let pool = pool_res.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let (c_start, c_len) = chunk_spans[ci];
+                let c_seqs = &per_chunk_seqs[ci];
+                let slot = if k_dicts > 0 { chunk_dict_idx[ci] } else { 0 };
+                if pool[slot].is_none() {
+                    let cctx = RawCCtx::new()?;
+                    unsafe {
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_COMPRESSION_LEVEL, level), "level")?;
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_MIN_MATCH, 3), "minMatch")?;
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_CONTENT_SIZE_FLAG, 0), "csize")?;
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_DICT_ID_FLAG, 0), "dictid")?;
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_BLOCK_DELIMITERS, 0), "noDelims")?;
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_VALIDATE_SEQUENCES, 0), "noVal")?;
+                        check_zstd(ZSTD_CCtx_setParameter(cctx.0, ZSTD_C_REPCODE_RESOLUTION, 1), "repRes")?;
+                        if k_dicts > 0 {
+                            let ed = &entropy_dicts[slot];
+                            check_zstd(
+                                ZSTD_CCtx_loadDictionary(cctx.0, ed.as_ptr() as *const c_void, ed.len()),
+                                "loadEntropyDict",
+                            )?;
+                        }
+                    }
+                    pool[slot] = Some(cctx);
+                }
+                let cctx = pool[slot].as_mut().unwrap();
                 let raw = &section[c_start..c_start + c_len];
                 let pref_len = c_start - c_start.saturating_sub(max_prefix);
                 let mut chunk_wl = 10u32;
@@ -709,24 +1003,24 @@ pub fn compress_section_chunks_single_pass(
                     "compressSequences",
                 )?;
                 out.truncate(n);
-                if entropy_dict.is_some() {
+                if k_dicts > 0 {
                     if let Some((btype, payload)) = extract_single_raw_block(&out) {
                         let mut compact = Vec::with_capacity(1 + payload.len());
                         compact.push(btype);
                         compact.extend_from_slice(payload);
-                        return Ok(compact);
+                        return Ok((Some(slot as u8), compact));
                     }
                     bail!("expected single-block Zstd frame for split-entropy chunk of len {c_len}");
                 }
                 if out.len() >= 6 && out[0..4] == [0x28, 0xB5, 0x2F, 0xFD] && out[4] == 0x00 {
                     out[5] = ((chunk_wl.saturating_sub(10)) << 3) as u8;
                 }
-                Ok(out)
+                Ok((None, out))
             },
         )
         .collect::<Result<Vec<_>>>()?;
 
-    Ok((entropy_dict, frames))
+    Ok((entropy_dicts, frames))
 }
 
 #[cfg(test)]
@@ -753,28 +1047,29 @@ mod tests {
             off += len;
         }
         let max_pref = 256 * 1024;
-        let (ed_opt, blocks) = compress_section_chunks_single_pass(&data, &spans, 19, max_pref, true).unwrap();
-        let ed = ed_opt.expect("entropy dict should be built");
-        assert!(ed.len() < 350, "entropy dict should be tiny, got {} B", ed.len());
+        let (eds, blocks) = compress_section_chunks_single_pass(&data, &spans, 19, max_pref, 8).unwrap();
+        assert!(!eds.is_empty(), "entropy dict should be built");
+        assert!(eds.iter().all(|ed| ed.len() < 350), "each entropy dict should be tiny");
         assert_eq!(blocks.len(), spans.len());
 
         // Compare size against standard frame mode (no entropy dict)!
-        let (_, std_frames) = compress_section_chunks_single_pass(&data, &spans, 19, max_pref, false).unwrap();
-        let split_sz: usize = ed.len() + blocks.iter().map(|b| b.len()).sum::<usize>();
-        let std_sz: usize = std_frames.iter().map(|b| b.len()).sum();
+        let (_, std_frames) = compress_section_chunks_single_pass(&data, &spans, 19, max_pref, 0).unwrap();
+        let split_sz: usize = eds.iter().map(|d| d.len()).sum::<usize>() + blocks.iter().map(|(_, b)| b.len()).sum::<usize>();
+        let std_sz: usize = std_frames.iter().map(|(_, b)| b.len()).sum();
         assert!(split_sz < std_sz, "split_sz={split_sz} should beat std_sz={std_sz}");
 
         // Reconstruct ENTIRE buffer contiguously from chunk 0..N using `decompress_split_entropy_block_contiguous`!
-        let ddict = RawDDict::new(&ed).unwrap();
+        let ddicts: Vec<RawDDict> = eds.iter().map(|ed| RawDDict::new(ed).unwrap()).collect();
         let mut dctx = RawDCtx::new().unwrap();
         let mut recon = vec![0u8; data.len()];
-        for (&(c_start, c_len), blk) in spans.iter().zip(blocks.iter()) {
+        for (&(c_start, c_len), (did_opt, blk)) in spans.iter().zip(blocks.iter()) {
+            let did = did_opt.expect("expected dict idx") as usize;
             let p_start = c_start.saturating_sub(max_pref);
             let (left, right) = recon.split_at_mut(c_start);
             let pref = &left[p_start..c_start];
             let dst = &mut right[..c_len];
             unsafe {
-                decompress_split_entropy_block_contiguous(&mut dctx, &ddict, pref, blk, dst).unwrap();
+                decompress_split_entropy_block_contiguous(&mut dctx, &ddicts[did], pref, blk, dst).unwrap();
             }
             assert_eq!(dst, &data[c_start..c_start + c_len]);
         }
