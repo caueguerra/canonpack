@@ -53,6 +53,7 @@ A `CPX5` file places all metadata, embedded dictionaries, block offsets, and its
 - `bit 7 (0x80)` — `FLAG_COMPACT_META`: columnar compressed manifest (de-interleaved chunk hash slab, delta-varint chunk IDs, RLE `block_prefixes`) with embedded varint `(raw_size, comp_size)` block table (eliminating the uncompressed `n_blocks * 16` external block table).
 - `bit 8 (0x100)` — `FLAG_SHORT_CHUNK_HASH`: chunk digests in the compact manifest store the leading 128 bits (`16 B`) of `BLAKE3` instead of `32 B` (full-file `EntryBody` digests remain full 256-bit `BLAKE3`).
 - `bit 9 (0x200)` — `FLAG_SPLIT_ENTROPY`: single-pass zero-blind-gap (`<= 64 MiB` window) section chunks tagged with a per-section `~200 B` Huffman+FSE entropy dictionary (`dict_id > 0`) are stored as compact 1-byte-tagged raw Zstd blocks (`0x00` raw, `0x01` RLE, `0x02` compressed) decoded zero-copy with `ZSTD_decompressBegin_usingDDict` + `ZSTD_insertBlock` + `ZSTD_decompressBlock` (standard Zstd frames starting with `28 B5 2F FD` remain accepted as fallback).
+- **Forward-compatibility rule:** Bits `10..31` are reserved. Decoders MUST reject any unrecognized bit in `flags` (and any unknown `xform` ID in manifests) with a clear upgrade error instead of silently misinterpreting layout or payload bytes.
 
 ---
 

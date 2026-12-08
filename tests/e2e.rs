@@ -1564,13 +1564,76 @@ fn security_and_malformed_input_rejection() {
         "import_archive must reject ../ path traversal in tar.gz"
     );
 
-    // 4. Truncated & garbage CPX5 headers / manifests / sidebands must return Err, never panic
+    // 4. Truncated, garbage, & future-version/unknown-flag CPX5 headers / manifests / sidebands must return Err cleanly
     for len in [0usize, 1, 4, 16, 63, 64] {
         let mut raw = vec![0u8; len];
         if len >= 4 {
             raw[0..4].copy_from_slice(b"CPX5");
         }
         assert!(Header::decode(&raw).is_err());
+    }
+    // Unknown future flag bit (e.g. 1 << 10) must be rejected with an upgrade message
+    {
+        let mut future_hdr = [0u8; 64];
+        future_hdr[0..4].copy_from_slice(b"CPX5");
+        future_hdr[4..8].copy_from_slice(&5u32.to_le_bytes());
+        future_hdr[8..12].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        let err = Header::decode(&future_hdr).unwrap_err().to_string();
+        assert!(err.contains("unsupported CPX5 feature flags"), "unexpected err: {err}");
+        assert!(err.contains("upgrade"), "expected upgrade hint in err: {err}");
+
+        // Higher version number also gives clear upgrade error
+        future_hdr[4..8].copy_from_slice(&6u32.to_le_bytes());
+        future_hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let verr = Header::decode(&future_hdr).unwrap_err().to_string();
+        assert!(verr.contains("unsupported CPX5 version 6"), "unexpected verr: {verr}");
+        assert!(verr.contains("upgrade"), "expected upgrade hint in verr: {verr}");
+    }
+    // Unknown future chunk xform ID in manifest must be rejected cleanly
+    {
+        let mut m = Manifest {
+            root_mode: 0o755,
+            base_fp: [0; 32],
+            dicts: Vec::new(),
+            block_dicts: Vec::new(),
+            block_prefixes: Vec::new(),
+            chunks: vec![canonpack::format::ChunkMeta {
+                blake3: [0; 32],
+                len: 16,
+                block_id: 0,
+                block_off: 0,
+                xform: 99,
+            }],
+            entries: Vec::new(),
+        };
+        let enc_std = m.encode();
+        let e1 = Manifest::decode(&enc_std, 1, 0, false, false, false).unwrap_err().to_string();
+        assert!(e1.contains("unsupported chunk transform id 99"), "unexpected e1: {e1}");
+
+        let enc_cmp = m.encode_compact(&[(16, 16)], false);
+        let e2 = Manifest::decode_compact(&enc_cmp, 1, 0, false, false, false, false).unwrap_err().to_string();
+        assert!(e2.contains("unsupported chunk transform id 99"), "unexpected e2: {e2}");
+
+        // Valid chunk xform, unknown delta xform
+        m.chunks[0].xform = 0;
+        m.entries.push(canonpack::format::ManifestEntry {
+            rel: "a.bin".into(),
+            mode: 0o644,
+            body: canonpack::format::EntryBody::FileChunkDelta {
+                size: 16,
+                blake3: [0; 32],
+                base_rel: "a.bin".into(),
+                base_size: 16,
+                xform: 77,
+                delta_id: 0,
+            },
+        });
+        let e3 = Manifest::decode(&m.encode(), 1, 1, true, false, false).unwrap_err().to_string();
+        assert!(e3.contains("unsupported delta transform id 77"), "unexpected e3: {e3}");
+        let e4 = Manifest::decode_compact(&m.encode_compact(&[(16, 16)], false), 1, 1, true, false, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e4.contains("unsupported delta transform id 77"), "unexpected e4: {e4}");
     }
     assert!(Manifest::decode(&[0xFF; 12], 1, 0, false, false, false).is_err());
 

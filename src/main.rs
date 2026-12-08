@@ -293,7 +293,20 @@ fn run_self_update(src: &str, opts: &ExtractOpts, use_default_pubkey: bool) -> R
             prefix: Some(platform_prefix.clone()),
             progress: None,
         };
-        let stats = sync_from_source(src, Some(&base_dir), &out_dir, &sync_opts)?;
+        let stats = sync_from_source(src, Some(&base_dir), &out_dir, &sync_opts).map_err(|e| {
+            let msg = format!("{e:#}");
+            if msg.contains("unsupported CPX5 feature flags")
+                || msg.contains("unsupported CPX5 version")
+                || msg.contains("requires a newer canonpack version")
+            {
+                anyhow::anyhow!(
+                    "{e}\n\nhint: the latest release uses a newer CPX5 archive format than this binary (v{}).\n      Upgrade directly via `cargo install canonpack --force` or download the latest release from:\n      https://github.com/caueguerra/canonpack/releases/latest",
+                    env!("CARGO_PKG_VERSION")
+                )
+            } else {
+                e
+            }
+        })?;
         let new_bin = out_dir.join(bin_name);
         if !new_bin.is_file() {
             bail!("self-update archive did not contain `{platform_prefix}/{bin_name}`");

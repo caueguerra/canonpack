@@ -46,6 +46,20 @@ pub const FLAG_SHORT_CHUNK_HASH: u32 = 1 << 8;
 /// block's predecessor prefix `block_prefixes[bi]` using compact 1-byte-tagged raw Zstd blocks!
 pub const FLAG_SPLIT_ENTROPY: u32 = 1 << 9;
 
+/// Bitmask of all `CPX5` header flags understood by this version of `canonpack`.
+/// Any unknown bit set in `Header.flags` indicates an archive created by a newer release
+/// using features this binary cannot safely decode, and is rejected immediately in `Header::decode`.
+pub const KNOWN_FLAGS: u32 = FLAG_DELTA
+    | FLAG_CDC
+    | FLAG_SIGNED
+    | FLAG_ELF_CANON
+    | FLAG_DICTS
+    | FLAG_STRIPE_PREFIX
+    | FLAG_ORDER_INVARIANT
+    | FLAG_COMPACT_META
+    | FLAG_SHORT_CHUNK_HASH
+    | FLAG_SPLIT_ENTROPY;
+
 pub const ENT_FILE: u8 = 0;
 pub const ENT_DIR: u8 = 1;
 pub const ENT_SYMLINK: u8 = 2;
@@ -63,6 +77,26 @@ pub const XFORM_TENSOR_BF16: u8 = 3;
 /// Lossless Ordered-BF16 Zigzag-Subtraction delta (`[hi_plane || lo_plane]`) for
 /// `.safetensors` fine-tune / RLHF weight updates (`diff` / `apply`).
 pub const XFORM_TENSOR_BF16_DELTA: u8 = 4;
+
+fn validate_chunk_xform(xform: u8) -> Result<()> {
+    match xform {
+        XFORM_RAW | XFORM_X86_BCJ | XFORM_TENSOR_BF16 => Ok(()),
+        other => bail!(
+            "unsupported chunk transform id {other} (archive requires a newer canonpack version; current: v{})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+fn validate_delta_xform(xform: u8) -> Result<()> {
+    match xform {
+        XFORM_RAW | XFORM_X86_BCJ | XFORM_ELF_CANON | XFORM_TENSOR_BF16 | XFORM_TENSOR_BF16_DELTA => Ok(()),
+        other => bail!(
+            "unsupported delta transform id {other} (archive requires a newer canonpack version; current: v{})",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
 
 pub const FILE_CHUNKS: u8 = 0;
 pub const FILE_BASE_COPY: u8 = 1;
@@ -109,11 +143,22 @@ impl Header {
         }
         let version = u32::from_le_bytes(b[4..8].try_into()?);
         if version != VERSION {
-            bail!("unsupported CPX5 version {version}");
+            bail!(
+                "unsupported CPX5 version {version} (this canonpack v{} supports format version {VERSION}; please upgrade canonpack)",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        let flags = u32::from_le_bytes(b[8..12].try_into()?);
+        let unknown_flags = flags & !KNOWN_FLAGS;
+        if unknown_flags != 0 {
+            bail!(
+                "archive uses unsupported CPX5 feature flags 0x{unknown_flags:08x} (this canonpack v{} only supports flags 0x{KNOWN_FLAGS:08x}; please upgrade canonpack)",
+                env!("CARGO_PKG_VERSION")
+            );
         }
         Ok(Self {
             version,
-            flags: u32::from_le_bytes(b[8..12].try_into()?),
+            flags,
             cdc_avg_kb: u32::from_le_bytes(b[12..16].try_into()?),
             n_blocks: u32::from_le_bytes(b[16..20].try_into()?),
             n_deltas: u32::from_le_bytes(b[20..24].try_into()?),
@@ -680,6 +725,7 @@ impl Manifest {
         let xfs = r.take(n_chunks)?;
         let mut chunks = Vec::with_capacity(n_chunks);
         for i in 0..n_chunks {
+            validate_chunk_xform(xfs[i])?;
             chunks.push(ChunkMeta {
                 blake3: hashes[i],
                 len: lens[i],
@@ -725,6 +771,7 @@ impl Manifest {
                             validate_rel_path(&base_rel)?;
                             let base_size = r.uvar()?;
                             let xform = r.u8()?;
+                            validate_delta_xform(xform)?;
                             let delta_id = r.uvar()? as u32;
                             if delta_id >= n_deltas {
                                 bail!("invalid delta id {delta_id}");
@@ -828,6 +875,7 @@ impl Manifest {
             let block_id = r.u32()?;
             let block_off = r.u32()?;
             let xform = r.u8()?;
+            validate_chunk_xform(xform)?;
             if block_id >= n_blocks {
                 bail!("chunk references invalid block {block_id}");
             }
@@ -876,6 +924,7 @@ impl Manifest {
                             validate_rel_path(&base_rel)?;
                             let base_size = r.u64()?;
                             let xform = r.u8()?;
+                            validate_delta_xform(xform)?;
                             let delta_id = r.u32()?;
                             if delta_id >= n_deltas {
                                 bail!("invalid delta id {delta_id}");
