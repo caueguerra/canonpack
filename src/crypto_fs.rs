@@ -30,9 +30,10 @@ fn system_time_from_secs(secs: i64) -> SystemTime {
     }
 }
 
-/// Set modification time on a regular file or directory path (Unix uses `utimensat` with
-/// `AT_SYMLINK_NOFOLLOW` so directories and symlinks work cleanly; non-Unix falls back to
-/// `File::set_modified` for regular files).
+/// Set modification time on a regular file, symlink, or directory path.
+/// - Unix uses `utimensat` with `AT_SYMLINK_NOFOLLOW`.
+/// - Windows opens files AND directories (via `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`)
+///   and calls `File::set_modified`, which invokes `SetFileTime` on the handle.
 pub fn set_path_mtime(path: &Path, mtime_secs: i64) -> Result<()> {
     #[cfg(unix)]
     {
@@ -51,7 +52,22 @@ pub fn set_path_mtime(path: &Path, mtime_secs: i64) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        if let Ok(f) = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            let _ = f.set_modified(system_time_from_secs(mtime_secs));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.is_file() {
