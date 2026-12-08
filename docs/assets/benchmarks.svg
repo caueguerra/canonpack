@@ -55,7 +55,7 @@
   <g transform="translate(28, 102)">
     <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
     <text x="16" y="25" class="card-title">1. Linux ELF64 — Arch llvm-libs 23.1.4 → 23.1.5</text>
-    <text x="16" y="42" class="card-sub">173 MB raw (4 stripped ELFs) · Full .cpk = 37.76 MB (-13.1% vs Arch)</text>
+    <text x="16" y="42" class="card-sub">173 MB raw (4 stripped ELFs) · Full .cpk = 37.30 MB (-14.2% vs Arch)</text>
 
     <!-- Row 1: desync -->
     <text x="16" y="69" class="label">desync v1.1.5 (raw CDC)</text>
@@ -69,20 +69,20 @@
 
     <!-- Row 3: canonpack sync -->
     <text x="16" y="147" class="label-hi">canonpack HTTP sync (6 reqs)</text>
-    <rect x="16" y="153" width="34" height="16" rx="4" fill="url(#barSync)"/>
-    <text x="58" y="165" class="val-cyan">6.11 MB  (-85.9% · 9.4× vs desync)</text>
+    <rect x="16" y="153" width="33" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="57" y="165" class="val-cyan">5.84 MB  (-86.6% · 9.8× vs desync)</text>
 
     <!-- Row 4: canonpack diff -->
     <text x="16" y="186" class="label-hi">canonpack diff -l19 (0 cache)</text>
-    <rect x="16" y="192" width="10" height="16" rx="4" fill="url(#barDiff)"/>
-    <text x="34" y="204" class="val-green">1.60 MB  (-96.3% · -l9: 2.00 MB)</text>
+    <rect x="16" y="192" width="9" height="16" rx="4" fill="url(#barDiff)"/>
+    <text x="33" y="204" class="val-green">1.33 MB  (-96.9% · -l9: 1.64 MB)</text>
   </g>
 
   <!-- ==================== CARD 2: Rust LTO cargo ==================== -->
   <g transform="translate(490, 102)">
     <rect width="442" height="210" rx="10" fill="#161d2b" stroke="#253146" stroke-width="1"/>
     <text x="16" y="25" class="card-title">2. Rust LTO / CGU Reordered — cargo 1.99.0 → 1.99.1</text>
-    <text x="16" y="42" class="card-sub">26.7 MB raw · Full .cpk = 6.41 MB (-18.8% vs zstd -19)</text>
+    <text x="16" y="42" class="card-sub">26.7 MB raw · Full .cpk = 6.31 MB (-20.0% vs zstd -19)</text>
 
     <!-- Row 1: Raw FastCDC -->
     <text x="16" y="69" class="label">Raw FastCDC 16K sync</text>
@@ -99,10 +99,10 @@
     <rect x="16" y="153" width="179" height="16" rx="4" fill="#0e7490"/>
     <text x="203" y="165" class="val">5.25 MB  (-33.5%)</text>
 
-    <!-- Row 4: OFS2 fn-order -->
-    <text x="16" y="186" class="label-hi">canonpack --fn-order (OFS2)</text>
-    <rect x="16" y="192" width="73" height="16" rx="4" fill="url(#barSync)"/>
-    <text x="97" y="204" class="val-cyan">2.13 MB  (-73.0% · 74 ms extract)</text>
+    <!-- Row 4: OFS3 fn-order -->
+    <text x="16" y="186" class="label-hi">canonpack --fn-order (OFS3)</text>
+    <rect x="16" y="192" width="71" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="95" y="204" class="val-cyan">2.09 MB  (-73.5% · 69 ms extract)</text>
   </g>
 
   <!-- ==================== CARD 3: OCI Docker Image ==================== -->
@@ -123,13 +123,13 @@
 
     <!-- Row 3: canonpack sync -->
     <text x="16" y="147" class="label-hi">canonpack single-file sync</text>
-    <rect x="16" y="153" width="58" height="16" rx="4" fill="url(#barSync)"/>
-    <text x="82" y="165" class="val-cyan">13.83 MB  (-81.9% · -58.8% vs chunked)</text>
+    <rect x="16" y="153" width="56" height="16" rx="4" fill="url(#barSync)"/>
+    <text x="80" y="165" class="val-cyan">13.40 MB  (-82.4% · -60.0% vs chunked)</text>
 
     <!-- Row 4: canonpack diff -->
     <text x="16" y="186" class="label-hi">canonpack diff -l9 (0 cache)</text>
-    <rect x="16" y="192" width="32" height="16" rx="4" fill="url(#barDiff)"/>
-    <text x="56" y="204" class="val-green">7.54 MB  (-90.1% vs tar.gz)</text>
+    <rect x="16" y="192" width="29" height="16" rx="4" fill="url(#barDiff)"/>
+    <text x="53" y="204" class="val-green">6.89 MB  (-91.0% vs tar.gz)</text>
   </g>
 
   <!-- ==================== CARD 4: AI/ML BF16 .safetensors ==================== -->
@@ -162,5 +162,5 @@
   <!-- Footer -->
   <text x="28" y="564" class="foot">Reproduce Arch benchmark in one command: </text>
   <text x="247" y="564" class="mono">python3 benchmarks/repro.py --bin ./target/release/canonpack --rtt-ms 40</text>
-  <text x="932" y="564" text-anchor="end" class="foot">canonpack v0.6.0 · 100% SHA-256 bit-exact</text>
+  <text x="932" y="564" text-anchor="end" class="foot">canonpack v0.7.0 · 100% SHA-256 bit-exact</text>
 </svg>

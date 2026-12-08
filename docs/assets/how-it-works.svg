@@ -116,7 +116,7 @@
 
     <!-- Single file layout -->
     <rect x="14" y="86" width="256" height="92" rx="7" fill="#0b0f17" stroke="#065f46"/>
-    <text x="24" y="104" class="code-green">release-v2.cpk (37.76 MB static file)</text>
+    <text x="24" y="104" class="code-green">release-v2.cpk (37.30 MB static file)</text>
     <rect x="24" y="114" width="60" height="22" rx="3" fill="#065f46"/>
     <text x="31" y="129" class="code" style="font-size:9.5px">Hdr+Sig</text>
     <rect x="88" y="114" width="172" height="22" rx="3" fill="#1e293b"/>
@@ -128,9 +128,9 @@
 
     <!-- Outcome metrics -->
     <g transform="translate(14, 196)">
-      <text x="0" y="12" class="code-green" style="font-size:10.3px">✓ 6.11 MB wire (-85.9% vs Arch)</text>
-      <text x="0" y="32" class="code-green" style="font-size:10.3px">✓ 1.23 s @ 40 ms WAN RTT</text>
-      <text x="0" y="52" class="code-green" style="font-size:10.3px">✓ Cold install: -13.1% vs tar.zst</text>
+      <text x="0" y="12" class="code-green" style="font-size:10.3px">✓ 5.84 MB wire (-86.6% vs Arch)</text>
+      <text x="0" y="32" class="code-green" style="font-size:10.3px">✓ 1.68 s @ 40 ms WAN RTT</text>
+      <text x="0" y="52" class="code-green" style="font-size:10.3px">✓ Cold install: -14.2% vs tar.zst</text>
       <text x="0" y="72" class="code-green" style="font-size:10.3px">✓ 100% BLAKE3 + SHA-256 exact</text>
       <text x="0" y="92" class="muted" style="font-size:10.2px">  + CoW reflinks · ETag · --atomic</text>
     </g>

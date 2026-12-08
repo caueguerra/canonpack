@@ -117,7 +117,7 @@ pub extern "C" fn canonpack_last_error() -> *const c_char {
     }
 }
 
-/// Return a static NUL-terminated UTF-8 version string (e.g. `"0.6.0"`).
+/// Return a static NUL-terminated UTF-8 version string (e.g. `"0.7.0"`).
 #[no_mangle]
 pub extern "C" fn canonpack_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char

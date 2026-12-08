@@ -22,7 +22,7 @@ typedef struct CanonpackSyncStats {
 /* Thread-local UTF-8 error message from the last failed call (empty string on success). */
 const char *canonpack_last_error(void);
 
-/* Static UTF-8 version string (e.g. "0.6.0"). */
+/* Static UTF-8 version string (e.g. "0.7.0"). */
 const char *canonpack_version(void);
 
 /* Pack `src_dir` into `out_cpk`. Returns 0 on success, non-zero on error.
