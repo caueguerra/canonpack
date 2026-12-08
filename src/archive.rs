@@ -1379,16 +1379,36 @@ fn open_archive_meta(src: &dyn RangeSource, pubkey_path: Option<&Path>) -> Resul
     }
     let hdr_bytes = &first[..HEADER_SIZE];
     let hdr = Header::decode(hdr_bytes)?;
-    let ext_btab_len = if hdr.is_compact_meta() { 0u64 } else { (hdr.n_blocks as u64) * 16 };
-    let meta_len = (hdr.man_comp + hdr.dtab_comp + ext_btab_len) as usize;
-    let sig_len = if hdr.is_signed() { SIG_BLOCK_LEN } else { 0 };
-    let total_meta = meta_len + sig_len;
+    // Sanity bounds on untrusted header metadata lengths before allocating/reading (prevents
+    // crafted 64-byte header OOMs on unsigned archives!).
+    const MAX_META_BYTES: u64 = 512 * 1024 * 1024;
+    let ext_btab_len = if hdr.is_compact_meta() { 0u64 } else { (hdr.n_blocks as u64).saturating_mul(16) };
+    let meta_len_u64 = hdr
+        .man_comp
+        .checked_add(hdr.dtab_comp)
+        .and_then(|v| v.checked_add(ext_btab_len))
+        .ok_or_else(|| anyhow::anyhow!("CPX5 header metadata length overflow"))?;
+    let sig_len = if hdr.is_signed() { SIG_BLOCK_LEN as u64 } else { 0 };
+    let total_meta_u64 = meta_len_u64
+        .checked_add(sig_len)
+        .ok_or_else(|| anyhow::anyhow!("CPX5 header total metadata length overflow"))?;
+    if total_meta_u64 > MAX_META_BYTES || hdr.man_raw > MAX_META_BYTES || hdr.dtab_raw > MAX_META_BYTES {
+        bail!("CPX5 header metadata length exceeds safety limit ({MAX_META_BYTES} B)");
+    }
+    if hdr.btab_off != (HEADER_SIZE as u64).saturating_add(hdr.man_comp).saturating_add(hdr.dtab_comp) {
+        bail!("CPX5 header btab_off mismatch");
+    }
+    let meta_len = meta_len_u64 as usize;
+    let total_meta = total_meta_u64 as usize;
 
-    let mut buf = Vec::with_capacity(total_meta);
     let have = (first.len() - HEADER_SIZE).min(total_meta);
+    let mut buf = Vec::with_capacity(have);
     buf.extend_from_slice(&first[HEADER_SIZE..HEADER_SIZE + have]);
     if have < total_meta {
         let rest = src.read_range((HEADER_SIZE + have) as u64, total_meta - have)?;
+        if rest.len() != total_meta - have {
+            bail!("truncated CPX5 metadata");
+        }
         buf.extend_from_slice(&rest);
     }
     let meta_bytes = &buf[..meta_len];
@@ -1749,12 +1769,15 @@ fn write_single_file(path: &Path, mode: u32, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn prepare_ddicts(manifest: &Manifest) -> Vec<zstd::dict::DecoderDictionary<'static>> {
-    manifest
-        .dicts
-        .iter()
-        .map(|d| zstd::dict::DecoderDictionary::copy(d))
-        .collect()
+fn prepare_ddicts(manifest: &Manifest) -> Result<Vec<zstd::dict::DecoderDictionary<'static>>> {
+    let mut out = Vec::with_capacity(manifest.dicts.len());
+    for d in &manifest.dicts {
+        // Validate dictionary via `RawDDict::new` (which returns `Err` instead of panicking!) before
+        // wrapping in `zstd::dict::DecoderDictionary::copy` (whose upstream wrapper panics on NULL).
+        let _validate = RawDDict::new(d)?;
+        out.push(zstd::dict::DecoderDictionary::copy(d));
+    }
+    Ok(out)
 }
 
 fn ddict_for_block<'a>(
@@ -1823,7 +1846,7 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
         }
     }
 
-    let ddicts = prepare_ddicts(&arch.manifest);
+    let ddicts = prepare_ddicts(&arch.manifest)?;
     let has_pref = arch.hdr.has_stripe_prefix();
     let short_ch = arch.hdr.has_short_chunk_hash();
     let has_split_ent = arch.hdr.has_split_entropy();
@@ -2152,6 +2175,13 @@ pub fn extract_full(arc_path: &Path, out_dir: &Path, opts: &ExtractOpts) -> Resu
                 let mut fast_dctx = zstd::zstd_safe::DCtx::create();
                 let mut split_dctx = if has_split_ent { Some(RawDCtx::new()?) } else { None };
                 for ((poff, plen), mut bis) in stripes {
+                    let poff_u = usize::try_from(poff).map_err(|_| anyhow::anyhow!("stripe pref_off overflow"))?;
+                    let dst_off_check = poff_u
+                        .checked_add(plen as usize)
+                        .ok_or_else(|| anyhow::anyhow!("stripe prefix overflow"))?;
+                    if dst_off_check > buf.len() {
+                        bail!("stripe prefix {poff_u}..{dst_off_check} exceeds entry size {}", buf.len());
+                    }
                     bis.sort_unstable();
                     if bis.len() <= 2 {
                         // Fast zero-copy direct-into-`buf` path for 1-block split-entropy chunks!
@@ -2771,7 +2801,7 @@ pub fn sync_from_source(
         blocks_to_fetch: fetched_blocks,
         bytes_to_fetch,
     });
-    let ddicts = prepare_ddicts(&arch.manifest);
+    let ddicts = prepare_ddicts(&arch.manifest)?;
     let has_pref = arch.hdr.has_stripe_prefix();
     let spans = coalesce_ranges(
         &needed_list,
@@ -4014,7 +4044,7 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
         block_chunks[cm.block_id as usize].push(cid);
     }
 
-    let ddicts = prepare_ddicts(&arch.manifest);
+    let ddicts = prepare_ddicts(&arch.manifest)?;
     let short_ch = arch.hdr.has_short_chunk_hash();
     if !arch.hdr.has_stripe_prefix() {
         (0..arch.blocks.len()).into_par_iter().try_for_each(|bi| -> Result<()> {
@@ -4106,7 +4136,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                 for &cid in &block_chunks[bi] {
                     let cm = &arch.manifest.chunks[cid];
                     let s = cm.block_off as usize;
-                    let slice = &mut raw[s..s + cm.len as usize];
+                    let e = s.checked_add(cm.len as usize).ok_or_else(|| anyhow::anyhow!("chunk slice overflow"))?;
+                    if e > raw.len() {
+                        bail!("chunk {cid} bounds {s}..{e} exceed block raw_size {}", raw.len());
+                    }
+                    let slice = &mut raw[s..e];
                     apply_chunk_xform(slice, cm.xform, false);
                     if !chunk_hash_matches(blake3::hash(slice).as_bytes(), &cm.blake3, short_ch) {
                         bail!("chunk {cid} BLAKE3 mismatch");
@@ -4123,7 +4157,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                     let sl = &raw[s..s + cm.len as usize];
                     for &(ei, eoff) in places {
                         if let Some(buf) = entry_bufs.get_mut(&ei) {
-                            buf[eoff..eoff + sl.len()].copy_from_slice(sl);
+                            let end = eoff.checked_add(sl.len()).ok_or_else(|| anyhow::anyhow!("verify write overflow"))?;
+                            if end > buf.len() {
+                                bail!("verify chunk {cid} write {eoff}..{end} exceeds entry size {}", buf.len());
+                            }
+                            buf[eoff..end].copy_from_slice(sl);
                         }
                     }
                 }
@@ -4133,6 +4171,8 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
         stripes.sort_by_key(|&((ei, po, pl), _)| (ei, po, pl));
         let mut split_dctx = if has_split_ent { Some(RawDCtx::new()?) } else { None };
         for ((ei, po, pl), bis) in stripes {
+            let po_u = usize::try_from(po).map_err(|_| anyhow::anyhow!("stripe pref_off overflow"))?;
+            let dst_off = po_u.checked_add(pl as usize).ok_or_else(|| anyhow::anyhow!("stripe dst_off overflow"))?;
             if has_split_ent && bis.len() == 1 {
                 let bi = bis[0];
                 let did = if bi < arch.manifest.block_dicts.len() {
@@ -4143,12 +4183,12 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                 if did > 0 {
                     let blk = arch.blocks[bi];
                     let comp = src.read_range(blk.file_off, blk.comp_size as usize)?;
-                    let dst_off = (po as usize) + (pl as usize);
                     let buf = entry_bufs.get_mut(&ei).context("missing verify entry_buf")?;
-                    if !is_std_zstd_frame(&comp) && dst_off + (blk.raw_size as usize) <= buf.len() {
+                    let dst_end = dst_off.saturating_add(blk.raw_size as usize);
+                    if !is_std_zstd_frame(&comp) && dst_end <= buf.len() {
                         let rdict = raw_ddicts.get(did - 1).context("split-entropy dict id out of bounds")?;
                         let (left, right) = buf.split_at_mut(dst_off);
-                        let pref = &left[po as usize..dst_off];
+                        let pref = &left[po_u..dst_off];
                         let dst = &mut right[..blk.raw_size as usize];
                         unsafe {
                             decompress_split_entropy_block_contiguous(
@@ -4162,7 +4202,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                         for &cid in &block_chunks[bi] {
                             let cm = &arch.manifest.chunks[cid];
                             let s = cm.block_off as usize;
-                            let slice = &mut dst[s..s + cm.len as usize];
+                            let e = s.checked_add(cm.len as usize).ok_or_else(|| anyhow::anyhow!("chunk slice overflow"))?;
+                            if e > dst.len() {
+                                bail!("stripe chunk {cid} bounds {s}..{e} exceed block raw_size {}", dst.len());
+                            }
+                            let slice = &mut dst[s..e];
                             apply_chunk_xform(slice, cm.xform, false);
                             if !chunk_hash_matches(blake3::hash(slice).as_bytes(), &cm.blake3, short_ch) {
                                 bail!("stripe chunk {cid} BLAKE3 mismatch");
@@ -4176,7 +4220,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                                 for &(e2, eoff) in places {
                                     if e2 != ei || eoff != dst_off + s {
                                         if let Some(b2) = entry_bufs.get_mut(&e2) {
-                                            b2[eoff..eoff + sl.len()].copy_from_slice(&sl);
+                                            let end = eoff.checked_add(sl.len()).ok_or_else(|| anyhow::anyhow!("verify write overflow"))?;
+                                            if end > b2.len() {
+                                                bail!("verify chunk {cid} write {eoff}..{end} exceeds entry size {}", b2.len());
+                                            }
+                                            b2[eoff..end].copy_from_slice(&sl);
                                         }
                                     }
                                 }
@@ -4186,7 +4234,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                     }
                 }
             }
-            let pref = entry_bufs[&ei][po as usize..po as usize + pl as usize].to_vec();
+            let pref_buf = entry_bufs.get(&ei).context("missing verify prefix entry_buf")?;
+            if dst_off > pref_buf.len() {
+                bail!("verify stripe prefix {po_u}..{dst_off} exceeds entry size {}", pref_buf.len());
+            }
+            let pref = pref_buf[po_u..dst_off].to_vec();
             let decoded: Vec<(usize, Vec<u8>)> = bis
                 .par_iter()
                 .map(|&bi| -> Result<(usize, Vec<u8>)> {
@@ -4196,7 +4248,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                     for &cid in &block_chunks[bi] {
                         let cm = &arch.manifest.chunks[cid];
                         let s = cm.block_off as usize;
-                        let slice = &mut raw[s..s + cm.len as usize];
+                        let e = s.checked_add(cm.len as usize).ok_or_else(|| anyhow::anyhow!("chunk slice overflow"))?;
+                        if e > raw.len() {
+                            bail!("stripe chunk {cid} bounds {s}..{e} exceed block raw_size {}", raw.len());
+                        }
+                        let slice = &mut raw[s..e];
                         apply_chunk_xform(slice, cm.xform, false);
                         if !chunk_hash_matches(blake3::hash(slice).as_bytes(), &cm.blake3, short_ch) {
                             bail!("stripe chunk {cid} BLAKE3 mismatch");
@@ -4213,7 +4269,11 @@ pub fn verify_archive(arc_path: &Path, pubkey: Option<&Path>) -> Result<String> 
                         let sl = &raw[s..s + cm.len as usize];
                         for &(e2, eoff) in places {
                             if let Some(buf) = entry_bufs.get_mut(&e2) {
-                                buf[eoff..eoff + sl.len()].copy_from_slice(sl);
+                                let end = eoff.checked_add(sl.len()).ok_or_else(|| anyhow::anyhow!("verify write overflow"))?;
+                                if end > buf.len() {
+                                    bail!("verify chunk {cid} write {eoff}..{end} exceeds entry size {}", buf.len());
+                                }
+                                buf[eoff..end].copy_from_slice(sl);
                             }
                         }
                     }

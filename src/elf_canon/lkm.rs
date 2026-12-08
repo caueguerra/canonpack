@@ -974,6 +974,9 @@ fn restore_pe_unwind_in_place(
     let n_chain = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
     let n_eh = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
     let mut pos = 8usize;
+    if n_chain > payload.len().saturating_sub(pos) {
+        bail!("LKM1 PE_UNWIND n_chain {n_chain} exceeds payload");
+    }
     let mut chain_diffs = Vec::with_capacity(n_chain);
     for _ in 0..n_chain {
         chain_diffs.push(unzz32(read_uleb64(payload, &mut pos)? as u32));
@@ -2691,6 +2694,9 @@ pub(super) fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> 
             }
             let mut p = 0usize;
             let n_add = read_uleb64(payload, &mut p)? as usize;
+            if n_add > payload.len().saturating_sub(p) {
+                bail!("LKM1 FUNC_STARTS n_add {n_add} exceeds payload");
+            }
             let mut add = Vec::with_capacity(n_add);
             let mut pv = 0u64;
             for _ in 0..n_add {
@@ -2698,6 +2704,9 @@ pub(super) fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> 
                 add.push(pv);
             }
             let n_rem = read_uleb64(payload, &mut p)? as usize;
+            if n_rem > payload.len().saturating_sub(p) {
+                bail!("LKM1 FUNC_STARTS n_rem {n_rem} exceeds payload");
+            }
             let mut rem = Vec::with_capacity(n_rem);
             pv = 0;
             for _ in 0..n_rem {
@@ -2793,6 +2802,9 @@ pub(super) fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> 
             }
             let mut p = 0usize;
             let n_add = read_uleb64(payload, &mut p)? as usize;
+            if n_add > payload.len().saturating_sub(p) {
+                bail!("LKM1 PE_RELOC n_add {n_add} exceeds payload");
+            }
             let mut add = Vec::with_capacity(n_add);
             let mut pv = 0u32;
             for _ in 0..n_add {
@@ -2800,6 +2812,9 @@ pub(super) fn apply_lkm_restore(body: &mut [u8], tr: &[u8], post_core: bool) -> 
                 add.push(pv);
             }
             let n_rem = read_uleb64(payload, &mut p)? as usize;
+            if n_rem > payload.len().saturating_sub(p) {
+                bail!("LKM1 PE_RELOC n_rem {n_rem} exceeds payload");
+            }
             let mut rem = Vec::with_capacity(n_rem);
             pv = 0;
             for _ in 0..n_rem {

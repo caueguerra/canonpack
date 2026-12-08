@@ -346,6 +346,9 @@ pub(super) fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u
         }
 
         let mut p = 36usize;
+        if n_uniq > tr.len().saturating_sub(p) {
+            bail!("OFS n_uniq {n_uniq} exceeds trailer length");
+        }
         let mut uniq_spans: Vec<(usize, usize)> = Vec::with_capacity(n_uniq);
         let mut u_off = 0usize;
         for _ in 0..n_uniq {
@@ -369,10 +372,16 @@ pub(super) fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u
         let perm_slice = &tr[p..p + perm_bytes];
         p += perm_bytes;
 
+        if n_funcs.saturating_add(1) > tr.len().saturating_sub(p) {
+            bail!("OFS n_funcs {n_funcs} exceeds remaining trailer");
+        }
         let mut gap_lens: Vec<usize> = Vec::with_capacity(n_funcs + 1);
         let cc_bm: &[u8];
         if ver_ofs == 3 {
             let g0 = read_uvar(tr, &mut p)? as usize;
+            if g0 > tx_sz {
+                bail!("OFS3 initial gap overflow");
+            }
             gap_lens.push(g0);
             let mut pos_acc = g0;
             for fi in 0..n_funcs {
@@ -380,22 +389,34 @@ pub(super) fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u
                 if uid >= n_uniq {
                     bail!("OFS3 function index {uid} out of bounds");
                 }
-                pos_acc += uniq_spans[uid].1;
-                let pred_g = ((pos_acc + 15) & !15) - pos_acc;
+                pos_acc = pos_acc
+                    .checked_add(uniq_spans[uid].1)
+                    .ok_or_else(|| anyhow::anyhow!("OFS3 pos_acc overflow"))?;
+                let pred_g = ((pos_acc.saturating_add(15)) & !15).saturating_sub(pos_acc);
                 let err = unzz32(read_uvar(tr, &mut p)?);
-                let ag = (pred_g as i64 + err as i64) as usize;
+                let ag_i64 = (pred_g as i64).checked_add(err as i64).unwrap_or(-1);
+                if ag_i64 < 0 || (ag_i64 as usize) > tx_sz {
+                    bail!("OFS3 invalid gap length {ag_i64}");
+                }
+                let ag = ag_i64 as usize;
                 gap_lens.push(ag);
-                pos_acc += ag;
+                pos_acc = pos_acc
+                    .checked_add(ag)
+                    .ok_or_else(|| anyhow::anyhow!("OFS3 pos_acc overflow"))?;
             }
             let bm_len = (n_funcs + 1).div_ceil(8);
-            if p + bm_len > tr.len() {
+            if p.checked_add(bm_len).map(|e| e > tr.len()).unwrap_or(true) {
                 bail!("OFS3 truncated 0xCC bitmap");
             }
             cc_bm = &tr[p..p + bm_len];
             p += bm_len;
         } else {
             for _ in 0..=n_funcs {
-                gap_lens.push(read_uvar(tr, &mut p)? as usize);
+                let gl = read_uvar(tr, &mut p)? as usize;
+                if gl > tx_sz {
+                    bail!("OFS gap length overflow");
+                }
+                gap_lens.push(gl);
             }
             cc_bm = &[];
         }
@@ -407,13 +428,13 @@ pub(super) fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u
         let mut g_pos = 0usize;
         for fi in 0..n_funcs {
             let gl = gap_lens[fi];
-            if out_pos + gl > tx_sz {
+            if out_pos.checked_add(gl).map(|e| e > tx_sz).unwrap_or(true) {
                 bail!("OFS gap overflow at function {fi}");
             }
             if ver_ofs == 3 && ((cc_bm[fi >> 3] >> (fi & 7)) & 1) != 0 {
                 dst[out_pos..out_pos + gl].fill(0xCC);
             } else {
-                if g_pos + gl > gap_bytes.len() {
+                if g_pos.checked_add(gl).map(|e| e > gap_bytes.len()).unwrap_or(true) {
                     bail!("OFS gap underrun at function {fi}");
                 }
                 dst[out_pos..out_pos + gl].copy_from_slice(&gap_bytes[g_pos..g_pos + gl]);
@@ -430,20 +451,20 @@ pub(super) fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u
                 bail!("OFS function index {uid} out of bounds");
             }
             let (so, sl) = uniq_spans[uid];
-            if out_pos + sl > tx_sz {
+            if out_pos.checked_add(sl).map(|e| e > tx_sz).unwrap_or(true) {
                 bail!("OFS reconstructed section overflow");
             }
             dst[out_pos..out_pos + sl].copy_from_slice(&sorted_copy[so..so + sl]);
             out_pos += sl;
         }
         let tail_gl = gap_lens[n_funcs];
-        if out_pos + tail_gl != tx_sz {
+        if out_pos.checked_add(tail_gl) != Some(tx_sz) {
             bail!("OFS tail length mismatch (out={out_pos}+{tail_gl} vs {tx_sz})");
         }
         if ver_ofs == 3 && ((cc_bm[n_funcs >> 3] >> (n_funcs & 7)) & 1) != 0 {
             dst[out_pos..out_pos + tail_gl].fill(0xCC);
         } else {
-            if g_pos + tail_gl != gap_bytes.len() {
+            if g_pos.checked_add(tail_gl) != Some(gap_bytes.len()) {
                 bail!("OFS tail gap bytes mismatch");
             }
             dst[out_pos..out_pos + tail_gl].copy_from_slice(&gap_bytes[g_pos..g_pos + tail_gl]);

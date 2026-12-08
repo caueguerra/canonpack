@@ -1637,6 +1637,25 @@ fn security_and_malformed_input_rejection() {
     }
     assert!(Manifest::decode(&[0xFF; 12], 1, 0, false, false, false).is_err());
 
+    // Crafted OOM-bomb manifests & headers (huge varint/u32 counts or huge man_comp/man_raw) must
+    // return Err cleanly without allocating gigabytes or panicking!
+    {
+        let mut oom_man = vec![0u8; 48];
+        oom_man[36..48].fill(0xFF); // huge u32 / varint counts right after root_mode + base_fp
+        assert!(Manifest::decode(&oom_man, 1, 0, false, false, false).is_err());
+        assert!(Manifest::decode_compact(&oom_man, 1, 0, false, false, false, true).is_err());
+        assert!(Manifest::decode_compact_v2(&oom_man, 1, 0, false, false, false, true).is_err());
+
+        let mut oom_cpk = vec![0u8; 128];
+        oom_cpk[0..4].copy_from_slice(b"CPX5");
+        oom_cpk[4..8].copy_from_slice(&5u32.to_le_bytes());
+        oom_cpk[24..32].copy_from_slice(&(u64::MAX / 2).to_le_bytes()); // man_raw
+        oom_cpk[32..40].copy_from_slice(&(u64::MAX / 2).to_le_bytes()); // man_comp
+        let oom_path = td.join("oom_hdr.cpk");
+        fs::write(&oom_path, &oom_cpk).unwrap();
+        assert!(verify(&oom_path, None).is_err());
+    }
+
     // Malformed ELF / Mach-O / PE / sideband inputs must return None/Err without panicking
     let mut dummy_body = vec![0x90u8; 4096];
     for magic in [

@@ -332,8 +332,32 @@ impl<'a> Reader<'a> {
     fn new(b: &'a [u8]) -> Self {
         Self { b, pos: 0 }
     }
+    #[inline]
+    fn rem(&self) -> usize {
+        self.b.len().saturating_sub(self.pos)
+    }
+    /// Validate that `count` items each requiring at least `min_bytes_per_item` can possibly fit
+    /// in the remaining input before allocating a `Vec` (prevents untrusted varint/u32 OOMs!).
+    fn check_count(&self, count: u64, min_bytes_per_item: usize, label: &str) -> Result<usize> {
+        let c = usize::try_from(count).map_err(|_| anyhow::anyhow!("{label} count overflow"))?;
+        let need = c
+            .checked_mul(min_bytes_per_item)
+            .ok_or_else(|| anyhow::anyhow!("{label} size overflow"))?;
+        if need > self.rem() {
+            bail!("truncated {label}: count {c} exceeds remaining {} bytes", self.rem());
+        }
+        Ok(c)
+    }
+    fn uvar_count(&mut self, min_bytes_per_item: usize, label: &str) -> Result<usize> {
+        let v = self.uvar()?;
+        self.check_count(v, min_bytes_per_item, label)
+    }
+    fn u32_count(&mut self, min_bytes_per_item: usize, label: &str) -> Result<usize> {
+        let v = self.u32()? as u64;
+        self.check_count(v, min_bytes_per_item, label)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.b.len() {
+        if self.pos.checked_add(n).map(|e| e > self.b.len()).unwrap_or(true) {
             bail!("truncated binary structure");
         }
         let s = &self.b[self.pos..self.pos + n];
@@ -410,12 +434,12 @@ fn push_delta_u32_vec(out: &mut Vec<u8>, ids: &[u32]) {
 }
 
 fn read_delta_u32_vec(r: &mut Reader<'_>, max_id: usize) -> Result<Vec<u32>> {
-    let n = r.uvar()? as usize;
+    let n = r.uvar_count(1, "delta_u32_vec")?;
     let mut out = Vec::with_capacity(n);
     let mut prev: i64 = -1;
     for _ in 0..n {
         let d = unzigzag_i64(r.uvar()?);
-        let cur = prev + 1 + d;
+        let cur = prev.wrapping_add(1).wrapping_add(d);
         if cur < 0 || (cur as usize) >= max_id {
             bail!("invalid compact chunk id {cur}");
         }
@@ -923,7 +947,7 @@ impl Manifest {
         let comp_u32 = (sub_flags & 2) != 0;
 
         // 1. Embedded block table
-        let nb = r.uvar()? as usize;
+        let nb = r.uvar_count(if comp_u32 { 4 } else { 1 }, "compact v2 block table")?;
         if nb != n_blocks as usize {
             bail!("compact v2 block table count {nb} != n_blocks {n_blocks}");
         }
@@ -935,7 +959,7 @@ impl Manifest {
         }
         let mut comp_sizes = Vec::with_capacity(nb);
         if comp_u32 {
-            let bp = r.take(nb * 4)?;
+            let bp = r.take(nb.checked_mul(4).ok_or_else(|| anyhow::anyhow!("block table overflow"))?)?;
             for i in 0..nb {
                 comp_sizes.push(u32::from_le_bytes([bp[i], bp[nb + i], bp[2 * nb + i], bp[3 * nb + i]]) as u64);
             }
@@ -945,8 +969,9 @@ impl Manifest {
             }
         }
 
-        // 2. Columnar ChunkMeta
-        let n_chunks = r.uvar()? as usize;
+        // 2. Columnar ChunkMeta (each chunk needs >= 16/32B hash + 4B len + 1B bid + 1B xform!)
+        let min_ch_b = if short_chunk_hash { 22 } else { 38 };
+        let n_chunks = r.uvar_count(min_ch_b, "compact v2 chunks")?;
         let mut hashes = Vec::with_capacity(n_chunks);
         if short_chunk_hash {
             for _ in 0..n_chunks {
@@ -961,7 +986,7 @@ impl Manifest {
         }
         let mut lens = Vec::with_capacity(n_chunks);
         {
-            let bp = r.take(n_chunks * 4)?;
+            let bp = r.take(n_chunks.checked_mul(4).ok_or_else(|| anyhow::anyhow!("chunk len overflow"))?)?;
             for i in 0..n_chunks {
                 lens.push(u32::from_le_bytes([bp[i], bp[n_chunks + i], bp[2 * n_chunks + i], bp[3 * n_chunks + i]]));
             }
@@ -969,7 +994,7 @@ impl Manifest {
         let mut bids = Vec::with_capacity(n_chunks);
         let mut prev_bid: i64 = -1;
         for _ in 0..n_chunks {
-            let cur = prev_bid + 1 + unzigzag_i64(r.uvar()?);
+            let cur = prev_bid.wrapping_add(1).wrapping_add(unzigzag_i64(r.uvar()?));
             if cur < 0 || (cur as u32) >= n_blocks {
                 bail!("compact v2 chunk references invalid block {cur}");
             }
@@ -1002,8 +1027,8 @@ impl Manifest {
         }
         let block_sizes: Vec<(u64, u64)> = raw_sizes.into_iter().zip(comp_sizes).collect();
 
-        // 3. Entries
-        let n_entries = r.uvar()? as usize;
+        // 3. Entries (each entry requires at least 6 bytes: kind + mode + 4B rel len)
+        let n_entries = r.uvar_count(6, "compact v2 entries")?;
         let mut entries = Vec::with_capacity(n_entries);
         for _ in 0..n_entries {
             let kind = r.u8()?;
@@ -1063,13 +1088,13 @@ impl Manifest {
         let mut dicts = Vec::new();
         let mut block_dicts = Vec::new();
         if has_dicts {
-            let nd = r.uvar()? as usize;
+            let nd = r.uvar_count(1, "compact v2 dicts")?;
             dicts.reserve(nd);
             for _ in 0..nd {
-                let dlen = r.uvar()? as usize;
+                let dlen = r.uvar_count(1, "compact v2 dict bytes")?;
                 dicts.push(r.take(dlen)?.to_vec());
             }
-            let nbd = r.uvar()? as usize;
+            let nbd = r.uvar_count(1, "compact v2 block_dicts")?;
             if nbd != n_blocks as usize {
                 bail!("block_dicts length {nbd} != n_blocks {n_blocks}");
             }
@@ -1084,7 +1109,7 @@ impl Manifest {
         // 5. Optional predictive recurrence `block_prefixes`
         let mut block_prefixes = Vec::new();
         if has_stripe_prefix {
-            let n_runs = r.uvar()? as usize;
+            let n_runs = r.uvar_count(1, "compact v2 prefix runs")?;
             block_prefixes.reserve(nb);
             for _ in 0..n_runs {
                 let hdr_v = r.uvar()?;
@@ -1144,7 +1169,7 @@ impl Manifest {
         let base_fp = r.hash32()?;
 
         // 1. Embedded block table
-        let nb = r.uvar()? as usize;
+        let nb = r.uvar_count(2, "compact block table")?;
         if nb != n_blocks as usize {
             bail!("compact block table count {nb} != n_blocks {n_blocks}");
         }
@@ -1159,7 +1184,8 @@ impl Manifest {
         }
 
         // 2. Columnar ChunkMeta
-        let n_chunks = r.uvar()? as usize;
+        let min_ch_b = if short_chunk_hash { 20 } else { 36 };
+        let n_chunks = r.uvar_count(min_ch_b, "compact chunks")?;
         let mut hashes = Vec::with_capacity(n_chunks);
         if short_chunk_hash {
             for _ in 0..n_chunks {
@@ -1179,7 +1205,7 @@ impl Manifest {
         let mut bids = Vec::with_capacity(n_chunks);
         let mut prev_bid: i64 = -1;
         for _ in 0..n_chunks {
-            let cur = prev_bid + 1 + unzigzag_i64(r.uvar()?);
+            let cur = prev_bid.wrapping_add(1).wrapping_add(unzigzag_i64(r.uvar()?));
             if cur < 0 || (cur as u32) >= n_blocks {
                 bail!("compact chunk references invalid block {cur}");
             }
@@ -1204,7 +1230,7 @@ impl Manifest {
         }
 
         // 3. Entries
-        let n_entries = r.uvar()? as usize;
+        let n_entries = r.uvar_count(6, "compact entries")?;
         let mut entries = Vec::with_capacity(n_entries);
         for _ in 0..n_entries {
             let kind = r.u8()?;
@@ -1264,13 +1290,13 @@ impl Manifest {
         let mut dicts = Vec::new();
         let mut block_dicts = Vec::new();
         if has_dicts {
-            let nd = r.uvar()? as usize;
+            let nd = r.uvar_count(1, "compact dicts")?;
             dicts.reserve(nd);
             for _ in 0..nd {
-                let dlen = r.uvar()? as usize;
+                let dlen = r.uvar_count(1, "compact dict bytes")?;
                 dicts.push(r.take(dlen)?.to_vec());
             }
-            let nbd = r.uvar()? as usize;
+            let nbd = r.uvar_count(1, "compact block_dicts")?;
             if nbd != n_blocks as usize {
                 bail!("block_dicts length {nbd} != n_blocks {n_blocks}");
             }
@@ -1285,7 +1311,7 @@ impl Manifest {
         // 5. Optional RLE block_prefixes
         let mut block_prefixes = Vec::new();
         if has_stripe_prefix {
-            let n_runs = r.uvar()? as usize;
+            let n_runs = r.uvar_count(2, "compact prefix runs")?;
             block_prefixes.reserve(n_blocks as usize);
             let mut prev_off: i64 = 0;
             for _ in 0..n_runs {
@@ -1298,7 +1324,7 @@ impl Manifest {
                     if (ei as usize) >= entries.len() {
                         bail!("invalid compact block prefix entry_idx {ei}");
                     }
-                    let cur = prev_off + unzigzag_i64(r.uvar()?);
+                    let cur = prev_off.wrapping_add(unzigzag_i64(r.uvar()?));
                     if cur < 0 {
                         bail!("negative compact block prefix offset");
                     }
@@ -1335,7 +1361,7 @@ impl Manifest {
         let mut r = Reader::new(data);
         let root_mode = r.u32()?;
         let base_fp = r.hash32()?;
-        let n_chunks = r.u32()? as usize;
+        let n_chunks = r.u32_count(45, "manifest chunks")?;
         let mut chunks = Vec::with_capacity(n_chunks);
         for _ in 0..n_chunks {
             let blake3 = r.hash32()?;
@@ -1349,7 +1375,7 @@ impl Manifest {
             }
             chunks.push(ChunkMeta { blake3, len, block_id, block_off, xform });
         }
-        let n_entries = r.u32()? as usize;
+        let n_entries = r.u32_count(9, "manifest entries")?;
         let mut entries = Vec::with_capacity(n_entries);
         for _ in 0..n_entries {
             let kind = r.u8()?;
@@ -1365,7 +1391,7 @@ impl Manifest {
                     let blake3 = r.hash32()?;
                     match fkind {
                         FILE_CHUNKS => {
-                            let nc = r.u32()? as usize;
+                            let nc = r.u32_count(4, "file chunk_ids")?;
                             let mut chunk_ids = Vec::with_capacity(nc);
                             for _ in 0..nc {
                                 let cid = r.u32()?;
@@ -1400,7 +1426,7 @@ impl Manifest {
                             EntryBody::FileChunkDelta { size, blake3, base_rel, base_size, xform, delta_id }
                         }
                         FILE_CANON_ELF => {
-                            let nc = r.u32()? as usize;
+                            let nc = r.u32_count(4, "canon chunk_ids")?;
                             let mut chunk_ids = Vec::with_capacity(nc);
                             for _ in 0..nc {
                                 let cid = r.u32()?;
@@ -1410,7 +1436,7 @@ impl Manifest {
                                 chunk_ids.push(cid);
                             }
                             let sideband_size = r.u64()?;
-                            let nsb = r.u32()? as usize;
+                            let nsb = r.u32_count(4, "sideband chunk_ids")?;
                             let mut sideband_chunk_ids = Vec::with_capacity(nsb);
                             for _ in 0..nsb {
                                 let cid = r.u32()?;
@@ -1431,13 +1457,13 @@ impl Manifest {
         let mut dicts = Vec::new();
         let mut block_dicts = Vec::new();
         if has_dicts {
-            let nd = r.u32()? as usize;
+            let nd = r.u32_count(4, "manifest dicts")?;
             dicts.reserve(nd);
             for _ in 0..nd {
-                let dlen = r.u32()? as usize;
+                let dlen = r.u32_count(1, "manifest dict bytes")?;
                 dicts.push(r.take(dlen)?.to_vec());
             }
-            let nbd = r.u32()? as usize;
+            let nbd = r.u32_count(1, "manifest block_dicts")?;
             if nbd != n_blocks as usize {
                 bail!("block_dicts length {nbd} != n_blocks {n_blocks}");
             }
@@ -1450,7 +1476,7 @@ impl Manifest {
         }
         let mut block_prefixes = Vec::new();
         if has_stripe_prefix {
-            let nbp = r.u32()? as usize;
+            let nbp = r.u32_count(16, "manifest block_prefixes")?;
             if nbp != n_blocks as usize {
                 bail!("block_prefixes length {nbp} != n_blocks {n_blocks}");
             }
@@ -1484,24 +1510,26 @@ pub fn encode_delta_table(deltas: &[DeltaEntry]) -> Vec<u8> {
 
 pub fn decode_delta_table(data: &[u8], n_deltas: u32, mut data_off: u64) -> Result<Vec<DeltaEntry>> {
     let mut r = Reader::new(data);
-    let mut out = Vec::with_capacity(n_deltas as usize);
-    for _ in 0..n_deltas {
+    let nd = r.check_count(n_deltas as u64, 12, "delta table")?;
+    let mut out = Vec::with_capacity(nd);
+    for _ in 0..nd {
         let n_chunks = r.u32()?;
         let payload_len = r.u64()?;
-        let mut chunk_raw = Vec::with_capacity(n_chunks as usize);
-        let mut chunk_comp = Vec::with_capacity(n_chunks as usize);
+        let nc = r.check_count(n_chunks as u64, 8, "delta chunks")?;
+        let mut chunk_raw = Vec::with_capacity(nc);
+        let mut chunk_comp = Vec::with_capacity(nc);
         let mut sum = 0u64;
-        for _ in 0..n_chunks {
+        for _ in 0..nc {
             chunk_raw.push(r.u32()?);
             let cp = r.u32()?;
-            sum += cp as u64;
+            sum = sum.saturating_add(cp as u64);
             chunk_comp.push(cp);
         }
         if sum != payload_len {
             bail!("delta table chunk sum mismatch");
         }
         out.push(DeltaEntry { n_chunks, payload_len, file_off: data_off, chunk_raw, chunk_comp });
-        data_off += payload_len;
+        data_off = data_off.saturating_add(payload_len);
     }
     Ok(out)
 }

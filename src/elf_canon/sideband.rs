@@ -195,10 +195,14 @@ pub(super) fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Re
     }
     let mode = buf[*pos];
     *pos += 1;
+    let rem = buf.len().saturating_sub(*pos);
+    if n > rem {
+        bail!("hot u32 stream count {n} exceeds remaining {rem} bytes");
+    }
     let mut out = Vec::with_capacity(n);
     if mode == 0 {
         let need = n.checked_mul(4).ok_or_else(|| anyhow::anyhow!("hot u32 overflow"))?;
-        if *pos + need > buf.len() {
+        if pos.checked_add(need).map(|e| e > buf.len()).unwrap_or(true) {
             bail!("truncated raw u32 stream");
         }
         for i in 0..n {
@@ -211,10 +215,16 @@ pub(super) fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Re
     if mode != 1 && mode != 2 {
         bail!("unknown hot u32 stream mode {mode}");
     }
-    let n_top = read_uleb64(buf, pos)? as usize;
-    let n_rest = read_uleb64(buf, pos)? as usize;
-    if n_top > 127 {
-        bail!("invalid n_top {n_top}");
+    let n_top_u64 = read_uleb64(buf, pos)?;
+    let n_rest_u64 = read_uleb64(buf, pos)?;
+    if n_top_u64 > 127 {
+        bail!("invalid n_top {n_top_u64}");
+    }
+    let n_top = n_top_u64 as usize;
+    let rem2 = buf.len().saturating_sub(*pos);
+    let n_rest = usize::try_from(n_rest_u64).map_err(|_| anyhow::anyhow!("hot u32 n_rest overflow"))?;
+    if n_top.saturating_add(n_rest) > rem2 {
+        bail!("hot u32 table counts ({n_top}+{n_rest}) exceed remaining {rem2} bytes");
     }
     let mut top = Vec::with_capacity(n_top);
     let mut pv = 0u32;
@@ -257,7 +267,8 @@ pub(super) fn decode_hot_u32_stream(buf: &[u8], pos: &mut usize, n: usize) -> Re
     } else {
         let sel_bytes = n_cold.div_ceil(4);
         let planes_bytes = n_cold.checked_mul(4).ok_or_else(|| anyhow::anyhow!("hot u32 cold overflow"))?;
-        if *pos + sel_bytes + planes_bytes > buf.len() {
+        let need = sel_bytes.checked_add(planes_bytes).ok_or_else(|| anyhow::anyhow!("hot u32 cold overflow"))?;
+        if pos.checked_add(need).map(|e| e > buf.len()).unwrap_or(true) {
             bail!("truncated hot u32 mode-2 cold payload");
         }
         let sel = &buf[*pos..*pos + sel_bytes];
