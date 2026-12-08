@@ -152,7 +152,7 @@ canonpack -t4 --pubkey release.pub --reflink --atomic apply ./old-dir ./update.c
 
 - **GitHub Action (`action.yml`):** Dual-publish `.cpk` alongside existing `.tar.gz`/`.zip` releases:
   ```yaml
-  - uses: caueguerra/canonpack@v0.7.1
+  - uses: caueguerra/canonpack@v0.7.2
     with:
       mode: import          # or "pack" for a directory
       source: dist/myapp-v2.tar.gz
