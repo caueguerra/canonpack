@@ -18,8 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install tools (libarchive-tools, zstd, python3)
-        run: sudo apt-get update && sudo apt-get install -y libarchive-tools zstd
+      - name: Install tools (libarchive-tools, zstd, xz-utils, zchunk, python3)
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools zstd xz-utils zchunk
       - name: Build release binary
         run: cargo build --release --locked
       - name: Run benchmarks/repro.py on bare-metal Linux x86-64

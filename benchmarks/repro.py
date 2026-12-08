@@ -62,6 +62,24 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_HEAD(self):
+        if self.rtt_s > 0.0:
+            time.sleep(self.rtt_s)
+        rel = self.path.lstrip("/")
+        fp = (self.root_dir / rel).resolve()
+        if not fp.is_file() or not str(fp).startswith(str(self.root_dir.resolve())):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        size = fp.stat().st_size
+        self.send_response(200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with self.lock:
+            self.stats["reqs"] += 1
+
     def do_GET(self):
         if self.rtt_s > 0.0:
             time.sleep(self.rtt_s)
@@ -241,6 +259,10 @@ def main():
 
     binp = args.bin.resolve()
     desync_bin = args.desync.resolve() if args.desync else (Path(shutil.which("desync")) if shutil.which("desync") else None)
+    zck_bin = Path(shutil.which("zck")) if shutil.which("zck") else None
+    zckdl_bin = Path(shutil.which("zckdl")) if shutil.which("zckdl") else None
+    unzck_bin = Path(shutil.which("unzck")) if shutil.which("unzck") else None
+    has_zchunk = bool(zck_bin and zckdl_bin and unzck_bin)
     bsdtar = find_bsdtar()
     cache_dir = args.cache_dir.resolve() if args.cache_dir else None
     if cache_dir:
@@ -287,7 +309,13 @@ def main():
         target_arcs = {}
         full_baselines = {}
         desync_stores = {}
+        zck_files = {}
         xz_bin = shutil.which("xz")
+        if has_zchunk:
+            for pkg_key in sorted(ARCH_PACKAGES.keys()):
+                zck_p = serve / f"{pkg_key}.tar.zck"
+                run_m([zck_bin, "-o", zck_p, t / f"{pkg_key}.tar"], t)
+                zck_files[pkg_key] = zck_p
         for target_key in sorted({tr[2] for tr in TRANSITIONS}):
             arc = serve / f"{target_key}_dict16.cpk"
             er = run_m([binp, "--cdc=16", "--dict-chunks", "-b1024", "-l19", "-t6", "--sign", sk, "c", t / target_key, arc], t)
@@ -296,6 +324,8 @@ def main():
             # Controlled full-archive baselines on the target tar & exact canonicalized stream:
             raw_tar = t / f"{target_key}.tar"
             fb = {"canonpack_chunked_bytes": arc.stat().st_size, "canonpack_pack_s": er["s"]}
+            if target_key in zck_files:
+                fb["raw_tar_zchunk_bytes"] = zck_files[target_key].stat().st_size
 
             # (a) Raw tar + solid `zstd -22 --ultra --long=27`
             z22_raw = t / f"{target_key}_raw.tar.zst22"
@@ -401,6 +431,65 @@ def main():
                 saved = 100.0 * (1.0 - hb / arch_sz)
                 tr_res["methods"]["desync_http_16K"] = dict(http_bytes=hb, http_reqs=hr, saved_vs_arch_pct=round(saved, 2), med_s=ms, med_rss=mr)
                 print(f"  {'desync (16K HTTP)':26s}: HTTP={hb/1e6:5.2f} MB ({saved:+5.1f}% vs Arch, {hr:4d} reqs, {ms:5.2f}s, {mr:5.1f} MiB)")
+
+            # 2b. zchunk (`zckdl`) head-to-head (closest single-file HTTP Range zstd chunker!):
+            #     Note: zchunk requires retaining the prior `.tar.zck` locally as `--source`.
+            if has_zchunk:
+                src_zck = zck_files[old_k]
+                tgt_zck = zck_files[new_k]
+                zck_url = f"http://127.0.0.1:{port}/{tgt_zck.name}"
+                RangeHandler.support_multipart = True
+                runs = []
+                hb = 0
+                hr = 0
+                for r in range(args.rounds):
+                    dl_dir = t / "zck_dl"
+                    if dl_dir.exists():
+                        shutil.rmtree(dl_dir)
+                    dl_dir.mkdir()
+                    with RangeHandler.lock:
+                        RangeHandler.stats["bytes"] = 0
+                        RangeHandler.stats["reqs"] = 0
+                    t0 = time.perf_counter()
+                    so = t / "_zck_so"
+                    se = t / "_zck_se"
+                    with so.open("wb") as fo, se.open("wb") as fe:
+                        with subprocess.Popen(
+                            [str(zckdl_bin), "-q", "-s", str(src_zck), zck_url],
+                            cwd=dl_dir,
+                            stdout=fo,
+                            stderr=fe,
+                        ) as p:
+                            _, st, u = os.wait4(p.pid, 0)
+                            rc = os.waitstatus_to_exitcode(st)
+                            dt = time.perf_counter() - t0
+                            if rc != 0:
+                                raise RuntimeError(f"zckdl failed ({rc}): {se.read_text()}")
+                    rss_div = 1048576.0 if sys.platform == "darwin" else 1024.0
+                    with RangeHandler.lock:
+                        hb = RangeHandler.stats["bytes"]
+                        hr = RangeHandler.stats["reqs"]
+                    if r == 0:
+                        got_zck = dl_dir / tgt_zck.name
+                        subprocess.run([str(unzck_bin), str(got_zck)], cwd=dl_dir, check=True, stdout=subprocess.DEVNULL)
+                        got_tar = dl_dir / f"{new_k}.tar"
+                        assert hashlib.sha256(got_tar.read_bytes()).hexdigest() == hashlib.sha256(tar_new.read_bytes()).hexdigest()
+                    shutil.rmtree(dl_dir)
+                    runs.append(dict(s=round(dt, 4), rss_MiB=round(u.ru_maxrss / rss_div, 1)))
+                ms = statistics.median(x["s"] for x in runs)
+                mr = statistics.median(x["rss_MiB"] for x in runs)
+                saved = 100.0 * (1.0 - hb / arch_sz)
+                tr_res["methods"]["zchunk_http"] = dict(
+                    full_archive_bytes=tgt_zck.stat().st_size,
+                    http_bytes=hb,
+                    http_reqs=hr,
+                    saved_vs_arch_pct=round(saved, 2),
+                    med_s=ms,
+                    med_rss=mr,
+                )
+                print(
+                    f"  {'zchunk (zckdl HTTP)':26s}: HTTP={hb/1e6:5.2f} MB ({saved:+5.1f}% vs Arch, {hr:4d} reqs, {ms:5.2f}s, {mr:5.1f} MiB | full={tgt_zck.stat().st_size/1e6:.2f} MB)"
+                )
 
             # 3. canonpack --dict-chunks HTTP Range sync: BOTH multipart/byteranges AND single-range fallback!
             arc, _ = target_arcs[new_k]

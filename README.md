@@ -28,18 +28,18 @@ Content-defined chunking tools (`casync`, `desync`, OCI `zstd:chunked`) work wel
 
 ## Benchmarks
 
-### 1. Stripped Arch Linux packages vs. `desync` (`casync`) and `zstd --patch-from`
+### 1. Stripped Arch Linux packages vs. `zchunk`, `desync`, and `zstd --patch-from`
 
-Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Raw `v0.7.0` results are checked into [`benchmarks/data/repro_v0_7_0_rtt40.json`](benchmarks/data/repro_v0_7_0_rtt40.json) (prior `v0.6.0` and `v0.5.0` runs in [`benchmarks/data/`](benchmarks/data/)).
+Reproducible via `benchmarks/repro.py` over a real HTTP/1.1 Range server (`40 ms` simulated WAN RTT, Ed25519 verified, `--reflink --atomic`, exact `SHA-256`, symlink, and mode check). Raw `v0.7.0` results are checked into [`benchmarks/data/repro_v0_7_0_rtt40.json`](benchmarks/data/repro_v0_7_0_rtt40.json) (native Linux x86-64 CI run in [`benchmarks/data/linux_x86_64_rtt40.json`](benchmarks/data/linux_x86_64_rtt40.json)).
 
-| Package transition | Official `.pkg.tar.zst` | `canonpack` full `.cpk` | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | `canonpack` multi-range HTTP `sync` | `canonpack diff`/`apply` (`-l9` / `-l19`) |
-|---|---:|---:|---:|---:|---:|---:|
-| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | **37.30 MB** (-14.2%) | 57.21 MB (6,780 reqs, 75.7 s) | 21.09 MB | **5.84 MB** (-86.6%, 6 reqs, 1.64 s) | **1.64 MB** (-96.2%) / **1.33 MB** (-96.9%) |
-| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | **37.30 MB** (-14.2%) | 57.40 MB (6,815 reqs, 75.9 s) | 21.93 MB | **6.88 MB** (-84.2%, 7 reqs, 1.64 s) | **1.75 MB** (-96.0%) / **1.43 MB** (-96.7%) |
-| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.32 MB** (-16.2%) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.52 MB** (-91.1%, 2 reqs, 0.68 s) | **0.27 MB** (-98.4%) / **0.21 MB** (-98.8%) |
-| `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 86.84 MB | — (raw CDC: 96.4 MB) | 58.23 MB | 74.76 MB (-10.8%; see notes below) | **22.58 MB** (-73.1%) / **16.15 MB** (-80.7%) |
+| Package transition | Official `.pkg.tar.zst` | `canonpack` full `.cpk` | `zchunk` 1.5.5 (`zckdl` HTTP) | `desync` v1.1.5 (16K HTTP) | Cached-tar `zstd -9 --patch-from` | `canonpack` multi-range HTTP `sync` | `canonpack diff`/`apply` (`-l9` / `-l19`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `llvm-libs 23.1.4 → 23.1.5` (173 MB, 4 ELFs) | 43.46 MB | **37.30 MB** (-14.2%) | 51.38 MB (3 reqs, full 58.90 MB) | 57.21 MB (6,780 reqs, 75.7 s) | 21.09 MB | **5.84 MB** (-86.6%, 6 reqs, 1.66 s) | **1.64 MB** (-96.2%) / **1.33 MB** (-96.9%) |
+| `llvm-libs 23.1.3 → 23.1.5` (skipped `23.1.4`) | 43.46 MB | **37.30 MB** (-14.2%) | 51.52 MB (3 reqs, full 58.90 MB) | 57.40 MB (6,815 reqs, 75.9 s) | 21.93 MB | **6.88 MB** (-84.2%, 7 reqs, 1.65 s) | **1.75 MB** (-96.0%) / **1.43 MB** (-96.7%) |
+| `nodejs 26.8.1 → 26.8.2` (65 MB, 63 MB ELF) | 17.08 MB | **14.32 MB** (-16.2%) | 16.63 MB (3 reqs, full 23.34 MB) | 18.70 MB (2,299 reqs, 25.7 s) | 5.02 MB | **1.52 MB** (-91.1%, 2 reqs, 0.69 s) | **0.27 MB** (-98.4%) / **0.21 MB** (-98.8%) |
+| `rust 1.99.0 → 1.99.1` (324 MB, ELFs + `.rmeta`/`.rlib`) | 83.84 MB | 86.84 MB | — | — (raw CDC: 96.4 MB) | 58.23 MB | 74.76 MB (-10.8%; see notes below) | **22.58 MB** (-73.1%) / **16.15 MB** (-80.7%) |
 
-- **Controlled full-archive ablation (reproduced in `benchmarks/repro.py`):** Canonicalizing `llvm-libs 23.1.5` and `nodejs 26.8.2` into a single uncompressed stream and running `zstd -22 --ultra --long=27` directly yields **`36.85 MB` / `14.09 MB`**—beating raw `tar | zstd -22 --long=27` (`42.87` / `17.06 MB`) by **14.0–17.4%** and `tar | xz --x86 -9` (`39.23` / `15.23 MB`, BCJ + LZMA2) by **6.1–7.5%** before chunking even enters. Adding chunking + split-entropy framing for HTTP Range sync adds just **`+1.23%` to `+1.67%`** overhead (`37.30` / `14.32 MB`), while cutting incremental updates by **86.6–91.1%**.
+- **Controlled full-archive ablation (reproduced in `benchmarks/repro.py`):** Canonicalizing `llvm-libs 23.1.5` and `nodejs 26.8.2` into a single uncompressed stream and running `zstd -22 --ultra --long=27` directly yields **`36.85 MB` / `14.09 MB`**—beating raw `tar | zstd -22 --long=27` (`42.87` / `17.06 MB`) by **14.0–17.4%** and `tar | xz --x86 -9` (`39.23` / `15.23 MB`, BCJ + LZMA2) by **6.1–7.5%** before chunking even enters. Adding chunking + split-entropy framing for HTTP Range sync adds just **`+1.23%` to `+1.67%`** overhead (`37.30` / `14.32 MB`), while cutting incremental updates by **86.6–91.1%** (**8.8× less wire than `zchunk`** on `llvm-libs` and **10.9× less than `zchunk`** on `nodejs`, even though `zchunk` batches into just 3 HTTP requests!).
 - RFC 9110 `multipart/byteranges` batches `llvm-libs` from `241 → 6` HTTP requests (`nodejs`: `37 → 2`), with automatic fallback to keep-alive single-range GETs on servers that return `400`/`416`/`501` (such as S3 and GitHub Releases CDN).
 - On Arch `rust`, `.rmeta` internal `LazyValue` offsets and bit-packed `.llvmbc` inside `.rlib` archives resist stateless CDC; `canonpack diff`/`apply` (a zero-cache pairwise delta mode, analogous to `zstd --patch-from` or `Zucchini` without requiring a retained base tarball) reduces the update to **`16.15 MB` (-80.7%)**.
 
