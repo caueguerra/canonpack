@@ -36,35 +36,67 @@
       "raw_tar_bytes": 64839680
     }
   },
+  "full_archive_baselines": {
+    "llvm-libs-23.1.5": {
+      "canonpack_chunked_bytes": 37301795,
+      "canonpack_pack_s": 89.5221,
+      "raw_tar_zchunk_bytes": 58901724,
+      "raw_tar_zstd22_long27_bytes": 42873082,
+      "canon_stream_raw_bytes": 177893130,
+      "canon_solid_zstd22_long27_bytes": 36847962,
+      "chunking_overhead_vs_canon_solid_pct": 1.23,
+      "raw_tar_xz_bcj_p6_bytes": 40710276,
+      "raw_tar_xz_bcj_p9_bytes": 39227052
+    },
+    "nodejs-26.8.2": {
+      "canonpack_chunked_bytes": 14324584,
+      "canonpack_pack_s": 25.7767,
+      "raw_tar_zchunk_bytes": 23344428,
+      "raw_tar_zstd22_long27_bytes": 17061437,
+      "canon_stream_raw_bytes": 67078901,
+      "canon_solid_zstd22_long27_bytes": 14089708,
+      "chunking_overhead_vs_canon_solid_pct": 1.67,
+      "raw_tar_xz_bcj_p6_bytes": 15447784,
+      "raw_tar_xz_bcj_p9_bytes": 15230688
+    }
+  },
   "transitions": {
     "llvm-libs 23.1.4->23.1.5": {
       "arch_pkg_bytes": 43458836,
       "cached_tar_zstd9_patch_bytes": 21086858,
       "methods": {
+        "zchunk_http": {
+          "full_archive_bytes": 58901724,
+          "http_bytes": 51377856,
+          "http_reqs": 3,
+          "saved_vs_arch_pct": -18.22,
+          "med_s": 1.0506,
+          "med_rss": 219.5
+        },
         "canonpack_multi_range": {
-          "full_archive_bytes": 43260987,
-          "http_bytes": 7648870,
+          "full_archive_bytes": 37301795,
+          "http_bytes": 5844688,
           "http_reqs": 6,
-          "saved_vs_arch_pct": 82.4,
-          "med_s": 3.1479,
-          "med_rss": 200.3,
-          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=7648870 B (7.65 MB) in 6 reqs | reused=6221/6730 chunks (152.87 MB raw, 0 reflinks) | fetched=497/6715 blocks"
+          "saved_vs_arch_pct": 86.55,
+          "med_s": 3.6374,
+          "med_rss": 219.5,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=5844688 B (5.84 MB) in 6 reqs | reused=6214/6727 chunks (153.99 MB raw, 0 reflinks) | fetched=504/6715 blocks"
         },
         "canonpack_single_range": {
-          "full_archive_bytes": 43260987,
-          "http_bytes": 7622675,
-          "http_reqs": 242,
-          "saved_vs_arch_pct": 82.46,
-          "med_s": 8.222,
-          "med_rss": 204.1,
-          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=7622675 B (7.62 MB) in 238 reqs | reused=6221/6730 chunks (152.87 MB raw, 0 reflinks) | fetched=497/6715 blocks"
+          "full_archive_bytes": 37301795,
+          "http_bytes": 5818635,
+          "http_reqs": 241,
+          "saved_vs_arch_pct": 86.61,
+          "med_s": 8.8491,
+          "med_rss": 219.5,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=5818635 B (5.82 MB) in 237 reqs | reused=6214/6727 chunks (153.99 MB raw, 0 reflinks) | fetched=504/6715 blocks"
         },
         "canonpack_diff_apply": {
-          "bytes": 3858889,
-          "diff_s": 2.6399,
-          "saved_vs_arch_pct": 91.12,
-          "med_s": 0.8084,
-          "med_rss": 384.6
+          "bytes": 1640355,
+          "diff_s": 3.9381,
+          "saved_vs_arch_pct": 96.23,
+          "med_s": 1.6919,
+          "med_rss": 378.1
         }
       }
     },
@@ -72,30 +104,38 @@
       "arch_pkg_bytes": 43458836,
       "cached_tar_zstd9_patch_bytes": 21931564,
       "methods": {
+        "zchunk_http": {
+          "full_archive_bytes": 58901724,
+          "http_bytes": 51523197,
+          "http_reqs": 3,
+          "saved_vs_arch_pct": -18.56,
+          "med_s": 1.0827,
+          "med_rss": 263.4
+        },
         "canonpack_multi_range": {
-          "full_archive_bytes": 43260987,
-          "http_bytes": 8766073,
+          "full_archive_bytes": 37301795,
+          "http_bytes": 6876676,
           "http_reqs": 7,
-          "saved_vs_arch_pct": 79.83,
-          "med_s": 2.8724,
-          "med_rss": 202.9,
-          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=8766073 B (8.77 MB) in 7 reqs | reused=6079/6730 chunks (149.47 MB raw, 0 reflinks) | fetched=639/6715 blocks"
+          "saved_vs_arch_pct": 84.18,
+          "med_s": 3.8049,
+          "med_rss": 263.4,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=6876676 B (6.88 MB) in 7 reqs | reused=6071/6727 chunks (150.56 MB raw, 0 reflinks) | fetched=647/6715 blocks"
         },
         "canonpack_single_range": {
-          "full_archive_bytes": 43260987,
-          "http_bytes": 8734114,
-          "http_reqs": 294,
-          "saved_vs_arch_pct": 79.9,
-          "med_s": 10.3565,
-          "med_rss": 204.7,
-          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=8734114 B (8.73 MB) in 290 reqs | reused=6079/6730 chunks (149.47 MB raw, 0 reflinks) | fetched=639/6715 blocks"
+          "full_archive_bytes": 37301795,
+          "http_bytes": 6845208,
+          "http_reqs": 290,
+          "saved_vs_arch_pct": 84.25,
+          "med_s": 11.1515,
+          "med_rss": 263.4,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=6845208 B (6.85 MB) in 286 reqs | reused=6071/6727 chunks (150.56 MB raw, 0 reflinks) | fetched=647/6715 blocks"
         },
         "canonpack_diff_apply": {
-          "bytes": 4120030,
-          "diff_s": 2.7205,
-          "saved_vs_arch_pct": 90.52,
-          "med_s": 0.8003,
-          "med_rss": 384.7
+          "bytes": 1748098,
+          "diff_s": 3.7877,
+          "saved_vs_arch_pct": 95.98,
+          "med_s": 1.6425,
+          "med_rss": 378.4
         }
       }
     },
@@ -103,30 +143,38 @@
       "arch_pkg_bytes": 17081101,
       "cached_tar_zstd9_patch_bytes": 5022765,
       "methods": {
-        "canonpack_multi_range": {
-          "full_archive_bytes": 16924564,
-          "http_bytes": 2532406,
+        "zchunk_http": {
+          "full_archive_bytes": 23344428,
+          "http_bytes": 16628913,
           "http_reqs": 3,
-          "saved_vs_arch_pct": 85.17,
-          "med_s": 1.0849,
-          "med_rss": 82.6,
-          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=2532406 B (2.53 MB) in 3 reqs | reused=2784/2878 chunks (58.87 MB raw, 0 reflinks) | fetched=90/2730 blocks"
+          "saved_vs_arch_pct": 2.65,
+          "med_s": 0.534,
+          "med_rss": 263.4
+        },
+        "canonpack_multi_range": {
+          "full_archive_bytes": 14324584,
+          "http_bytes": 1519431,
+          "http_reqs": 2,
+          "saved_vs_arch_pct": 91.1,
+          "med_s": 1.396,
+          "med_rss": 263.4,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=1519431 B (1.52 MB) in 2 reqs | reused=2734/2828 chunks (58.60 MB raw, 0 reflinks) | fetched=90/2702 blocks"
         },
         "canonpack_single_range": {
-          "full_archive_bytes": 16924564,
-          "http_bytes": 2528654,
+          "full_archive_bytes": 14324584,
+          "http_bytes": 1515581,
           "http_reqs": 37,
-          "saved_vs_arch_pct": 85.2,
-          "med_s": 3.5547,
-          "med_rss": 84.0,
-          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=2528654 B (2.53 MB) in 36 reqs | reused=2784/2878 chunks (58.87 MB raw, 0 reflinks) | fetched=90/2730 blocks"
+          "saved_vs_arch_pct": 91.13,
+          "med_s": 4.1249,
+          "med_rss": 263.4,
+          "stdout": "SYNC OK [ED25519 VERIFIED]: downloaded=1515581 B (1.52 MB) in 36 reqs | reused=2734/2828 chunks (58.60 MB raw, 0 reflinks) | fetched=90/2702 blocks"
         },
         "canonpack_diff_apply": {
-          "bytes": 891683,
-          "diff_s": 0.9317,
-          "saved_vs_arch_pct": 94.78,
-          "med_s": 0.3001,
-          "med_rss": 162.0
+          "bytes": 265143,
+          "diff_s": 1.3266,
+          "saved_vs_arch_pct": 98.45,
+          "med_s": 0.6067,
+          "med_rss": 263.4
         }
       }
     }
