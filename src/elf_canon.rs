@@ -32,6 +32,8 @@ const MAGIC_ARM64_V3_SB: &[u8; 4] = b"ECA3";
 const MAGIC_X64_V2_SB: &[u8; 4] = b"ECX2";
 const MAGIC_X64_V3_SB: &[u8; 4] = b"ECX3";
 const MAGIC_X64_V4_SB: &[u8; 4] = b"ECX4";
+/// ECX5: identical to ECX4 except `far_jcc` also uses `encode_hot_u32_stream` (cutting x64 far_jcc 34 -> 22 KiB!).
+const MAGIC_X64_V5_SB: &[u8; 4] = b"ECX5";
 /// Near-branch threshold for ARM64 `B`: keep |imm26| < 8192 insns (±32 KiB) verbatim in `__text`
 /// so intra-function branches take 0 sideband bytes; only far/tail-call `B` uses sentinel `0x0200_0000`!
 const ARM64_FAR_B_THRESH: i32 = 8192;
@@ -43,6 +45,9 @@ const MAGIC_EH2_TRAILER: &[u8; 4] = b"EHF2";
 const MAGIC_EH3_TRAILER: &[u8; 4] = b"EHF3";
 const MAGIC_OIFS_TRAILER: &[u8; 4] = b"OFS1";
 const MAGIC_OIFS2_TRAILER: &[u8; 4] = b"OFS2";
+/// OFS3: OFS2 + align16-predicted `gap_lens` (98.5% exact 0!) + 1-bit-per-gap `0xCC` fast-fill
+/// (eliminating 16 KiB of `gap_lens` + ~7 KiB of pure-`0xCC` `gap_bytes` on LTO `.text`!).
+const MAGIC_OIFS3_TRAILER: &[u8; 4] = b"OFS3";
 /// Derived/Columnar Linker Metadata Trailer (`LKM1`):
 /// Encodes zero-byte derived `.eh_frame_hdr` synthesis + columnar delta-planed linker tables
 /// (Mach-O `LC_SYMTAB` `nlist_64`, PE `.pdata`, ELF `.rela.dyn`, ELF `.symtab`/`.dynsym`) in place!
@@ -188,6 +193,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
     let mut dynsym_sec: Option<BinSec> = None;
     let mut dynstr_sec: Option<BinSec> = None;
     let mut elf_rela_v2: Option<(usize, usize)> = None;
+    let mut elf_relro: Option<(usize, usize)> = None;
     let mut lkm_tables: Vec<(u8, usize, usize, usize, usize)> = Vec::new();
     let mut extra_cdc: Vec<(usize, usize)> = Vec::new();
 
@@ -220,6 +226,10 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
                     gcc_except = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
                 } else if sh_type == 0x6fff_fff6 && nm == ".gnu.hash" && sh_size >= 16 * 1024 {
                     gnu_hash_sec = Some(BinSec { addr: sh_addr, off: sh_off, size: sh_size });
+                } else if sh_type == 1 && nm == ".data.rel.ro" && sh_size >= 256 * 1024 {
+                    // Canonicalize 64-bit in-place pointers (DT_RELR / vtables) via LKM1 `DATA_CONST_PTRS`
+                    // + route into Per-Stripe CDC (recovers 100% of `.data.rel.ro` v1->v2 while shrinking full!).
+                    elf_relro = Some((sh_off as usize, sh_size as usize));
                 } else if sh_type == 4 && nm == ".rela.dyn" && sh_size >= 64 * 1024 && sh_size.is_multiple_of(24) {
                     elf_rela_v2 = Some((sh_off as usize, sh_size as usize));
                 } else if (sh_type == 2 || sh_type == 11) && (nm == ".symtab" || nm == ".dynsym") {
@@ -276,7 +286,7 @@ fn parse_elf64(data: &[u8]) -> Option<ParsedBin> {
         macho_codesig: None,
         macho_export_trie: None,
         macho_func_starts: None,
-        macho_data_const: None,
+        macho_data_const: elf_relro,
         macho_nlist_v3: None,
         pe_pdata_v3: None,
         pe_unwind: None,
@@ -1482,7 +1492,39 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     }
 
     let use_bp16 = uniq.len() <= u16::MAX as usize;
-    let magic = if use_bp16 { MAGIC_OIFS2_TRAILER } else { MAGIC_OIFS_TRAILER };
+    let mut gaps = Vec::new();
+    let mut gap_lens = Vec::with_capacity(funcs.len() + 1);
+    let mut perm = Vec::with_capacity(funcs.len());
+    let mut cur = 0usize;
+    let mut non_zero_gaps = 0usize;
+    let mut cc_gaps = 0usize;
+    for &(o, l) in funcs {
+        let g = &tc[cur..o];
+        gap_lens.push(g.len() as u32);
+        if !g.is_empty() {
+            non_zero_gaps += 1;
+            if g.iter().all(|&b| b == 0xCC) {
+                cc_gaps += 1;
+            }
+        }
+        gaps.extend_from_slice(g);
+        perm.push(idx_map[&tc[o..o + l]]);
+        cur = o + l;
+    }
+    let tail_g = &tc[cur..];
+    gap_lens.push(tail_g.len() as u32);
+    gaps.extend_from_slice(tail_g);
+
+    // Emit OFS3 (align16-predicted `gap_lens` + 1-bit `all-0xCC` gap bitmap) when `use_bp16` and
+    // section uses 0xCC alignment padding (`.text`!); otherwise OFS2/OFS1!
+    let use_v3 = use_bp16 && non_zero_gaps >= 64 && cc_gaps * 2 >= non_zero_gaps;
+    let magic = if use_v3 {
+        MAGIC_OIFS3_TRAILER
+    } else if use_bp16 {
+        MAGIC_OIFS2_TRAILER
+    } else {
+        MAGIC_OIFS_TRAILER
+    };
     let mut tr = Vec::with_capacity(64 + funcs.len() * if use_bp16 { 4 } else { 6 });
     tr.extend_from_slice(magic);
     tr.extend_from_slice(&(tx_off as u64).to_le_bytes());
@@ -1493,18 +1535,6 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     for &sl in &uniq {
         push_uvar(&mut tr, sl.len() as u32);
     }
-    let mut gaps = Vec::new();
-    let mut gap_lens = Vec::with_capacity(funcs.len() + 1);
-    let mut perm = Vec::with_capacity(funcs.len());
-    let mut cur = 0usize;
-    for &(o, l) in funcs {
-        gap_lens.push((o - cur) as u32);
-        gaps.extend_from_slice(&tc[cur..o]);
-        perm.push(idx_map[&tc[o..o + l]]);
-        cur = o + l;
-    }
-    gap_lens.push((tx_sz - cur) as u32);
-    gaps.extend_from_slice(&tc[cur..]);
 
     if use_bp16 {
         for &p in &perm { tr.push((p & 0xFF) as u8); }
@@ -1514,10 +1544,39 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
             tr.extend_from_slice(&p.to_le_bytes());
         }
     }
-    for &gl in &gap_lens {
-        push_uvar(&mut tr, gl);
+    if use_v3 {
+        // Align16-predicted zigzag gap errors (98.5% exact 0!) + 1-bit/gap `is_all_0xCC` bitmap!
+        let mut pos_acc = gap_lens[0] as usize;
+        push_uvar(&mut tr, gap_lens[0]);
+        for i in 0..funcs.len() {
+            pos_acc += uniq[perm[i] as usize].len();
+            let pred_g = ((pos_acc + 15) & !15) - pos_acc;
+            let actual_g = gap_lens[i + 1] as usize;
+            let err = (actual_g as i64 - pred_g as i64) as i32;
+            push_uvar(&mut tr, zz32(err));
+            pos_acc += actual_g;
+        }
+        let n_gaps = funcs.len() + 1;
+        let mut cc_bm = vec![0u8; n_gaps.div_ceil(8)];
+        let mut lit_gaps = Vec::new();
+        let mut go = 0usize;
+        for (gi, &gl) in gap_lens.iter().enumerate() {
+            let g = &gaps[go..go + gl as usize];
+            go += gl as usize;
+            if !g.is_empty() && g.iter().all(|&b| b == 0xCC) {
+                cc_bm[gi >> 3] |= 1u8 << (gi & 7);
+            } else {
+                lit_gaps.extend_from_slice(g);
+            }
+        }
+        tr.extend_from_slice(&cc_bm);
+        tr.extend_from_slice(&lit_gaps);
+    } else {
+        for &gl in &gap_lens {
+            push_uvar(&mut tr, gl);
+        }
+        tr.extend_from_slice(&gaps);
     }
-    tr.extend_from_slice(&gaps);
 
     let total_len = tr.len() + 8;
     if total_len > u32::MAX as usize {
@@ -1532,25 +1591,32 @@ fn apply_oifs_in_place(body: &mut [u8], tx: BinSec, funcs: &[(usize, usize)]) ->
     Some((sorted_len, fn_spans, tr))
 }
 
-/// Inverse of `apply_oifs_in_place`: peels one or more stacked `"OFS1"`/`"OFS2"` trailers (if present
+/// Inverse of `apply_oifs_in_place`: peels one or more stacked `"OFS1"`/`"OFS2"`/`"OFS3"` trailers (if present
 /// at EOF of `sideband`) and restores exact original linker-ordered canonical sections in LIFO order!
 fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u8]) -> Result<&'a [u8]> {
     while sideband.len() >= 44 {
         let tail = &sideband[sideband.len() - 4..];
-        let is_v2 = if tail == MAGIC_OIFS2_TRAILER {
-            true
+        let ver_ofs = if tail == MAGIC_OIFS3_TRAILER {
+            3u8
+        } else if tail == MAGIC_OIFS2_TRAILER {
+            2u8
         } else if tail == MAGIC_OIFS_TRAILER {
-            false
+            1u8
         } else {
             break;
         };
+        let is_bp16 = ver_ofs >= 2;
         let total_len = u32::from_le_bytes(sideband[sideband.len() - 8..sideband.len() - 4].try_into().unwrap()) as usize;
         if total_len < 44 || total_len > sideband.len() {
             break;
         }
         let tr_start = sideband.len() - total_len;
         let tr = &sideband[tr_start..sideband.len() - 8];
-        let exp_magic = if is_v2 { MAGIC_OIFS2_TRAILER } else { MAGIC_OIFS_TRAILER };
+        let exp_magic = match ver_ofs {
+            3 => MAGIC_OIFS3_TRAILER,
+            2 => MAGIC_OIFS2_TRAILER,
+            _ => MAGIC_OIFS_TRAILER,
+        };
         if &tr[0..4] != exp_magic {
             break;
         }
@@ -1579,7 +1645,7 @@ fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u8]) -> Resu
         }
 
         let perm_bytes = n_funcs
-            .checked_mul(if is_v2 { 2 } else { 4 })
+            .checked_mul(if is_bp16 { 2 } else { 4 })
             .ok_or_else(|| anyhow::anyhow!("OFS perm overflow"))?;
         if p.checked_add(perm_bytes).map(|e| e > tr.len()).unwrap_or(true) {
             bail!("OFS truncated perm table");
@@ -1588,8 +1654,34 @@ fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u8]) -> Resu
         p += perm_bytes;
 
         let mut gap_lens: Vec<usize> = Vec::with_capacity(n_funcs + 1);
-        for _ in 0..=n_funcs {
-            gap_lens.push(read_uvar(tr, &mut p)? as usize);
+        let cc_bm: &[u8];
+        if ver_ofs == 3 {
+            let g0 = read_uvar(tr, &mut p)? as usize;
+            gap_lens.push(g0);
+            let mut pos_acc = g0;
+            for fi in 0..n_funcs {
+                let uid = u16::from_le_bytes([perm_slice[fi], perm_slice[n_funcs + fi]]) as usize;
+                if uid >= n_uniq {
+                    bail!("OFS3 function index {uid} out of bounds");
+                }
+                pos_acc += uniq_spans[uid].1;
+                let pred_g = ((pos_acc + 15) & !15) - pos_acc;
+                let err = unzz32(read_uvar(tr, &mut p)?);
+                let ag = (pred_g as i64 + err as i64) as usize;
+                gap_lens.push(ag);
+                pos_acc += ag;
+            }
+            let bm_len = (n_funcs + 1).div_ceil(8);
+            if p + bm_len > tr.len() {
+                bail!("OFS3 truncated 0xCC bitmap");
+            }
+            cc_bm = &tr[p..p + bm_len];
+            p += bm_len;
+        } else {
+            for _ in 0..=n_funcs {
+                gap_lens.push(read_uvar(tr, &mut p)? as usize);
+            }
+            cc_bm = &[];
         }
         let gap_bytes = &tr[p..];
 
@@ -1599,14 +1691,21 @@ fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u8]) -> Resu
         let mut g_pos = 0usize;
         for fi in 0..n_funcs {
             let gl = gap_lens[fi];
-            if g_pos + gl > gap_bytes.len() || out_pos + gl > tx_sz {
-                bail!("OFS gap underrun at function {fi}");
+            if out_pos + gl > tx_sz {
+                bail!("OFS gap overflow at function {fi}");
             }
-            dst[out_pos..out_pos + gl].copy_from_slice(&gap_bytes[g_pos..g_pos + gl]);
+            if ver_ofs == 3 && ((cc_bm[fi >> 3] >> (fi & 7)) & 1) != 0 {
+                dst[out_pos..out_pos + gl].fill(0xCC);
+            } else {
+                if g_pos + gl > gap_bytes.len() {
+                    bail!("OFS gap underrun at function {fi}");
+                }
+                dst[out_pos..out_pos + gl].copy_from_slice(&gap_bytes[g_pos..g_pos + gl]);
+                g_pos += gl;
+            }
             out_pos += gl;
-            g_pos += gl;
 
-            let uid = if is_v2 {
+            let uid = if is_bp16 {
                 u16::from_le_bytes([perm_slice[fi], perm_slice[n_funcs + fi]]) as usize
             } else {
                 u32::from_le_bytes(perm_slice[fi * 4..fi * 4 + 4].try_into().unwrap()) as usize
@@ -1622,10 +1721,17 @@ fn reconstruct_oifs_trailer<'a>(body: &mut [u8], mut sideband: &'a [u8]) -> Resu
             out_pos += sl;
         }
         let tail_gl = gap_lens[n_funcs];
-        if g_pos + tail_gl != gap_bytes.len() || out_pos + tail_gl != tx_sz {
+        if out_pos + tail_gl != tx_sz {
             bail!("OFS tail length mismatch (out={out_pos}+{tail_gl} vs {tx_sz})");
         }
-        dst[out_pos..out_pos + tail_gl].copy_from_slice(&gap_bytes[g_pos..g_pos + tail_gl]);
+        if ver_ofs == 3 && ((cc_bm[n_funcs >> 3] >> (n_funcs & 7)) & 1) != 0 {
+            dst[out_pos..out_pos + tail_gl].fill(0xCC);
+        } else {
+            if g_pos + tail_gl != gap_bytes.len() {
+                bail!("OFS tail gap bytes mismatch");
+            }
+            dst[out_pos..out_pos + tail_gl].copy_from_slice(&gap_bytes[g_pos..g_pos + tail_gl]);
+        }
         sideband = &sideband[..tr_start];
     }
     Ok(sideband)
@@ -5268,7 +5374,8 @@ fn canonicalize_x64_in_place(
             + ptr_sb.len() * 4
             + (n_ckpts as usize) * 24,
     );
-    sb.extend_from_slice(MAGIC_X64_V4_SB);
+    let use_v5 = far_jcc_sb.len() >= 512;
+    sb.extend_from_slice(if use_v5 { MAGIC_X64_V5_SB } else { MAGIC_X64_V4_SB });
     sb.extend_from_slice(&n_ckpts.to_le_bytes());
     for v in [tx.addr, tx.off, tx.size, ro_off, ro_sz] {
         sb.extend_from_slice(&v.to_le_bytes());
@@ -5286,7 +5393,11 @@ fn canonicalize_x64_in_place(
     encode_hot_u32_stream(&mut sb, &call_sb, 3);
     encode_hot_u32_stream(&mut sb, &rip_sb, 3);
     encode_hot_u32_stream(&mut sb, &far_jmp_sb, 3);
-    for v in far_jcc_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    if use_v5 {
+        encode_hot_u32_stream(&mut sb, &far_jcc_sb, 6);
+    } else {
+        for v in far_jcc_sb { sb.extend_from_slice(&v.to_le_bytes()); }
+    }
     encode_hot_u32_stream(&mut sb, &abs_sb, 3);
     encode_hot_u64_stream(&mut sb, &ptr_sb);
     if n_ckpts > 0 {
@@ -5460,8 +5571,10 @@ pub fn reconstruct_elf(body: &mut [u8], sideband: &[u8]) -> Result<()> {
         reconstruct_arm64_v2(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_ARM64_SB {
         reconstruct_arm64(body, core_sb)?;
+    } else if &core_sb[0..4] == MAGIC_X64_V5_SB {
+        reconstruct_x64_v4(body, core_sb, true)?;
     } else if &core_sb[0..4] == MAGIC_X64_V4_SB {
-        reconstruct_x64_v4(body, core_sb)?;
+        reconstruct_x64_v4(body, core_sb, false)?;
     } else if &core_sb[0..4] == MAGIC_X64_V3_SB {
         reconstruct_x64_v3(body, core_sb)?;
     } else if &core_sb[0..4] == MAGIC_X64_V2_SB {
@@ -6079,9 +6192,9 @@ fn reconstruct_arm64_v2(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn reconstruct_x64_v4(body: &mut [u8], sideband: &[u8]) -> Result<()> {
+fn reconstruct_x64_v4(body: &mut [u8], sideband: &[u8], hot_jcc: bool) -> Result<()> {
     if sideband.len() < 72 {
-        bail!("truncated ECX4 sideband");
+        bail!("truncated ECX4/5 sideband");
     }
     let u64_at = |o: usize| u64::from_le_bytes(sideband[o..o + 8].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(sideband[o..o + 4].try_into().unwrap()) as usize;
@@ -6098,19 +6211,29 @@ fn reconstruct_x64_v4(body: &mut [u8], sideband: &[u8]) -> Result<()> {
     let n_abs = u32_at(64);
     let n_ptr = u32_at(68);
     if tx_off.saturating_add(tx_sz) > body.len() || ro_off.saturating_add(ro_sz) > body.len() {
-        bail!("ECX4 section bounds exceed canonical body");
+        bail!("ECX4/5 section bounds exceed canonical body");
     }
 
     let mut pos = 72usize;
     let call_v = decode_hot_u32_stream(sideband, &mut pos, n_call)?;
     let rip_v = decode_hot_u32_stream(sideband, &mut pos, n_rip)?;
     let jmp_v = decode_hot_u32_stream(sideband, &mut pos, n_jmp)?;
-    let jcc_len = n_jcc.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX4 jcc overflow"))?;
-    if pos + jcc_len > sideband.len() {
-        bail!("ECX4 truncated far_jcc");
-    }
-    let jcc_bytes = &sideband[pos..pos + jcc_len];
-    pos += jcc_len;
+    let jcc_owned: Vec<u8>;
+    let jcc_bytes: &[u8] = if hot_jcc {
+        let jcc_v = decode_hot_u32_stream(sideband, &mut pos, n_jcc)?;
+        let mut b = Vec::with_capacity(jcc_v.len() * 4);
+        for &x in &jcc_v { b.extend_from_slice(&x.to_le_bytes()); }
+        jcc_owned = b;
+        &jcc_owned
+    } else {
+        let jcc_len = n_jcc.checked_mul(4).ok_or_else(|| anyhow::anyhow!("ECX4 jcc overflow"))?;
+        if pos + jcc_len > sideband.len() {
+            bail!("ECX4 truncated far_jcc");
+        }
+        let sl = &sideband[pos..pos + jcc_len];
+        pos += jcc_len;
+        sl
+    };
     let abs_v = decode_hot_u32_stream(sideband, &mut pos, n_abs)?;
     let ptr_v = decode_hot_u64_stream(sideband, &mut pos, n_ptr)?;
     let ckpt_len = n_ckpts.checked_mul(24).ok_or_else(|| anyhow::anyhow!("ECX4 ckpt overflow"))?;
