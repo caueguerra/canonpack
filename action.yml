@@ -22,11 +22,11 @@ inputs:
     required: false
     default: "16"
   dict-chunks:
-    description: "Enable canonical binary transform + per-stripe predecessor self-dictionaries"
+    description: "Enable stateless executable canonicalization + split-entropy chunking for HTTP Range sync"
     required: false
     default: "true"
   fn-order:
-    description: "Enable OFS1 order-invariant function-level .text sorting (best for LTO/PGO/Rust CGU builds)"
+    description: "Enable order-invariant lexicographic function & unwind sorting (best for LTO/PGO/Rust CGU builds)"
     required: false
     default: "false"
   strip-top:
@@ -71,12 +71,24 @@ runs:
         CPK_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        sha256_of() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            shasum -a 256 "$1" | awk '{print $1}'
+          fi
+        }
         OS=$(uname -s | tr '[:upper:]' '[:lower:]')
         ARCH=$(uname -m)
+        EXT=""
         case "$OS/$ARCH" in
           linux/x86_64)  ASSET="canonpack-linux-x86_64-musl" ;;
           linux/aarch64) ASSET="canonpack-linux-aarch64-musl" ;;
           darwin/arm64)  ASSET="canonpack-darwin-arm64" ;;
+          mingw*/x86_64|msys*/x86_64|cygwin*/x86_64)
+            ASSET="canonpack-windows-x86_64.exe"
+            EXT=".exe"
+            ;;
           *)
             echo "::error::Unsupported runner platform $OS/$ARCH for composite action (use cargo install canonpack)"
             exit 1
@@ -87,8 +99,18 @@ runs:
         else
           BASE_URL="https://github.com/caueguerra/canonpack/releases/download/${CPK_VERSION}"
         fi
-        BIN_PATH="${RUNNER_TEMP}/canonpack"
-        curl -fsSL "${BASE_URL}/${ASSET}" -o "$BIN_PATH"
+        BIN_PATH="${RUNNER_TEMP}/canonpack${EXT}"
+        SHA_PATH="${RUNNER_TEMP}/${ASSET}.sha256"
+        curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}" -o "$BIN_PATH"
+        curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}.sha256" -o "$SHA_PATH"
+        EXPECTED_SHA=$(awk '{print $1}' "$SHA_PATH")
+        ACTUAL_SHA=$(sha256_of "$BIN_PATH")
+        if [ -z "$EXPECTED_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "::error::SHA-256 mismatch for ${ASSET} (expected=${EXPECTED_SHA}, actual=${ACTUAL_SHA})"
+          rm -f "$BIN_PATH" "$SHA_PATH"
+          exit 1
+        fi
+        rm -f "$SHA_PATH"
         chmod +x "$BIN_PATH"
         echo "bin=${BIN_PATH}" >> "$GITHUB_OUTPUT"
 
@@ -109,6 +131,13 @@ runs:
         CPK_KEY_B64: ${{ inputs.sign-key-b64 }}
       run: |
         set -euo pipefail
+        sha256_of() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            shasum -a 256 "$1" | awk '{print $1}'
+          fi
+        }
         TMP_KEY=""
         cleanup() {
           if [ -n "$TMP_KEY" ] && [ -f "$TMP_KEY" ]; then
@@ -145,7 +174,7 @@ runs:
         fi
 
         "$CPK_BIN" verify "$CPK_OUT"
-        SHA=$(sha256sum "$CPK_OUT" | awk '{print $1}')
+        SHA=$(sha256_of "$CPK_OUT")
         SZ=$(wc -c < "$CPK_OUT" | tr -d ' ')
         echo "${SHA}  $(basename "$CPK_OUT")" > "${CPK_OUT}.sha256"
         echo "archive_path=${CPK_OUT}" >> "$GITHUB_OUTPUT"
